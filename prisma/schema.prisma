@@ -118,6 +118,11 @@ model AgentHealth {
   // platforms and for an agent that predates them. The per-ring breakdown stays in the agent log.
   ringDropped            BigInt    @default(0) @map("ring_dropped")
   execRingDropped        BigInt    @default(0) @map("exec_ring_dropped")
+  // Events the Linux agent's reordering stage did not deliver in timestamp order: later than its
+  // hold, or released early from a full window. Detection judged them against a state a later
+  // event had already changed. Cumulative, zero on other platforms and for an older agent.
+  reorderLate            BigInt    @default(0) @map("reorder_late")
+  reorderForced          BigInt    @default(0) @map("reorder_forced")
   sensors                Json // [{ name, pulse_count, silent }]
 
   agent Agent @relation(fields: [agentId], references: [id], onDelete: Cascade)

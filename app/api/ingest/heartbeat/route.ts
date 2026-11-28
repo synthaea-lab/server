@@ -110,5 +110,7 @@ function storedCounters(beacon: HealthBeacon) {
     etwQuarantineUnremembered: BigInt(beacon.etw_quarantine_unremembered),
     ringDropped: BigInt(beacon.ring_dropped),
     execRingDropped: BigInt(beacon.exec_ring_dropped),
+    reorderLate: BigInt(beacon.reorder_late),
+    reorderForced: BigInt(beacon.reorder_forced),
   };
 }
