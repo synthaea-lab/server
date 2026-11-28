@@ -86,6 +86,24 @@ export function ringLossSummary(loss: RingLoss): string {
   return loss.execDropped > 0 ? `${loss.dropped} (${loss.execDropped} process starts)` : `${loss.dropped}`;
 }
 
+/** Events the Linux agent's reordering stage did not deliver in timestamp order. */
+export type Misordering = {
+  /** Arrived more than the hold behind a later event, and were passed on out of order. */
+  late: number;
+  /** Released early because the window was full. */
+  forced: number;
+};
+
+/** The misordering in one cell: "none" (every non-Linux host too), else only what moved. */
+export function misorderingSummary(misordering: Misordering): string {
+  const parts = [
+    [misordering.late, "late"],
+    [misordering.forced, "forced out"],
+  ] as const;
+  const moved = parts.filter(([count]) => count > 0).map(([count, what]) => `${count} ${what}`);
+  return moved.length === 0 ? "none" : moved.join(", ");
+}
+
 /** What `agent_health` holds about an agent's last beacon, as far as loss detection reads it. */
 export type StoredLoss = {
   beaconAt: Date;

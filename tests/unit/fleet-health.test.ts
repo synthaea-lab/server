@@ -6,6 +6,7 @@ import {
   SILENCE_THRESHOLD_MS,
   fleetStatus,
   etwSheddingSummary,
+  misorderingSummary,
   ringLossSummary,
   iocFeedSummary,
   nextLossObservedAt,
@@ -114,6 +115,14 @@ describe("parseHeartbeatBody", () => {
 
     const old = parseHeartbeatBody({ beacon: beacon() });
     expect([old?.ring_dropped, old?.exec_ring_dropped]).toEqual([0, 0]);
+  });
+
+  it("reads what the reordering stage could not order, and counts it as zero for an agent that predates it", () => {
+    const misordered = parseHeartbeatBody({ beacon: beacon({ reorder_late: 31, reorder_forced: 32 }) });
+    expect([misordered?.reorder_late, misordered?.reorder_forced]).toEqual([31, 32]);
+
+    const old = parseHeartbeatBody({ beacon: beacon() });
+    expect([old?.reorder_late, old?.reorder_forced]).toEqual([0, 0]);
   });
 
   it("returns null for a body with no usable beacon instead of throwing", () => {
@@ -315,6 +324,17 @@ describe("ringLossSummary (#95)", () => {
   });
 });
 
+describe("misorderingSummary", () => {
+  it("says none when every event was delivered in order, as on every host that is not Linux", () => {
+    expect(misorderingSummary({ late: 0, forced: 0 })).toBe("none");
+  });
+
+  it("names only what moved", () => {
+    expect(misorderingSummary({ late: 31, forced: 0 })).toBe("31 late");
+    expect(misorderingSummary({ late: 31, forced: 32 })).toBe("31 late, 32 forced out");
+  });
+});
+
 describe("etwSheddingSummary", () => {
   const shed = (marksDropped: number, pidCacheEvicted: number, siloEvicted: number, quarantineUnremembered: number) => ({
     marksDropped,
@@ -368,6 +388,8 @@ describe("loadFleet and the IOC counters", () => {
     etwQuarantineUnremembered: BigInt(0),
     ringDropped: BigInt(0),
     execRingDropped: BigInt(0),
+    reorderLate: BigInt(0),
+    reorderForced: BigInt(0),
     sensors: [],
     ...over,
   });

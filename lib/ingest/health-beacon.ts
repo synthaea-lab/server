@@ -74,6 +74,11 @@ export const HealthBeacon = z.object({
   // agent: zero.
   ring_dropped: counter.default(0),
   exec_ring_dropped: counter.default(0),
+  // Events the Linux reordering stage passed on out of order because they arrived later than its
+  // hold, and events it released early because its window was full (zero on other platforms).
+  // Absent from an older agent: zero.
+  reorder_late: counter.default(0),
+  reorder_forced: counter.default(0),
 });
 export type HealthBeacon = z.infer<typeof HealthBeacon>;
 

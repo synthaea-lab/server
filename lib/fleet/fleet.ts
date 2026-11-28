@@ -4,6 +4,7 @@ import {
   lostRecently,
   sensorsOf,
   type EtwShedding,
+  type Misordering,
   type RingLoss,
   type FleetStatus,
   type SensorState,
@@ -48,6 +49,8 @@ export type FleetAgent = {
     etwShedding: EtwShedding;
     /** What the Linux eBPF probes lost to a full ring since the agent started; zeros elsewhere (#95). */
     ringLoss: RingLoss;
+    /** Events the Linux agent judged out of timestamp order since it started; zeros elsewhere. */
+    misordering: Misordering;
     sensors: SensorState[];
   } | null;
 };
@@ -118,6 +121,10 @@ function healthView(health: AgentHealth, sensors: SensorState[], now: Date): Non
     ringLoss: {
       dropped: Number(health.ringDropped),
       execDropped: Number(health.execRingDropped),
+    },
+    misordering: {
+      late: Number(health.reorderLate),
+      forced: Number(health.reorderForced),
     },
     sensors,
   };

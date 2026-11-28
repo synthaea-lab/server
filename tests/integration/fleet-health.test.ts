@@ -54,6 +54,7 @@ const getFleet = async (tenantId: string) =>
         quarantineUnremembered: number;
       };
       ringLoss: { dropped: number; execDropped: number };
+      misordering: { late: number; forced: number };
       sensors: unknown[];
     } | null;
   }[];
@@ -259,6 +260,15 @@ describe("fleet health against a real database (issue #83)", () => {
     expect(row.health).toMatchObject({ ringLoss: { dropped: 1000, execDropped: 3 } });
   });
 
+  it("stores what the reordering stage could not order and shows it in the fleet view", async () => {
+    const tenant = await createTestTenant();
+    await createTestAgent(tenant.id, "agent-h11");
+    await beat("agent-h11", { beacon: beacon({ reorder_late: 31, reorder_forced: 32 }) });
+
+    const [row] = await getFleet(tenant.id);
+    expect(row.health).toMatchObject({ misordering: { late: 31, forced: 32 } });
+  });
+
   it("stores the beacon of an agent that predates those counters, with zeros", async () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "agent-h8");
@@ -273,6 +283,7 @@ describe("fleet health against a real database (issue #83)", () => {
       alertsDropped: 0,
       etwShedding: { pidCacheEvicted: 0, siloEvicted: 0, marksDropped: 0, quarantineUnremembered: 0 },
       ringLoss: { dropped: 0, execDropped: 0 },
+      misordering: { late: 0, forced: 0 },
     });
   });
 
