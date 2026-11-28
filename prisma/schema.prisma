@@ -123,6 +123,14 @@ model AgentHealth {
   // event had already changed. Cumulative, zero on other platforms and for an older agent.
   reorderLate            BigInt    @default(0) @map("reorder_late")
   reorderForced          BigInt    @default(0) @map("reorder_forced")
+  // Process starts whose command line the Windows ETW sensor could not read from the process:
+  // taken from the kernel's creation record instead (reported in full), reported with the image
+  // path (lost: a rule that reads the command line could not judge the start, so a rise marks
+  // the host degraded), and the creation records its store dropped at the cap. Cumulative, zero
+  // on other platforms and for an older agent.
+  etwCmdlinesFromCreation BigInt   @default(0) @map("etw_cmdlines_from_creation")
+  etwCmdlinesLost        BigInt    @default(0) @map("etw_cmdlines_lost")
+  etwCreationCmdlinesShed BigInt   @default(0) @map("etw_creation_cmdlines_shed")
   sensors                Json // [{ name, pulse_count, silent }]
 
   agent Agent @relation(fields: [agentId], references: [id], onDelete: Cascade)

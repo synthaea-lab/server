@@ -11,6 +11,7 @@ import {
   iocFeedSummary,
   nextLossObservedAt,
   sensorsOf,
+  type EtwShedding,
 } from "@/lib/fleet/health";
 
 const beacon = (over: Record<string, unknown> = {}) => ({
@@ -125,6 +126,22 @@ describe("parseHeartbeatBody", () => {
     expect([old?.reorder_late, old?.reorder_forced]).toEqual([0, 0]);
   });
 
+  it("reads what became of the command lines the ETW sensor could not read, and counts it as zero for an agent that predates it", () => {
+    const withCmdlines = parseHeartbeatBody({
+      beacon: beacon({ etw_cmdlines_from_creation: 28, etw_cmdlines_lost: 29, etw_creation_cmdlines_shed: 30 }),
+    });
+    expect([
+      withCmdlines?.etw_cmdlines_from_creation,
+      withCmdlines?.etw_cmdlines_lost,
+      withCmdlines?.etw_creation_cmdlines_shed,
+    ]).toEqual([28, 29, 30]);
+
+    const old = parseHeartbeatBody({ beacon: beacon() });
+    expect([old?.etw_cmdlines_from_creation, old?.etw_cmdlines_lost, old?.etw_creation_cmdlines_shed]).toEqual([
+      0, 0, 0,
+    ]);
+  });
+
   it("returns null for a body with no usable beacon instead of throwing", () => {
     for (const body of [null, "x", 7, {}, { beacon: null }, { beacon: { timestamp_ns: 1 } }]) {
       expect(parseHeartbeatBody(body)).toBeNull();
@@ -139,7 +156,7 @@ describe("parseHeartbeatBody", () => {
     expect(parseHeartbeatBody({ beacon: beacon({ rarity_applied: -1 }) })).toBeNull();
     expect(parseHeartbeatBody({ beacon: beacon({ rarity_withheld: 0.5 }) })).toBeNull();
     expect(parseHeartbeatBody({ beacon: beacon({ rarity_unapplied: "3" }) })).toBeNull();
-    for (const field of ["watchdog_restarts", "tamper_events", "parent_image_evicted_live", "parent_image_evicted_dead", "ioc_indicators", "ioc_findings", "ioc_cooled_down", "ioc_own_skipped", "ioc_sibling_skipped", "alerts_dropped", "etw_pid_cache_evicted", "etw_silo_evicted", "etw_marks_dropped", "etw_quarantine_unremembered", "ring_dropped", "exec_ring_dropped"]) {
+    for (const field of ["watchdog_restarts", "tamper_events", "parent_image_evicted_live", "parent_image_evicted_dead", "ioc_indicators", "ioc_findings", "ioc_cooled_down", "ioc_own_skipped", "ioc_sibling_skipped", "alerts_dropped", "etw_pid_cache_evicted", "etw_silo_evicted", "etw_marks_dropped", "etw_quarantine_unremembered", "ring_dropped", "exec_ring_dropped", "etw_cmdlines_from_creation", "etw_cmdlines_lost", "etw_creation_cmdlines_shed"]) {
       expect(parseHeartbeatBody({ beacon: beacon({ [field]: -1 }) }), `${field} -1`).toBeNull();
       expect(parseHeartbeatBody({ beacon: beacon({ [field]: 0.5 }) }), `${field} 0.5`).toBeNull();
       expect(parseHeartbeatBody({ beacon: beacon({ [field]: "3" }) }), `${field} "3"`).toBeNull();
@@ -214,6 +231,7 @@ describe("nextLossObservedAt (#83)", () => {
     spool_dropped: 0,
     enrich_dropped: 0,
     etw_marks_dropped: 0,
+    etw_cmdlines_lost: 0,
     ring_dropped: 0,
     ...over,
   });
@@ -222,6 +240,7 @@ describe("nextLossObservedAt (#83)", () => {
     spoolDropped: BigInt(0),
     enrichDropped: BigInt(0),
     etwMarksDropped: BigInt(0),
+    etwCmdlinesLost: BigInt(0),
     ringDropped: BigInt(0),
     lossObservedAt: null as Date | null,
     ...over,
@@ -251,6 +270,16 @@ describe("nextLossObservedAt (#83)", () => {
     const restarted = nextLossObservedAt(
       stored({ etwMarksDropped: BigInt(12), lossObservedAt: earlier }),
       beacon({ etw_marks_dropped: 0 }),
+      received
+    );
+    expect(restarted.lossObservedAt).toEqual(earlier);
+  });
+
+  it("stamps the receive time when lost command lines rose, and not when they fell on a restart", () => {
+    expect(nextLossObservedAt(stored(), beacon({ etw_cmdlines_lost: 1 }), received).lossObservedAt).toEqual(received);
+    const restarted = nextLossObservedAt(
+      stored({ etwCmdlinesLost: BigInt(12), lossObservedAt: earlier }),
+      beacon({ etw_cmdlines_lost: 0 }),
       received
     );
     expect(restarted.lossObservedAt).toEqual(earlier);
@@ -336,11 +365,21 @@ describe("misorderingSummary", () => {
 });
 
 describe("etwSheddingSummary", () => {
-  const shed = (marksDropped: number, pidCacheEvicted: number, siloEvicted: number, quarantineUnremembered: number) => ({
+  const shed = (
+    marksDropped: number,
+    pidCacheEvicted: number,
+    siloEvicted: number,
+    quarantineUnremembered: number,
+    cmdlines: Partial<Pick<EtwShedding, "cmdlinesFromCreation" | "cmdlinesLost" | "creationCmdlinesShed">> = {}
+  ): EtwShedding => ({
     marksDropped,
     pidCacheEvicted,
     siloEvicted,
     quarantineUnremembered,
+    cmdlinesFromCreation: 0,
+    cmdlinesLost: 0,
+    creationCmdlinesShed: 0,
+    ...cmdlines,
   });
 
   it("says none when nothing was shed, as on every host that is not Windows", () => {
@@ -351,6 +390,17 @@ describe("etwSheddingSummary", () => {
     expect(etwSheddingSummary(shed(0, 40, 0, 0))).toBe("40 pid-cache evictions");
     expect(etwSheddingSummary(shed(1, 40, 2, 7))).toBe(
       "1 quarantine marks lost, 40 pid-cache evictions, 2 silo evictions, 7 quarantines not deduplicated"
+    );
+  });
+
+  it("names the lost command lines right after the lost quarantine marks, and the rescued ones last", () => {
+    expect(etwSheddingSummary(shed(0, 0, 0, 0, { cmdlinesFromCreation: 28 }))).toBe(
+      "28 command lines from the creation record"
+    );
+    expect(
+      etwSheddingSummary(shed(1, 40, 0, 0, { cmdlinesFromCreation: 28, cmdlinesLost: 29, creationCmdlinesShed: 30 }))
+    ).toBe(
+      "1 quarantine marks lost, 29 command lines lost, 40 pid-cache evictions, 28 command lines from the creation record, 30 creation records shed"
     );
   });
 });
@@ -390,6 +440,9 @@ describe("loadFleet and the IOC counters", () => {
     execRingDropped: BigInt(0),
     reorderLate: BigInt(0),
     reorderForced: BigInt(0),
+    etwCmdlinesFromCreation: BigInt(0),
+    etwCmdlinesLost: BigInt(0),
+    etwCreationCmdlinesShed: BigInt(0),
     sensors: [],
     ...over,
   });
