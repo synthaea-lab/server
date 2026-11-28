@@ -52,6 +52,9 @@ const getFleet = async (tenantId: string) =>
         siloEvicted: number;
         marksDropped: number;
         quarantineUnremembered: number;
+        cmdlinesFromCreation: number;
+        cmdlinesLost: number;
+        creationCmdlinesShed: number;
       };
       ringLoss: { dropped: number; execDropped: number };
       misordering: { late: number; forced: number };
@@ -121,6 +124,30 @@ describe("fleet health against a real database (issue #83)", () => {
       const [row] = await getFleet(tenant.id);
       expect(row.status).toBe("degraded");
       expect(row.health?.lossObservedAt).not.toBeNull();
+    });
+
+    it("degrades a host when its ETW sensor loses command lines between two beacons", async () => {
+      const tenant = await createTestTenant();
+      await createTestAgent(tenant.id, "agent-l-cmdline");
+      await beat("agent-l-cmdline", { beacon: at(0) });
+      await beat("agent-l-cmdline", { beacon: at(30, { etw_cmdlines_lost: 1 }) });
+
+      const [row] = await getFleet(tenant.id);
+      expect(row.status).toBe("degraded");
+      expect(row.health?.lossObservedAt).not.toBeNull();
+    });
+
+    it("does not degrade a host for command lines rescued from the creation record, nor for creation records shed", async () => {
+      const tenant = await createTestTenant();
+      await createTestAgent(tenant.id, "agent-l-rescued");
+      await beat("agent-l-rescued", { beacon: at(0) });
+      await beat("agent-l-rescued", {
+        beacon: at(30, { etw_cmdlines_from_creation: 28, etw_creation_cmdlines_shed: 30 }),
+      });
+
+      const [row] = await getFleet(tenant.id);
+      expect(row.status).toBe("healthy");
+      expect(row.health?.lossObservedAt).toBeNull();
     });
 
     it("does not read an agent restart (counters back to zero) as loss, nor forget a recent one", async () => {
@@ -269,6 +296,19 @@ describe("fleet health against a real database (issue #83)", () => {
     expect(row.health).toMatchObject({ misordering: { late: 31, forced: 32 } });
   });
 
+  it("stores what became of the command lines the ETW sensor could not read and shows it in the fleet view", async () => {
+    const tenant = await createTestTenant();
+    await createTestAgent(tenant.id, "agent-h12");
+    await beat("agent-h12", {
+      beacon: beacon({ etw_cmdlines_from_creation: 28, etw_cmdlines_lost: 29, etw_creation_cmdlines_shed: 30 }),
+    });
+
+    const [row] = await getFleet(tenant.id);
+    expect(row.health).toMatchObject({
+      etwShedding: { cmdlinesFromCreation: 28, cmdlinesLost: 29, creationCmdlinesShed: 30 },
+    });
+  });
+
   it("stores the beacon of an agent that predates those counters, with zeros", async () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "agent-h8");
@@ -281,7 +321,15 @@ describe("fleet health against a real database (issue #83)", () => {
       parentImageEvictedLive: 0,
       parentImageEvictedDead: 0,
       alertsDropped: 0,
-      etwShedding: { pidCacheEvicted: 0, siloEvicted: 0, marksDropped: 0, quarantineUnremembered: 0 },
+      etwShedding: {
+        pidCacheEvicted: 0,
+        siloEvicted: 0,
+        marksDropped: 0,
+        quarantineUnremembered: 0,
+        cmdlinesFromCreation: 0,
+        cmdlinesLost: 0,
+        creationCmdlinesShed: 0,
+      },
       ringLoss: { dropped: 0, execDropped: 0 },
       misordering: { late: 0, forced: 0 },
     });

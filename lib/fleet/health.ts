@@ -45,7 +45,10 @@ export function iocFeedSummary(ioc: { iocIndicators: number; iocFindings: number
   return ioc.iocCooledDown > 0 ? `${base}, ${ioc.iocCooledDown} repeats held back` : base;
 }
 
-/** The Windows ETW sensor's cache counters, as the beacon names them (agent#314). */
+/**
+ * The Windows ETW sensor's cache counters (agent#314), and what became of the process starts
+ * whose command line it could not read from the process (agent#417).
+ */
 export type EtwShedding = {
   /** Pid-cache entries evicted at the cap: a later event of that process misses its image. */
   pidCacheEvicted: number;
@@ -55,18 +58,28 @@ export type EtwShedding = {
   marksDropped: number;
   /** Quarantine paths reported without dedup (map full): a possible duplicate, never a loss. */
   quarantineUnremembered: number;
+  /** Process starts whose command line came from the kernel's creation record: reported in full. */
+  cmdlinesFromCreation: number;
+  /** Process starts reported with their image path as command line: the rules could not read it. */
+  cmdlinesLost: number;
+  /** Creation records dropped at the store's cap: a start that needed one is in `cmdlinesLost`. */
+  creationCmdlinesShed: number;
 };
 
 /**
  * The ETW caches' shedding in one cell: "none" when nothing was shed (every non-Windows host), else
- * only the counters that moved. Lost quarantine marks come first: they are the one real loss.
+ * only the counters that moved. Lost quarantine marks and lost command lines come first: they are
+ * the two real losses.
  */
 export function etwSheddingSummary(shed: EtwShedding): string {
   const parts = [
     [shed.marksDropped, "quarantine marks lost"],
+    [shed.cmdlinesLost, "command lines lost"],
     [shed.pidCacheEvicted, "pid-cache evictions"],
     [shed.siloEvicted, "silo evictions"],
     [shed.quarantineUnremembered, "quarantines not deduplicated"],
+    [shed.cmdlinesFromCreation, "command lines from the creation record"],
+    [shed.creationCmdlinesShed, "creation records shed"],
   ] as const;
   const moved = parts.filter(([count]) => count > 0).map(([count, what]) => `${count} ${what}`);
   return moved.length === 0 ? "none" : moved.join(", ");
@@ -110,6 +123,7 @@ export type StoredLoss = {
   spoolDropped: bigint;
   enrichDropped: bigint;
   etwMarksDropped: bigint;
+  etwCmdlinesLost: bigint;
   ringDropped: bigint;
   lossObservedAt: Date | null;
 };
@@ -119,19 +133,23 @@ type BeaconLoss = {
   spool_dropped: number;
   enrich_dropped: number;
   etw_marks_dropped: number;
+  etw_cmdlines_lost: number;
   ring_dropped: number;
 };
 
 /**
  * Each counter that counts telemetry which never reaches the server, paired with the column it is
  * stored in. A lost quarantine mark is a `FileQuarantine` event that is never sent (agent#314); a
- * ring drop is an event the eBPF probes never delivered (agent#336). `exec_ring_dropped` is part of
- * `ring_dropped`, so it never rises alone and needs no entry of its own.
+ * lost command line is a process start sent with its image path instead, so what the rules read
+ * in it never arrived (agent#417); a ring drop is an event the eBPF probes never delivered
+ * (agent#336). `exec_ring_dropped` is part of `ring_dropped`, so it never rises alone and needs no
+ * entry of its own.
  */
 const LOSS_COUNTERS = [
   ["spool_dropped", "spoolDropped"],
   ["enrich_dropped", "enrichDropped"],
   ["etw_marks_dropped", "etwMarksDropped"],
+  ["etw_cmdlines_lost", "etwCmdlinesLost"],
   ["ring_dropped", "ringDropped"],
 ] as const satisfies ReadonlyArray<readonly [keyof BeaconLoss, keyof StoredLoss]>;
 

@@ -45,7 +45,7 @@ export type FleetAgent = {
     iocCooledDown: number;
     /** Alerts that could not be written to `alerts.ndjson` since the agent started (#91). */
     alertsDropped: number;
-    /** What the Windows ETW sensor's caches shed since it started; zeros elsewhere (#91). */
+    /** What the Windows ETW sensor's caches shed, and the command lines it could not read, since it started; zeros elsewhere (#91). */
     etwShedding: EtwShedding;
     /** What the Linux eBPF probes lost to a full ring since the agent started; zeros elsewhere (#95). */
     ringLoss: RingLoss;
@@ -117,6 +117,9 @@ function healthView(health: AgentHealth, sensors: SensorState[], now: Date): Non
       siloEvicted: Number(health.etwSiloEvicted),
       marksDropped: Number(health.etwMarksDropped),
       quarantineUnremembered: Number(health.etwQuarantineUnremembered),
+      cmdlinesFromCreation: Number(health.etwCmdlinesFromCreation),
+      cmdlinesLost: Number(health.etwCmdlinesLost),
+      creationCmdlinesShed: Number(health.etwCreationCmdlinesShed),
     },
     ringLoss: {
       dropped: Number(health.ringDropped),

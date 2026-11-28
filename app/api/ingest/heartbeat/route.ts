@@ -58,6 +58,7 @@ async function storeBeacon(
         spoolDropped: true,
         enrichDropped: true,
         etwMarksDropped: true,
+        etwCmdlinesLost: true,
         ringDropped: true,
         lossObservedAt: true,
       },
@@ -112,5 +113,8 @@ function storedCounters(beacon: HealthBeacon) {
     execRingDropped: BigInt(beacon.exec_ring_dropped),
     reorderLate: BigInt(beacon.reorder_late),
     reorderForced: BigInt(beacon.reorder_forced),
+    etwCmdlinesFromCreation: BigInt(beacon.etw_cmdlines_from_creation),
+    etwCmdlinesLost: BigInt(beacon.etw_cmdlines_lost),
+    etwCreationCmdlinesShed: BigInt(beacon.etw_creation_cmdlines_shed),
   };
 }

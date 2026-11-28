@@ -79,6 +79,13 @@ export const HealthBeacon = z.object({
   // Absent from an older agent: zero.
   reorder_late: counter.default(0),
   reorder_forced: counter.default(0),
+  // Process starts whose command line the Windows ETW sensor could not read from the process:
+  // those it took from the kernel's creation record instead, those it reported with the image
+  // path, and the creation records its store dropped at the cap (agent#417; zero on other
+  // platforms). Absent from an older agent: zero.
+  etw_cmdlines_from_creation: counter.default(0),
+  etw_cmdlines_lost: counter.default(0),
+  etw_creation_cmdlines_shed: counter.default(0),
 });
 export type HealthBeacon = z.infer<typeof HealthBeacon>;
 
