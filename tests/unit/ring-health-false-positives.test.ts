@@ -152,16 +152,16 @@ describe("the ring-health canary gate judges false positives by analyst verdict 
 
   it("compares the canary's analyst-marked false positives with prod's, not its low-severity ones", async () => {
     rows.detections = [
-      ...detections(PROD_AGENT, 1, "medium", { caseStatus: "false_positive" }),
+      ...detections(PROD_AGENT, 2, "medium", { caseStatus: "false_positive" }),
       ...detections(PROD_AGENT, 20, "low", { caseStatus: "resolved" }),
-      ...detections(CANARY_AGENT, 3, "high", { caseStatus: "false_positive" }),
+      ...detections(CANARY_AGENT, 6, "high", { caseStatus: "false_positive" }),
       ...detections(CANARY_AGENT, 18, "low", { caseStatus: "resolved" }),
     ];
 
     const body = await (await runCron()).json();
 
     expect(body.halted).toEqual([
-      { tenantId: TENANT, ring: "canary_0", reason: "FP rate increased 3.00× (3 vs baseline 1)" },
+      { tenantId: TENANT, ring: "canary_0", reason: "FP rate increased 3.00× (6.00/agent vs baseline 2.00/agent)" },
     ]);
   });
 });

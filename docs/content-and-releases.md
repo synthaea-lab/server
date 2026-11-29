@@ -119,8 +119,18 @@ is a `502`, never a different manifest.
   `restoresVersion` set.
 - **Auto-halt.** The `check-ring-health` job compares each canary ring with `prod` in the same
   tenant and halts the canary's active release when its silent-agent rate exceeds 5 %, its
-  false-positive count is more than twice prod's, or its detection count dropped more than 20 %.
-  A false positive is a detection whose case or fleet case an analyst marked `false_positive`,
+  false-positive rate is more than twice prod's, or its detection rate is more than 20 % below
+  prod's ([`detectRegression`](../lib/content/ring-regression.ts)). Both rates are per agent
+  of the ring over the last 24 hours: the denominator is every agent assigned to the ring, the
+  same population whose detections are counted (an agent that stops reporting is the
+  silent-agent check's business). Counts are not compared because a canary ring is much smaller
+  than prod, so a healthy canary always has fewer detections than prod, and comparing counts
+  halted it. A rate needs evidence behind it, so a comparison makes no judgement below 5 events
+  (provisional, not yet measured): the false-positive check needs at least 5 canary false
+  positives, the detection check at least 5 detections expected in the canary at prod's rate.
+  A canary with no agents is not judged, nor is any canary while prod has no agents. When prod
+  has no false positive there is no rate to multiply, and more than 10 canary false positives
+  halt; when prod has no detection, the detection check is skipped. A false positive is a detection whose case or fleet case an analyst marked `false_positive`,
   whatever its severity; a detection nobody has triaged yet is not counted, nor one triaged
   more than a day after it fired (the window is on the detection's time). No route sets a case
   status yet (#12), so until it lands the false-positive check never fires; and a fleet case's
