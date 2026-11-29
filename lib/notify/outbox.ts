@@ -1,15 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { Prisma, type NotificationChannel, type PrismaClient } from "@prisma/client";
 import { guardOptionsFromEnv } from "./guard";
-import {
-  MAX_DELAY_MS,
-  nextDelayMs,
-  PAUSE_AFTER_FAILED_ROWS,
-  RETENTION_DELIVERED_DAYS,
-  RETENTION_FAILED_DAYS,
-} from "./backoff";
+import { PAUSE_AFTER_FAILED_ROWS, RETENTION_DELIVERED_DAYS, RETENTION_FAILED_DAYS } from "./backoff";
+import { classifyOutcome, type DeliveryOutcome } from "./delivery-outcome";
 import { currentKey, openSecret, openUrl, sealSecret, sealUrl, type Env } from "./secret";
-import { sendWebhook, type SendResult } from "./send";
+import { sendWebhook, type ErrorClass, type SendResult } from "./send";
 import { signBody } from "./sign";
 
 /**
@@ -197,12 +192,13 @@ export interface DeliverDeps {
 
 export type Outcome = "delivered" | "retry" | "failed" | "deferred" | "paused" | "lost";
 
-/** A 2xx is a delivery; these statuses and any network error are retried; any other answer is final. */
-function isRetryable(r: SendResult): boolean {
-  const s = r.statusCode;
-  if (s === undefined) return true; // network error, timeout, TLS, blocked: the schedule decides
-  return s === 408 || s === 425 || s === 429 || s >= 500;
-}
+/** The window `TENANT_PER_MINUTE` counts sends over, and how long an over-rate row waits. */
+const RATE_WINDOW_MS = 60_000;
+/** The `User-Agent` of every send, so a receiver can tell the outbox's requests apart. */
+const USER_AGENT = "synthaea-notify/1";
+/** What a failed send is recorded as when the sender named no error class. */
+const DEFAULT_ERROR_CLASS: ErrorClass = "connect";
+const MS_PER_SECOND = 1000;
 
 /**
  * Sends one claimed row and records the outcome. Never stores the response body. Every write
@@ -216,98 +212,166 @@ export async function deliverOne(
   deps: DeliverDeps = {}
 ): Promise<Outcome> {
   const env = deps.env ?? process.env;
-  const mine = { id: row.id, leaseId: row.leaseId };
-  const write = async (data: Prisma.NotificationUncheckedUpdateManyInput) =>
-    (await db.notification.updateMany({ where: mine, data })).count === 1;
-  const release = (data: Prisma.NotificationUncheckedUpdateManyInput = {}) =>
-    write({ lockedUntil: null, leaseId: null, ...data });
-
-  const sentLastMinute = await db.notification.count({
-    where: { tenantId: row.tenantId, lastAttemptAt: { gt: new Date(now.getTime() - 60_000) } },
-  });
-  if (sentLastMinute >= TENANT_PER_MINUTE) {
+  const lease = leaseOf(db, row);
+  if (await isOverTenantRate(db, row.tenantId, now)) {
     // Over the tenant's rate: the row waits, it is not dropped.
-    await release({ nextAttemptAt: new Date(now.getTime() + 60_000) });
+    await lease.release({ nextAttemptAt: new Date(now.getTime() + RATE_WINDOW_MS) });
     return "deferred";
   }
-
   const channel = await db.notificationChannel.findUnique({ where: { id: row.channelId } });
   if (!channel || channel.status !== "active") {
-    await release();
+    await lease.release();
     return "deferred";
   }
+  const result = await sendRow(row, channel, now, { ...deps, env });
+  const attempt: Attempt = { result, attempts: row.attempts + 1, at: now };
+  return applyOutcome(db, lease, channel, attempt, classifyOutcome(result, attempt.attempts));
+}
 
-  let result: SendResult;
+/** Writes to a claimed row that match only while this tick still holds its lease. */
+interface Lease {
+  /** Whether the write matched the row: `false` once another tick took it over. */
+  write(data: Prisma.NotificationUncheckedUpdateManyInput): Promise<boolean>;
+  /** Gives the row back to the queue, with `data` written alongside. */
+  release(data?: Prisma.NotificationUncheckedUpdateManyInput): Promise<boolean>;
+}
+
+function leaseOf(db: PrismaClient, row: Claimed): Lease {
+  const write = async (data: Prisma.NotificationUncheckedUpdateManyInput) =>
+    (await db.notification.updateMany({ where: { id: row.id, leaseId: row.leaseId }, data })).count === 1;
+  return {
+    write,
+    release: (data = {}) => write({ lockedUntil: null, leaseId: null, ...data }),
+  };
+}
+
+async function isOverTenantRate(db: PrismaClient, tenantId: string, now: Date): Promise<boolean> {
+  const sentInWindow = await db.notification.count({
+    where: { tenantId, lastAttemptAt: { gt: new Date(now.getTime() - RATE_WINDOW_MS) } },
+  });
+  return sentInWindow >= TENANT_PER_MINUTE;
+}
+
+/** What a channel's sealed URL and secrets open to, under the server's keys. */
+export type ChannelCredentials =
+  | { kind: "open"; url: string; secrets: string[] }
+  /** A key is missing or a ciphertext is not authentic. */
+  | { kind: "unreadable" };
+
+type SealedCredentials = Pick<
+  NotificationChannel,
+  "id" | "urlKeyId" | "urlSealed" | "secretKeyId" | "secretSealed" | "prevSecretKeyId" | "prevSecretSealed" | "prevSecretUntil"
+>;
+
+/**
+ * The channel's URL and signing secrets. Rotation overlap: while the previous secret is still
+ * valid, both sign (new first); a previous secret that no longer opens is left out.
+ */
+export function openChannelCredentials(channel: SealedCredentials, now: Date, env: Env): ChannelCredentials {
   const url = openUrl({ keyId: channel.urlKeyId, sealed: channel.urlSealed }, channel.id, env);
   const secret = openSecret({ keyId: channel.secretKeyId, sealed: channel.secretSealed }, channel.id, env);
-  if (url === null || secret === null) {
-    result = { ok: false, errorClass: "blocked" }; // key missing or ciphertext not authentic
-  } else {
-    // Rotation overlap: while the previous secret is still valid, both sign (new first).
-    const secrets = [secret];
-    if (channel.prevSecretSealed && channel.prevSecretKeyId && channel.prevSecretUntil && channel.prevSecretUntil > now) {
-      const prev = openSecret({ keyId: channel.prevSecretKeyId, sealed: channel.prevSecretSealed }, channel.id, env);
-      if (prev !== null) secrets.push(prev);
-    }
-    const body = JSON.stringify(row.payload);
-    // Signed now, not at the tick's start: a row late in a slow batch must still pass a receiver's
-    // freshness window.
-    const headers = {
-      "X-Synthaea-Signature": signBody(secrets, body, Math.floor(Date.now() / 1000)),
-      "User-Agent": "synthaea-notify/1",
-    };
-    const send: Sender =
-      deps.send ?? ((u, b, h) => sendWebhook(u, b, h, { ...guardOptionsFromEnv(env), tenantId: channel.tenantId }));
-    result = await send(url, body, headers);
+  if (url === null || secret === null) return { kind: "unreadable" };
+  const previous = openPreviousSecret(channel, now, env);
+  return { kind: "open", url, secrets: previous === null ? [secret] : [secret, previous] };
+}
+
+function openPreviousSecret(channel: SealedCredentials, now: Date, env: Env): string | null {
+  const { prevSecretKeyId, prevSecretSealed, prevSecretUntil } = channel;
+  if (!prevSecretSealed || !prevSecretKeyId || !prevSecretUntil || prevSecretUntil <= now) return null;
+  return openSecret({ keyId: prevSecretKeyId, sealed: prevSecretSealed }, channel.id, env);
+}
+
+/** Signs and sends the row's payload; credentials that do not open are a `blocked` send. */
+async function sendRow(
+  row: Claimed,
+  channel: NotificationChannel,
+  now: Date,
+  deps: DeliverDeps & { env: Env }
+): Promise<SendResult> {
+  const credentials = openChannelCredentials(channel, now, deps.env);
+  if (credentials.kind === "unreadable") return { ok: false, errorClass: "blocked" };
+  const body = JSON.stringify(row.payload);
+  // Signed now, not at the tick's start: a row late in a slow batch must still pass a receiver's
+  // freshness window.
+  const headers = {
+    "X-Synthaea-Signature": signBody(credentials.secrets, body, Math.floor(Date.now() / MS_PER_SECOND)),
+    "User-Agent": USER_AGENT,
+  };
+  const send: Sender = deps.send
+    ?? ((url, sentBody, sentHeaders) =>
+      sendWebhook(url, sentBody, sentHeaders, { ...guardOptionsFromEnv(deps.env), tenantId: channel.tenantId }));
+  return send(credentials.url, body, headers);
+}
+
+/** One send attempt: its answer, the row's attempt count with it, and when it was made. */
+interface Attempt {
+  result: SendResult;
+  attempts: number;
+  at: Date;
+}
+
+/**
+ * Records `outcome` on the row and its channel; a failed row may pause the channel. "lost" when
+ * the lease ran out and the row is no longer this tick's to write.
+ */
+async function applyOutcome(
+  db: PrismaClient,
+  lease: Lease,
+  channel: NotificationChannel,
+  attempt: Attempt,
+  outcome: DeliveryOutcome
+): Promise<Outcome> {
+  if (!(await lease.write(rowUpdateFor(attempt, outcome)))) return "lost";
+  await db.notificationChannel.update({ where: { id: channel.id }, data: channelUpdateFor(attempt, outcome) });
+  if (outcome.kind === "failed") await pauseAfterRepeatedFailures(db, channel);
+  return outcome.kind;
+}
+
+function rowUpdateFor(attempt: Attempt, outcome: DeliveryOutcome): Prisma.NotificationUncheckedUpdateManyInput {
+  const base = {
+    attempts: attempt.attempts,
+    lastAttemptAt: attempt.at,
+    lastStatus: attempt.result.statusCode ?? null,
+    lockedUntil: null,
+    leaseId: null,
+    lastError: errorOf(attempt.result),
+  };
+  switch (outcome.kind) {
+    case "delivered":
+      return { ...base, deliveredAt: attempt.at };
+    case "paused":
+      // The row is kept and goes out, oldest first, when an admin re-enables the channel.
+      return { ...base, nextAttemptAt: attempt.at };
+    case "retry":
+      return { ...base, nextAttemptAt: new Date(attempt.at.getTime() + outcome.delayMs) };
+    case "failed":
+      return { ...base, failedAt: attempt.at };
   }
+}
 
-  const attempts = row.attempts + 1;
-  const lastError = result.ok ? null : (result.errorClass ?? "connect");
-  const base = { attempts, lastAttemptAt: now, lastStatus: result.statusCode ?? null, lockedUntil: null, leaseId: null };
-
-  if (result.ok) {
-    if (!(await write({ ...base, deliveredAt: now, lastError: null }))) return "lost";
-    await db.notificationChannel.update({
-      where: { id: channel.id },
-      data: { lastStatusCode: result.statusCode ?? null, lastError: null, lastDeliveredAt: now },
-    });
-    return "delivered";
+function channelUpdateFor(attempt: Attempt, outcome: DeliveryOutcome): Prisma.NotificationChannelUpdateInput {
+  const last = { lastStatusCode: attempt.result.statusCode ?? null, lastError: errorOf(attempt.result) };
+  switch (outcome.kind) {
+    case "delivered":
+      return { ...last, lastDeliveredAt: attempt.at };
+    case "paused":
+      return { ...last, status: "paused" };
+    case "retry":
+    case "failed":
+      return last;
   }
+}
 
-  // 410: the receiver says it is gone. The channel pauses at once; the row is kept and goes out,
-  // oldest first, when an admin re-enables it.
-  if (result.statusCode === 410) {
-    if (!(await write({ ...base, lastError, nextAttemptAt: now }))) return "lost";
-    await db.notificationChannel.update({
-      where: { id: channel.id },
-      data: { status: "paused", lastStatusCode: 410, lastError },
-    });
-    return "paused";
-  }
+function errorOf(result: SendResult): string | null {
+  return result.ok ? null : (result.errorClass ?? DEFAULT_ERROR_CLASS);
+}
 
-  let delay: number | null = null;
-  if (isRetryable(result)) {
-    delay = nextDelayMs(attempts);
-    if (delay !== null && result.retryAfterSeconds !== undefined && (result.statusCode === 429 || result.statusCode === 503)) {
-      // Honoured, never shorter than the schedule, capped at the largest step.
-      delay = Math.min(Math.max(delay, result.retryAfterSeconds * 1000), MAX_DELAY_MS);
-    }
-  }
-  const wrote = await write({
-    ...base,
-    lastError,
-    ...(delay === null ? { failedAt: now } : { nextAttemptAt: new Date(now.getTime() + delay) }),
-  });
-  if (!wrote) return "lost";
-  await db.notificationChannel.update({
-    where: { id: channel.id },
-    data: { lastStatusCode: result.statusCode ?? null, lastError },
-  });
-  if (delay !== null) return "retry";
-
-  // Five failed rows in a row pause the channel: counted from the last delivery, or from the
-  // last re-enable if that is later (otherwise one new failure after a re-enable would pause it
-  // again); its rows stay queued.
+/**
+ * `PAUSE_AFTER_FAILED_ROWS` failed rows in a row pause the channel: counted from the last
+ * delivery, or from the last re-enable if that is later (otherwise one new failure after a
+ * re-enable would pause it again); its rows stay queued.
+ */
+async function pauseAfterRepeatedFailures(db: PrismaClient, channel: NotificationChannel): Promise<void> {
   const since = [channel.lastDeliveredAt, channel.pauseCountFrom]
     .filter((d): d is Date => d !== null)
     .sort((x, y) => y.getTime() - x.getTime())[0];
@@ -317,7 +381,6 @@ export async function deliverOne(
   if (failedSince >= PAUSE_AFTER_FAILED_ROWS) {
     await db.notificationChannel.update({ where: { id: channel.id }, data: { status: "paused" } });
   }
-  return "failed";
 }
 
 /**
