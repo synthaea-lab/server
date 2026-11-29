@@ -232,10 +232,10 @@ describe("GET /api/cron/check-ring-health", () => {
     });
     expect(cases[0].description).toBe(
       "Content release v2 for ring canary_0 was automatically halted due to health regression.\n\n" +
-        "Metrics:\n" +
+        "Metrics (rates per agent of the ring over the last 24 hours):\n" +
         "- Silent rate: 50.00% (threshold: 5%)\n" +
-        "- Analyst-marked false positives: 0 (baseline: 0, max increase: 2×; detections not yet triaged are not counted)\n" +
-        "- Detection rate: 0 (baseline: 0, max drop: 20%)\n\n" +
+        "- Analyst-marked false positives: 0.00/agent, 0 over 2 agents (baseline: 0.00/agent, 0 over 1 agents, max increase: 2×; detections not yet triaged are not counted)\n" +
+        "- Detection rate: 0.00/agent, 0 over 2 agents (baseline: 0.00/agent, 0 over 1 agents, max drop: 20%)\n\n" +
         `Reason: ${reason}`
     );
 
@@ -296,9 +296,10 @@ describe("GET /api/cron/check-ring-health", () => {
     ["more than 10 FPs against a baseline of none", [0, 0], [0, 11], "FP rate spike: 11 FPs (baseline: 0)"],
     ["10 FPs against a baseline of none", [0, 0], [0, 10], null],
     ["11 correct low-severity detections against a baseline of none (#78)", [0, 0], [11, 0], null],
-    ["more than twice the baseline FPs", [0, 1], [0, 3], "FP rate increased 3.00× (3 vs baseline 1)"],
-    ["exactly twice the baseline FPs", [0, 1], [0, 2], null],
-    ["a detection drop above 20%", [10, 0], [7, 0], "Detection rate dropped 30% (7 vs baseline 10)"],
+    ["more than twice the baseline FP rate", [0, 2], [0, 5], "FP rate increased 2.50× (5.00/agent vs baseline 2.00/agent)"],
+    ["exactly twice the baseline FP rate", [0, 3], [0, 6], null],
+    ["more than twice the baseline FP rate on fewer than 5 FPs", [0, 1], [0, 4], null],
+    ["a detection drop above 20%", [10, 0], [7, 0], "Detection rate dropped 30% (7.00/agent vs baseline 10.00/agent)"],
     ["a detection drop of 20%", [10, 0], [8, 0], null],
   ])("on %s, halts with the expected reason", async (_label, prod, canary, reason) => {
     const tenant = await createTestTenant();
@@ -313,5 +314,37 @@ describe("GET /api/cron/check-ring-health", () => {
     const body = await (await runCron()).json();
 
     expect(body.halted).toEqual(reason ? [{ tenantId: tenant.id, ring: "canary_2", reason }] : []);
+  });
+
+  it("does not halt a canary with fewer detections than prod but the same rate per agent", async () => {
+    const tenant = await createTestTenant();
+    for (const prodAgent of await agents(tenant.id, "prod", 10, fresh)) {
+      await detections(tenant.id, prodAgent, 3, "low");
+    }
+    for (const canaryAgent of await agents(tenant.id, "canary_2", 2, fresh)) {
+      await detections(tenant.id, canaryAgent, 3, "low");
+    }
+    await release(tenant.id, "canary_2", 1, "active");
+
+    const body = await (await runCron()).json();
+
+    expect(body.halted).toEqual([]);
+  });
+
+  it("halts a canary whose detection rate per agent dropped more than 20% below prod's", async () => {
+    const tenant = await createTestTenant();
+    for (const prodAgent of await agents(tenant.id, "prod", 10, fresh)) {
+      await detections(tenant.id, prodAgent, 3, "low");
+    }
+    const [quietAgent, canaryAgent] = await agents(tenant.id, "canary_2", 2, fresh);
+    await detections(tenant.id, quietAgent, 1, "low");
+    await detections(tenant.id, canaryAgent, 3, "low");
+    await release(tenant.id, "canary_2", 1, "active");
+
+    const body = await (await runCron()).json();
+
+    expect(body.halted).toEqual([
+      { tenantId: tenant.id, ring: "canary_2", reason: "Detection rate dropped 33% (2.00/agent vs baseline 3.00/agent)" },
+    ]);
   });
 });

@@ -3,13 +3,17 @@ import { analystMarkedFalsePositive } from "@/lib/cases/detection-verdict";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
 import { prisma } from "@/lib/prisma";
 import { CANARY_RINGS } from "@/lib/content/rings";
+import {
+  MAX_DETECTION_RATE_DROP,
+  MAX_FALSE_POSITIVE_RATE_INCREASE,
+  MAX_SILENT_RATE,
+  detectRegression,
+  perAgent,
+  perAgentRate,
+  type RingMetrics,
+} from "@/lib/content/ring-regression";
 
 const SILENCE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
-
-// Auto-halt criteria (from the content-ring design)
-const MAX_SILENT_RATE = 0.05;           // 5% silent agents
-const MAX_FP_RATE_INCREASE = 2.0;       // 2× baseline FP rate
-const MAX_DETECTION_RATE_DROP = 0.20;   // 20% detection rate drop
 
 /**
  * GET /api/cron/check-ring-health
@@ -20,7 +24,7 @@ const MAX_DETECTION_RATE_DROP = 0.20;   // 20% detection rate drop
  *
  * Flow:
  * 1. For each tenant + ring combination:
- * 2. Calculate health metrics: silent rate, FP rate, detection rate
+ * 2. Calculate health metrics: silent rate, FP and detection rates per agent
  * 3. Compare against baseline (prod ring metrics)
  * 4. If regression detected → auto-halt content release
  * 5. Create case for SOC notification
@@ -57,62 +61,8 @@ export async function GET(req: NextRequest) {
         // Check for regression
         const regression = detectRegression(canaryMetrics, prodMetrics);
 
-        if (regression) {
-          // Find active content release for this ring
-          const release = await prisma.contentRelease.findFirst({
-            where: {
-              tenantId: tenant.id,
-              ring,
-              status: "active",
-            },
-            orderBy: { releaseVersion: "desc" },
-          });
-
-          if (release) {
-            // Auto-halt release
-            await prisma.contentRelease.update({
-              where: { id: release.id },
-              data: { status: "halted" },
-            });
-
-            // Create case for SOC
-            await prisma.case.create({
-              data: {
-                tenantId: tenant.id,
-                title: `Auto-halt: ${ring} deployment regression`,
-                description: `Content release v${release.releaseVersion} for ring ${ring} was automatically halted due to health regression.\n\nMetrics:\n- Silent rate: ${(canaryMetrics.silentRate * 100).toFixed(2)}% (threshold: ${(MAX_SILENT_RATE * 100).toFixed(0)}%)\n- Analyst-marked false positives: ${canaryMetrics.falsePositiveCount} (baseline: ${prodMetrics.falsePositiveCount}, max increase: ${MAX_FP_RATE_INCREASE}×; detections not yet triaged are not counted)\n- Detection rate: ${canaryMetrics.detectionCount} (baseline: ${prodMetrics.detectionCount}, max drop: ${(MAX_DETECTION_RATE_DROP * 100).toFixed(0)}%)\n\nReason: ${regression}`,
-                severity: "high",
-                status: "open",
-              },
-            });
-
-            // Audit log
-            await prisma.auditLog.create({
-              data: {
-                tenantId: tenant.id,
-                userId: "system",
-                action: "content.release.auto_halt",
-                resource: `content_releases/${release.id}`,
-                details: {
-                  ring,
-                  releaseVersion: release.releaseVersion,
-                  reason: regression,
-                  metrics: {
-                    canary: canaryMetrics,
-                    baseline: prodMetrics,
-                  },
-                },
-              },
-            });
-
-            halted.push({
-              tenantId: tenant.id,
-              ring,
-              reason: regression,
-            });
-
-            console.log(`Auto-halted: tenant=${tenant.name}, ring=${ring}, reason=${regression}`);
-          }
+        if (regression && (await haltActiveRelease(tenant, ring, { canary: canaryMetrics, baseline: prodMetrics }, regression))) {
+          halted.push({ tenantId: tenant.id, ring, reason: regression });
         }
       }
     }
@@ -134,7 +84,7 @@ export async function GET(req: NextRequest) {
 /**
  * Calculate health metrics for a ring
  */
-async function calculateRingMetrics(tenantId: string, ring: string) {
+async function calculateRingMetrics(tenantId: string, ring: string): Promise<RingMetrics> {
   // Count agents in ring
   const totalAgents = await prisma.agent.count({
     where: { tenantId, ring },
@@ -200,47 +150,66 @@ async function calculateRingMetrics(tenantId: string, ring: string) {
   };
 }
 
+/** The SOC case's account of an auto-halt; called only for rings with agents (a regression). */
+function haltCaseDescription(
+  releaseVersion: number,
+  ring: string,
+  { canary, baseline }: RingComparison,
+  reason: string
+): string {
+  const falsePositiveRate = (metrics: RingMetrics) => perAgent(perAgentRate(metrics.falsePositiveCount, metrics));
+  const detectionRate = (metrics: RingMetrics) => perAgent(perAgentRate(metrics.detectionCount, metrics));
+  return (
+    `Content release v${releaseVersion} for ring ${ring} was automatically halted due to health regression.\n\n` +
+    "Metrics (rates per agent of the ring over the last 24 hours):\n" +
+    `- Silent rate: ${(canary.silentRate * 100).toFixed(2)}% (threshold: ${(MAX_SILENT_RATE * 100).toFixed(0)}%)\n` +
+    `- Analyst-marked false positives: ${falsePositiveRate(canary)}, ${canary.falsePositiveCount} over ${canary.totalAgents} agents ` +
+    `(baseline: ${falsePositiveRate(baseline)}, ${baseline.falsePositiveCount} over ${baseline.totalAgents} agents, ` +
+    `max increase: ${MAX_FALSE_POSITIVE_RATE_INCREASE}×; detections not yet triaged are not counted)\n` +
+    `- Detection rate: ${detectionRate(canary)}, ${canary.detectionCount} over ${canary.totalAgents} agents ` +
+    `(baseline: ${detectionRate(baseline)}, ${baseline.detectionCount} over ${baseline.totalAgents} agents, ` +
+    `max drop: ${(MAX_DETECTION_RATE_DROP * 100).toFixed(0)}%)\n\n` +
+    `Reason: ${reason}`
+  );
+}
+
+type RingComparison = { canary: RingMetrics; baseline: RingMetrics };
+
 /**
- * Detect regression by comparing canary metrics vs baseline (prod)
- * Returns reason string if regression detected, null otherwise
+ * Halts the ring's latest active release, opens a SOC case and audits it. Returns false, doing
+ * nothing, when the ring has no active release.
  */
-function detectRegression(
-  canary: ReturnType<typeof calculateRingMetrics> extends Promise<infer T> ? T : never,
-  baseline: ReturnType<typeof calculateRingMetrics> extends Promise<infer T> ? T : never
-): string | null {
-  // Skip check if no agents in canary ring
-  if (canary.totalAgents === 0) {
-    return null;
-  }
+async function haltActiveRelease(
+  tenant: { id: string; name: string },
+  ring: string,
+  metrics: RingComparison,
+  reason: string
+): Promise<boolean> {
+  const release = await prisma.contentRelease.findFirst({
+    where: { tenantId: tenant.id, ring, status: "active" },
+    orderBy: { releaseVersion: "desc" },
+  });
+  if (!release) return false;
 
-  // Skip check if no agents in baseline ring (can't compare)
-  if (baseline.totalAgents === 0) {
-    return null;
-  }
-
-  // Check 1: Silent agent rate
-  if (canary.silentRate > MAX_SILENT_RATE) {
-    return `Silent agent rate ${(canary.silentRate * 100).toFixed(2)}% exceeds threshold ${(MAX_SILENT_RATE * 100).toFixed(0)}%`;
-  }
-
-  // Check 2: FP rate increase (only if baseline has FPs)
-  if (baseline.falsePositiveCount > 0) {
-    const fpRateIncrease = canary.falsePositiveCount / baseline.falsePositiveCount;
-    if (fpRateIncrease > MAX_FP_RATE_INCREASE) {
-      return `FP rate increased ${fpRateIncrease.toFixed(2)}× (${canary.falsePositiveCount} vs baseline ${baseline.falsePositiveCount})`;
-    }
-  } else if (canary.falsePositiveCount > 10) {
-    // If baseline has no FPs but canary has >10, flag it
-    return `FP rate spike: ${canary.falsePositiveCount} FPs (baseline: 0)`;
-  }
-
-  // Check 3: Detection rate drop (only if baseline has detections)
-  if (baseline.detectionCount > 0) {
-    const detectionRateDrop = 1 - (canary.detectionCount / baseline.detectionCount);
-    if (detectionRateDrop > MAX_DETECTION_RATE_DROP) {
-      return `Detection rate dropped ${(detectionRateDrop * 100).toFixed(0)}% (${canary.detectionCount} vs baseline ${baseline.detectionCount})`;
-    }
-  }
-
-  return null;
+  await prisma.contentRelease.update({ where: { id: release.id }, data: { status: "halted" } });
+  await prisma.case.create({
+    data: {
+      tenantId: tenant.id,
+      title: `Auto-halt: ${ring} deployment regression`,
+      description: haltCaseDescription(release.releaseVersion, ring, metrics, reason),
+      severity: "high",
+      status: "open",
+    },
+  });
+  await prisma.auditLog.create({
+    data: {
+      tenantId: tenant.id,
+      userId: "system",
+      action: "content.release.auto_halt",
+      resource: `content_releases/${release.id}`,
+      details: { ring, releaseVersion: release.releaseVersion, reason, metrics },
+    },
+  });
+  console.log(`Auto-halted: tenant=${tenant.name}, ring=${ring}, reason=${reason}`);
+  return true;
 }
