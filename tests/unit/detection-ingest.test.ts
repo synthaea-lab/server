@@ -673,6 +673,19 @@ describe("POST /api/ingest/detection", () => {
     expect(db.detection.create).not.toHaveBeenCalled();
   });
 
+  it("refuses a body that is not valid JSON with a 400 counted as a 4xx, not a 500", async () => {
+    const response = await POST(new NextRequest("http://localhost/api/ingest/detection", {
+      method: "POST",
+      headers,
+      body: "{\"timestamp_ns\": 1,",
+    }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Body is not valid JSON" });
+    expect(db.detection.create).not.toHaveBeenCalled();
+    // received, accepted, skipped, refused_4xx, refused_5xx
+    expect(stats().map((v) => v.slice(4, 9))).toEqual([[1, 0, 0, 1, 0]]);
+  });
+
   describe("ingest health (#899)", () => {
     const body = {
       timestamp_ns: 1_700_000_000_000_000_000,
