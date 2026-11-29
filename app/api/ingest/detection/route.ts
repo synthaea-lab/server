@@ -1,123 +1,96 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { authenticateAgent } from "@/lib/access/agent-auth";
+import { authenticateAgent, type AuthenticatedAgent } from "@/lib/access/agent-auth";
 import { z } from "zod";
-import { createHash } from "node:crypto";
-import { extractObservations, recordObservations } from "@/lib/prevalence/prevalence";
-import { parseDetectionPayload } from "@/lib/ingest/detection-payload";
-import { acceptedOutcome, recordIngest, refusedOutcome, lagOf } from "@/lib/ingest/stats";
+import { parseDetectionPayload, type StoredDetectionPayload } from "@/lib/ingest/detection-payload";
+import { parseIngestKey, storeDetection, type DetectionStoreOutcome } from "@/lib/ingest/detection-store";
+import { acceptedOutcome, recordIngest, refusedOutcome, lagOf, type IngestOutcome } from "@/lib/ingest/stats";
 
-export async function POST(req: NextRequest) {
-  // Known once the certificate is checked: a refusal or failure after that is counted for it (#899).
-  let known: { id: string; tenantId: string } | null = null;
-  const count = (outcome: ReturnType<typeof acceptedOutcome>, now = new Date()) =>
-    known ? recordIngest(prisma, known.tenantId, known.id, "detection", outcome, now) : Promise.resolve();
-  try {
-    const auth = await authenticateAgent(req);
-    if ("response" in auth) return auth.response;
-    const { agent } = auth;
-    known = agent;
+/** A request carries one detection, so every outcome counts one received. */
+const DETECTIONS_PER_REQUEST = 1;
 
-    // Parse and validate detection payload
-    const body = await req.json();
-    const detection = parseDetectionPayload(body);
-    const rawIngestId = req.headers.get("Idempotency-Key");
-    const ingestId = rawIngestId === null ? null : z.string().uuid().parse(rawIngestId);
-    const ingestPayloadHash = ingestId === null
-      ? null
-      : createHash("sha256").update(JSON.stringify(body)).digest("hex");
-
-    // Store detection
-    try {
-      await prisma.detection.create({
-        data: {
-          tenantId: agent.tenantId,
-          agentId: agent.id,
-          ingestId,
-          ingestPayloadHash,
-          timestamp: detection.timestamp,
-          technique: detection.technique,
-          severity: detection.severity,
-          event: detection.event,
-          meta: detection.meta,
-        },
-      });
-    } catch (error) {
-      if (ingestId === null || !isUniqueViolation(error)) throw error;
-      const existing = await prisma.detection.findUnique({
-        where: { agentId_ingestId: { agentId: agent.id, ingestId } },
-        select: { ingestPayloadHash: true },
-      });
-      if (!existing || existing.ingestPayloadHash !== ingestPayloadHash) {
-        await count(refusedOutcome(409, 1));
-        return NextResponse.json(
-          { error: "Idempotency key reused for a different detection" },
-          { status: 409 }
-        );
-      }
-      await prisma.agent.update({
-        where: { id: agent.id },
-        data: { lastSeen: new Date() },
-      });
-      // A replay the server already had: taken, and not late (it was counted the first time).
-      await count(acceptedOutcome(1, 0, null));
-      return NextResponse.json({ status: "accepted" });
-    }
-
-    // A cut is otherwise visible only on the stored row: say which agent sends padded or
-    // oversized evidence, with the counts and never the payload (#1060).
-    if (detection.meta.events_cut) {
-      console.warn("Detection evidence cut:", JSON.stringify({
-        agentId: agent.id,
-        tenantId: agent.tenantId,
-        ...detection.meta.events_cut,
-      }));
-    }
-
-    // Fleet prevalence (issue #76). Best effort: the detection is already
-    // stored, and a counter failure must not make the agent retry and
-    // duplicate it.
-    try {
-      await recordObservations(
-        prisma,
-        agent.tenantId,
-        agent.id,
-        detection.timestamp,
-        extractObservations(detection.event)
-      );
-    } catch (error) {
-      console.error("Prevalence update failed:", error);
-    }
-
-    // Update agent last-seen timestamp
-    await prisma.agent.update({
-      where: { id: agent.id },
-      data: { lastSeen: new Date() },
-    });
-
-    const now = new Date();
-    await count(acceptedOutcome(1, 0, lagOf([detection.timestamp], now)), now);
-    return NextResponse.json({ status: "accepted" });
-  } catch (error) {
-    console.error("Detection ingest error:", error);
-
-    if (error instanceof z.ZodError) {
-      await count(refusedOutcome(400, 1));
-      return NextResponse.json(
-        { error: "Invalid payload", details: error.errors },
-        { status: 400 }
-      );
-    }
-
-    await count(refusedOutcome(500, 1));
-    return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
-    );
+/** Thrown when the body cannot be read as JSON: the agent's fault, a 400, not a 500. */
+class MalformedJsonBody extends Error {
+  constructor(cause: unknown) {
+    super("Body is not valid JSON", { cause });
+    this.name = new.target.name;
   }
 }
 
-function isUniqueViolation(error: unknown): boolean {
-  return typeof error === "object" && error !== null
-    && "code" in error && error.code === "P2002";
+/**
+ * POST /api/ingest/detection
+ * Agent endpoint: one `schema::Detection` (or the legacy shape), optionally keyed by an
+ * `Idempotency-Key` UUID so a retry is acknowledged instead of stored twice.
+ */
+export async function POST(req: NextRequest) {
+  // Known once the certificate is checked: a refusal or failure after that is counted for it (#899).
+  let known: AuthenticatedAgent | null = null;
+  try {
+    const auth = await authenticateAgent(req);
+    if ("response" in auth) return auth.response;
+    known = auth.agent;
+    return await ingestDetection(req, known);
+  } catch (error) {
+    console.error("Detection ingest error:", error);
+    const refusal = refusalFor(error);
+    if (known) await countIngest(known, refusedOutcome(refusal.status, DETECTIONS_PER_REQUEST));
+    return NextResponse.json(refusal.body, { status: refusal.status });
+  }
+}
+
+async function ingestDetection(req: NextRequest, agent: AuthenticatedAgent): Promise<NextResponse> {
+  const body = await readJsonBody(req);
+  const detection = parseDetectionPayload(body);
+  const key = parseIngestKey(req.headers.get("Idempotency-Key"), body);
+  const outcome = await storeDetection(prisma, agent, detection, key);
+  return answerOutcome(outcome, agent, detection);
+}
+
+async function readJsonBody(req: NextRequest): Promise<unknown> {
+  try {
+    return await req.json();
+  } catch (error) {
+    throw new MalformedJsonBody(error);
+  }
+}
+
+async function answerOutcome(
+  outcome: DetectionStoreOutcome,
+  agent: AuthenticatedAgent,
+  detection: StoredDetectionPayload
+): Promise<NextResponse> {
+  switch (outcome.kind) {
+    case "stored": {
+      const now = new Date();
+      await countIngest(agent, acceptedOutcome(DETECTIONS_PER_REQUEST, 0, lagOf([detection.timestamp], now)), now);
+      return NextResponse.json({ status: "accepted" });
+    }
+    case "replayed":
+      // A replay the server already had: taken, and not late (it was counted the first time).
+      await countIngest(agent, acceptedOutcome(DETECTIONS_PER_REQUEST, 0, null));
+      return NextResponse.json({ status: "accepted" });
+    case "keyConflict":
+      await countIngest(agent, refusedOutcome(409, DETECTIONS_PER_REQUEST));
+      return NextResponse.json(
+        { error: "Idempotency key reused for a different detection" },
+        { status: 409 }
+      );
+  }
+}
+
+type Refusal = { status: number; body: Record<string, unknown> };
+
+/** The answer to an error the ingest threw: the agent's fault is a 400, anything else a 500. */
+function refusalFor(error: unknown): Refusal {
+  if (error instanceof MalformedJsonBody) {
+    return { status: 400, body: { error: error.message } };
+  }
+  if (error instanceof z.ZodError) {
+    return { status: 400, body: { error: "Invalid payload", details: error.errors } };
+  }
+  return { status: 500, body: { error: "Internal server error" } };
+}
+
+function countIngest(agent: AuthenticatedAgent, outcome: IngestOutcome, now = new Date()): Promise<void> {
+  return recordIngest(prisma, agent.tenantId, agent.id, "detection", outcome, now);
 }
