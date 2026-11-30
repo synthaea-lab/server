@@ -24,21 +24,24 @@ import {
   type SourceLine,
 } from "@/lib/ioc/feed";
 
-/** Spellings of a kind that feeds use, mapped to the engine's three. Anything else is refused. */
-const KIND_ALIASES: Record<string, IocKind> = {
-  sha256: "sha256",
-  "sha-256": "sha256",
-  ip: "ip",
-  ipv4: "ip",
-  ipv6: "ip",
-  "ip-src": "ip",
-  "ip-dst": "ip",
-  "ip_src": "ip",
-  "ip_dst": "ip",
-  domain: "domain",
-  fqdn: "domain",
-  hostname: "domain",
-};
+/**
+ * Spellings of a kind that feeds use, mapped to the engine's three. Anything else is refused.
+ * A `Map`, not an object literal: a cell reading `constructor` must not find Object.prototype's.
+ */
+const KIND_ALIASES = new Map<string, IocKind>([
+  ["sha256", "sha256"],
+  ["sha-256", "sha256"],
+  ["ip", "ip"],
+  ["ipv4", "ip"],
+  ["ipv6", "ip"],
+  ["ip-src", "ip"],
+  ["ip-dst", "ip"],
+  ["ip_src", "ip"],
+  ["ip_dst", "ip"],
+  ["domain", "domain"],
+  ["fqdn", "domain"],
+  ["hostname", "domain"],
+]);
 
 export interface CsvFeedInput extends Omit<FeedInput, "text"> {
   csv: string;
@@ -206,7 +209,7 @@ function rowLine({ line, fields }: CsvRecord, columns: CsvColumns, defaultKind: 
     return defaultKind === undefined ? refusedLine(line, "unknown_kind", value) : { line, text: `${defaultKind}:${value.trim()}` };
   }
   const rawKind = fields[columns.typeAt] ?? "";
-  const kind: IocKind | undefined = KIND_ALIASES[rawKind.trim().toLowerCase()];
+  const kind = KIND_ALIASES.get(rawKind.trim().toLowerCase());
   return kind === undefined ? refusedLine(line, "unknown_kind", rawKind) : { line, text: `${kind}:${value.trim()}` };
 }
 
