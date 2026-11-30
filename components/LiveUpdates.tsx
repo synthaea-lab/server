@@ -37,9 +37,9 @@ export function LiveUpdates() {
         // The next tick asks again: a live page must not break on one lost request.
       }
     };
-    poll();
+    void poll();
     const timer = setInterval(() => {
-      poll();
+      void poll();
       tick((n) => n + 1);
     }, POLL_MS);
     return () => {
