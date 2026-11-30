@@ -4,6 +4,7 @@ import { formatTime } from "@/lib/ui/time";
 import { Badge } from "@/components/ui/Badge";
 import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
 import { WebhookRowActions } from "@/components/notify/WebhookRowActions";
+import { ownValue } from "@/lib/ui/own-value";
 
 const CHANNEL_STATUS_TONE: Record<string, Tone> = {
   active: "success",
@@ -55,7 +56,7 @@ function WebhookStatusCell({ webhook }: { webhook: WebhookView }) {
   const { resendable, superseded } = webhook.failed;
   return (
     <Td className="max-w-xs">
-      <Badge tone={CHANNEL_STATUS_TONE[webhook.status] ?? "neutral"} dot>
+      <Badge tone={ownValue(CHANNEL_STATUS_TONE, webhook.status) ?? "neutral"} dot>
         {webhook.status}
       </Badge>
       {webhook.status === "paused" && (

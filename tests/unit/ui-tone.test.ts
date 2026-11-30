@@ -25,3 +25,14 @@ describe("caseStatusLabel", () => {
     expect(caseStatusLabel("weird")).toBe("weird");
   });
 });
+
+describe("lookups keyed by stored data", () => {
+  // A plain-object table once answered `constructor` with Object.prototype's function.
+  it("treat a prototype name as unknown, never as a member of Object.prototype", () => {
+    for (const name of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      expect(severityTone(name), name).toBe("neutral");
+      expect(caseStatusTone(name), name).toBe("neutral");
+      expect(caseStatusLabel(name), name).toBe(name);
+    }
+  });
+});
