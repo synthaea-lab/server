@@ -57,9 +57,9 @@ describe("fleetView", () => {
     expect(fleetView("sensors")).toBe("sensors");
     expect(fleetView("bogus")).toBe("hosts");
   });
-  it("keeps the bare page for the hosts view, the address notifications link to", () => {
-    expect(fleetViewHref("hosts")).toBe("/console/ops");
-    expect(fleetViewHref("rings")).toBe("/console/ops?view=rings");
+  it("keeps the bare page for the hosts view", () => {
+    expect(fleetViewHref("hosts")).toBe("/console/hosts");
+    expect(fleetViewHref("sensors")).toBe("/console/hosts?view=sensors");
   });
 });
 

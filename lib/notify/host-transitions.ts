@@ -138,7 +138,7 @@ export async function evaluateHostTransitions(
             subject: agent.id,
             occurredAt: now,
             data: {
-              subject: { id: agent.id, hostname: agent.hostname ?? null, console_url: consoleUrl(env, "/console/ops") },
+              subject: { id: agent.id, hostname: agent.hostname ?? null, console_url: consoleUrl(env, `/console/hosts/${agent.id}`) },
               change: {
                 from: notified,
                 to: current,

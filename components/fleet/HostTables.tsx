@@ -5,6 +5,8 @@ import { etwSheddingSummary, iocFeedSummary, misorderingSummary, ringLossSummary
 import { fleetViewHref, hostSignals } from "@/lib/fleet/view";
 import { formatAge, formatTime } from "@/lib/ui/time";
 import { HostStatusBadge } from "@/components/StateBadges";
+import { HostLink } from "@/components/EntityLinks";
+import type { HostCounts } from "@/lib/fleet/host-activity";
 import { Badge } from "@/components/ui/Badge";
 import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
 
@@ -18,8 +20,8 @@ type Health = NonNullable<FleetAgent["health"]>;
 function HostCell({ agent }: { agent: FleetAgent }) {
   return (
     <Td className="whitespace-nowrap">
-      <span className="block font-mono text-xs font-medium text-fg">{agent.hostname ?? agent.id}</span>
-      {agent.health && <span className="text-2xs text-fg-subtle">agent {agent.health.agentVersion}</span>}
+      <HostLink id={agent.id} hostname={agent.hostname} />
+      {agent.health && <span className="block text-2xs text-fg-subtle">agent {agent.health.agentVersion}</span>}
     </Td>
   );
 }
@@ -29,24 +31,8 @@ function BeaconTd({ agent, numeric = false, children }: { agent: FleetAgent; num
   return <Td numeric={numeric}>{agent.health ? children(agent.health) : "—"}</Td>;
 }
 
-function Signals({ health }: { health: Health }) {
-  const signals = hostSignals(health);
-  if (signals.length === 0) return <span className="text-fg-subtle">none</span>;
-  return (
-    <span className="flex flex-wrap gap-1">
-      {signals.map((signal) => (
-        <Link key={signal.label} href={fleetViewHref(signal.view)}>
-          <Badge tone="warning">
-            <span className="tabular-nums">{signal.count}</span> {signal.label}
-          </Badge>
-        </Link>
-      ))}
-    </span>
-  );
-}
-
-/** Status, ring and the beacon's verdicts: the table an operator scans first. */
-export function HostsTable({ agents, now }: { agents: FleetAgent[]; now: Date }) {
+/** Status, activity and the beacon's verdicts: the table an operator scans first. */
+export function HostsTable({ agents, counts, now }: { agents: FleetAgent[]; counts: Map<string, HostCounts>; now: Date }) {
   return (
     <Table label="Hosts">
       <THead>
@@ -54,15 +40,13 @@ export function HostsTable({ agents, now }: { agents: FleetAgent[]; now: Date })
         <Th>Status</Th>
         <Th>Ring</Th>
         <Th>Last heartbeat</Th>
-        <Th>Silent sensors</Th>
-        <Th>Telemetry loss</Th>
-        <Th>Losses since start</Th>
+        <Th align="right">Open cases</Th>
+        <Th align="right">Detections, 24 h</Th>
+        <Th>Health</Th>
       </THead>
       <TBody>
         {agents.map((agent) => {
-          // A silent host's last beacon is old news: its verdicts are unknown now, not "none".
-          const reported = agent.status === "silent" ? null : agent.health;
-          const silentSensors = agent.health?.sensors.filter((s) => s.silent).map((s) => s.name) ?? [];
+          const openCases = counts.get(agent.id)?.openCases ?? 0;
           return (
             <Tr key={agent.id}>
               <HostCell agent={agent} />
@@ -73,16 +57,45 @@ export function HostsTable({ agents, now }: { agents: FleetAgent[]; now: Date })
               <Td className="whitespace-nowrap" title={formatTime(new Date(agent.lastSeen))}>
                 {formatAge(new Date(agent.lastSeen), now)}
               </Td>
-              <Td>{reported ? silentSensors.join(", ") || "none" : "—"}</Td>
+              <Td numeric>{openCases ? <Badge tone="danger">{openCases}</Badge> : 0}</Td>
+              <Td numeric>{counts.get(agent.id)?.recentDetections ?? 0}</Td>
               <Td>
-                {!reported ? "—" : reported.recentLoss ? <span className="text-warning">Lost telemetry in the last 10 min</span> : "none recent"}
+                <HealthFindings agent={agent} />
               </Td>
-              <Td>{agent.health ? <Signals health={agent.health} /> : "—"}</Td>
             </Tr>
           );
         })}
       </TBody>
     </Table>
+  );
+}
+
+/**
+ * What is wrong with a host's telemetry, in a few chips: its silent sensors, a recent loss, and the
+ * loss counters that moved. A silent host's last beacon is old news: unknown now, not "none".
+ */
+export function HealthFindings({ agent }: { agent: FleetAgent }) {
+  const health = agent.status === "silent" ? null : agent.health;
+  if (!health) return <span className="text-fg-subtle">—</span>;
+  const silentSensors = health.sensors.filter((sensor) => sensor.silent);
+  const signals = hostSignals(health);
+  if (silentSensors.length === 0 && !health.recentLoss && signals.length === 0) return <span className="text-fg-subtle">No loss</span>;
+  return (
+    <span className="flex max-w-md flex-wrap gap-1">
+      {silentSensors.map((sensor) => (
+        <Badge key={sensor.name} tone="danger">
+          <span className="font-mono">{sensor.name}</span> silent
+        </Badge>
+      ))}
+      {health.recentLoss && <Badge tone="warning">Lost telemetry in the last 10 min</Badge>}
+      {signals.map((signal) => (
+        <Link key={signal.label} href={fleetViewHref(signal.view)}>
+          <Badge>
+            <span className="tabular-nums">{signal.count}</span> {signal.label}
+          </Badge>
+        </Link>
+      ))}
+    </span>
   );
 }
 

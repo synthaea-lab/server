@@ -56,13 +56,12 @@ export function hostSignals(health: Health): HostSignal[] {
   return signals.filter((signal) => signal.count > 0);
 }
 
-/** The views of the fleet page: one focused table each, instead of one table of every counter. */
+/** The views of the hosts directory: one focused table each, instead of one table of every counter. */
 export const FLEET_VIEWS = [
   { key: "hosts", label: "Hosts" },
   { key: "pipeline", label: "Agent pipeline" },
   { key: "sensors", label: "Sensors" },
   { key: "ingest", label: "Ingest" },
-  { key: "rings", label: "Content rings" },
 ] as const;
 
 export type FleetView = (typeof FLEET_VIEWS)[number]["key"];
@@ -72,7 +71,7 @@ export function fleetView(param: string | string[] | undefined): FleetView {
   return FLEET_VIEWS.find((view) => view.key === param)?.key ?? "hosts";
 }
 
-/** The fleet page's address for a view; the hosts view is the bare page, as notifications link to it. */
+/** The hosts directory's address for a view; the hosts view is the bare page. */
 export function fleetViewHref(view: FleetView): string {
-  return view === "hosts" ? "/console/ops" : `/console/ops?view=${view}`;
+  return view === "hosts" ? "/console/hosts" : `/console/hosts?view=${view}`;
 }

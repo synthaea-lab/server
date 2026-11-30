@@ -12,6 +12,7 @@ import { CaseStatusBadge, HostStatusBadge, SeverityBadge } from "@/components/St
 import { Badge, Dot } from "@/components/ui/Badge";
 import { EmptyState, PageHeader, Panel, Section } from "@/components/ui/Page";
 import { Stat } from "@/components/ui/Stat";
+import { HostLink } from "@/components/EntityLinks";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Overview" };
@@ -56,14 +57,14 @@ function Stats({ overview }: { overview: Overview }) {
         value={overview.hosts}
         tone={silent ? "danger" : degraded ? "warning" : overview.hosts ? "success" : undefined}
         detail={overview.hosts ? `${overview.hostsByStatus.healthy} healthy` : "No agent enrolled yet"}
-        href="/console/ops"
+        href="/console/hosts"
       />
       <Stat
         label="Need attention"
         value={silent + degraded}
         tone={silent + degraded ? "warning" : "success"}
         detail={`${silent} silent · ${degraded} degraded`}
-        href="/console/ops"
+        href="/console/hosts"
       />
     </div>
   );
@@ -101,7 +102,7 @@ function AttentionList({ overview, now }: { overview: Overview; now: Date }) {
     <Section
       title="Hosts needing attention"
       description="Silent, or degraded by a quiet sensor or lost telemetry."
-      aside={<Link href="/console/ops" className="text-xs font-medium text-accent hover:underline">Fleet →</Link>}
+      aside={<Link href="/console/hosts" className="text-xs font-medium text-accent hover:underline">All hosts →</Link>}
     >
       {overview.attention.length === 0 ? (
         <Panel className="p-4">
@@ -120,7 +121,9 @@ function AttentionList({ overview, now }: { overview: Overview; now: Date }) {
         <Panel className="divide-y divide-line">
           {overview.attention.map((agent) => (
             <div key={agent.id} className="flex items-center gap-3 px-4 py-3">
-              <span className="min-w-0 flex-1 truncate font-mono text-xs text-fg">{agent.hostname ?? agent.id}</span>
+              <span className="min-w-0 flex-1 truncate">
+                <HostLink id={agent.id} hostname={agent.hostname} />
+              </span>
               <HostStatusBadge status={agent.status} />
               <span className="w-20 shrink-0 text-right text-xs text-fg-subtle" title={formatTime(new Date(agent.lastSeen))}>
                 {formatAge(new Date(agent.lastSeen), now)}
@@ -138,7 +141,7 @@ function RingStrip({ overview }: { overview: Overview }) {
     <Section
       title="Content rollout"
       description="The rule and model content each ring is offered."
-      aside={<Link href="/console/ops?view=rings" className="text-xs font-medium text-accent hover:underline">Rings →</Link>}
+      aside={<Link href="/console/content" className="text-xs font-medium text-accent hover:underline">Content →</Link>}
     >
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {overview.rings.map((ring) => (

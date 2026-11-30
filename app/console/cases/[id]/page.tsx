@@ -11,6 +11,7 @@ import { CaseStatusBadge, SeverityBadge } from "@/components/StateBadges";
 import { Badge } from "@/components/ui/Badge";
 import { DefinitionList } from "@/components/ui/DefinitionList";
 import { PageHeader, Panel, Section } from "@/components/ui/Page";
+import { HostLink } from "@/components/EntityLinks";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Case" };
@@ -84,7 +85,7 @@ export default async function CaseDetailPage({ params }: { params: { id: string 
                 <SeverityBadge severity={detection.severity} />
               </div>
               <p className="mt-1 text-xs text-fg-subtle">
-                {formatTime(detection.timestamp)} · host <span className="font-mono" title={detection.agentId}>{detection.agentId.slice(0, 8)}</span>
+                {formatTime(detection.timestamp)} · host <HostLink id={detection.agentId} />
               </p>
               <PrevalenceLines triage={detail.prevalence[detection.id]} />
             </li>

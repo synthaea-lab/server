@@ -5,6 +5,7 @@ import { CaseStatusBadge, SeverityBadge } from "@/components/StateBadges";
 import { LinkButton } from "@/components/ui/Button";
 import { EmptyState } from "@/components/ui/Page";
 import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
+import { HostLink } from "@/components/EntityLinks";
 
 /**
  * The rows of one page of a search (#61). Plain server markup: every string is rendered as text,
@@ -30,8 +31,8 @@ function DetectionRows({ rows }: { rows: DetectionRow[] }) {
               <SeverityBadge severity={row.severity} />
             </Td>
             <Td>{row.title ?? "–"}</Td>
-            <Td mono title={row.agentId}>
-              {row.agentId.slice(0, 8)}
+            <Td>
+              <HostLink id={row.agentId} />
             </Td>
             <Td>
               {row.caseId ? (

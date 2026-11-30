@@ -11,6 +11,7 @@ import { CaseStatusBadge, SeverityBadge } from "@/components/StateBadges";
 import { DefinitionList } from "@/components/ui/DefinitionList";
 import { Footnote, PageHeader, Section } from "@/components/ui/Page";
 import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
+import { HostLink } from "@/components/EntityLinks";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Fleet case" };
@@ -56,7 +57,7 @@ export default async function FleetCasePage({ params }: { params: { id: string }
             value: (
               <span className="flex flex-col gap-0.5 font-mono text-xs">
                 {fleetCase.agents.map((a) => (
-                  <span key={a.id}>{a.hostname ?? a.id}</span>
+                  <HostLink key={a.id} id={a.id} hostname={a.hostname} />
                 ))}
               </span>
             ),
@@ -78,7 +79,9 @@ export default async function FleetCasePage({ params }: { params: { id: string }
             {fleetCase.detections.map((d) => (
               <Tr key={d.id}>
                 <Td className="whitespace-nowrap text-xs">{formatTime(d.timestamp)}</Td>
-                <Td mono className="text-fg">{hostname.get(d.agentId) ?? d.agentId}</Td>
+                <Td>
+                  <HostLink id={d.agentId} hostname={hostname.get(d.agentId)} />
+                </Td>
                 <Td mono className="text-fg">{d.technique}</Td>
                 <Td>
                   <SeverityBadge severity={d.severity} />

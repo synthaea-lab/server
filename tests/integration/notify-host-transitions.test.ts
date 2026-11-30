@@ -71,7 +71,7 @@ describe("host transitions", () => {
     expect(r.map((x) => x.event)).toEqual(["host.degraded"]);
     const p = r[0].payload as { id: string; event: string; subject: { id: string; hostname: string; console_url: string }; change: { from: string; to: string; silent_sensors: string[] } };
     expect(p.id).toBe(r[0].id);
-    expect(p.subject).toEqual({ id: agentId, hostname: "web-01", console_url: "https://console.example.com/console/ops" });
+    expect(p.subject).toEqual({ id: agentId, hostname: "web-01", console_url: `https://console.example.com/console/hosts/${agentId}` });
     expect(p.change).toMatchObject({ from: "healthy", to: "degraded", silent_sensors: ["linux-ebpf"] });
     // No detection content, command line or case text in a host payload.
     expect(JSON.stringify(p)).not.toMatch(/cmdline|command|description/i);

@@ -1,4 +1,4 @@
-import type { AgentHealth, PrismaClient } from "@prisma/client";
+import type { Agent, AgentHealth, PrismaClient } from "@prisma/client";
 import {
   fleetStatus,
   lostRecently,
@@ -71,24 +71,31 @@ export async function loadFleet(
     take: FLEET_PAGE_SIZE,
   });
   const order: Record<FleetStatus, number> = { silent: 0, degraded: 1, no_beacon: 2, healthy: 3 };
-  return rows
-    .map((a): FleetAgent => {
-      const sensors = a.health ? sensorsOf(a.health.sensors) : [];
-      return {
-        id: a.id,
-        hostname: a.hostname,
-        ring: a.ring,
-        version: a.version,
-        lastSeen: a.lastSeen.toISOString(),
-        status: fleetStatus(
-          a,
-          a.health ? { sensors, lossObservedAt: a.health.lossObservedAt } : null,
-          now
-        ),
-        health: a.health && healthView(a.health, sensors, now),
-      };
-    })
-    .sort((x, y) => order[x.status] - order[y.status]);
+  return rows.map((row) => fleetAgentOf(row, now)).sort((x, y) => order[x.status] - order[y.status]);
+}
+
+/** One agent of the tenant with its latest health, or null when the tenant has no such agent. */
+export async function loadFleetAgent(
+  db: Pick<PrismaClient, "agent">,
+  tenantId: string,
+  agentId: string,
+  now: Date = new Date()
+): Promise<FleetAgent | null> {
+  const row = await db.agent.findFirst({ where: { id: agentId, tenantId }, include: { health: true } });
+  return row && fleetAgentOf(row, now);
+}
+
+function fleetAgentOf(a: Agent & { health: AgentHealth | null }, now: Date): FleetAgent {
+  const sensors = a.health ? sensorsOf(a.health.sensors) : [];
+  return {
+    id: a.id,
+    hostname: a.hostname,
+    ring: a.ring,
+    version: a.version,
+    lastSeen: a.lastSeen.toISOString(),
+    status: fleetStatus(a, a.health ? { sensors, lossObservedAt: a.health.lossObservedAt } : null, now),
+    health: a.health && healthView(a.health, sensors, now),
+  };
 }
 
 /** An agent's stored beacon as the fleet view shows it: counters as numbers, times as ISO strings. */

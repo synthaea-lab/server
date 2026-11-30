@@ -17,7 +17,7 @@ export const metadata: Metadata = { title: "Cases" };
 /** The most cases one view lists, newest first. */
 const LIST_LIMIT = 100;
 
-export default async function CasesPage({ searchParams = {} }: { searchParams?: { view?: string | string[] } } = {}) {
+export default async function CasesPage({ searchParams = {} }: { searchParams?: { view?: string | string[] } }) {
   const caller = await requireConsoleTenant();
   if ("noOrganization" in caller) return <NoOrganization />;
   const { tenantId } = caller;

@@ -21,6 +21,7 @@ import {
   type Severity,
 } from "@/lib/hunt/fields";
 import { parseEventQuery, type EventQuery } from "@/lib/hunt/events";
+import { DETECTION_TITLE_MAX } from "@/lib/detections/view";
 
 /**
  * Ad-hoc search over the detection and case store (#61). The raw event archive is a
@@ -36,8 +37,6 @@ import { parseEventQuery, type EventQuery } from "@/lib/hunt/events";
 export const SEARCH_PAGE_SIZE = 50;
 /** Searches a tenant may have in flight, across every server instance (see `searchWithinLimit`). */
 export const MAX_CONCURRENT_SEARCHES_PER_TENANT = 2;
-/** Longest `title` a row carries. */
-const TITLE_MAX = 200;
 
 export const CASE_STATUSES = ["open", "investigating", "resolved", "false_positive"] as const;
 export type CaseStatus = (typeof CASE_STATUSES)[number];
@@ -286,7 +285,7 @@ async function detectionPage(
       agentId: r.agentId,
       caseId: r.caseId,
       caseTitle: r.caseId ? (titles.get(r.caseId) ?? null) : null,
-      title: typeof r.title === "string" && r.title ? r.title.slice(0, TITLE_MAX) : null,
+      title: typeof r.title === "string" && r.title ? r.title.slice(0, DETECTION_TITLE_MAX) : null,
     })),
   };
 }
