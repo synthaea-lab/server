@@ -3,7 +3,10 @@ import { NextRequest } from "next/server";
 import { createHash, randomBytes } from "crypto";
 import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
-import { cleanDatabase, createTestMember, prisma } from "../helpers/db";
+import { and, asc, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { auditLogs, authMember, contentReleases } from "@/lib/db/schema";
+import { cleanDatabase, createTestMember } from "../helpers/db";
 
 // Race injection: while `hideNewestRelease` is set, the next read of a ring's newest release finds
 // none, as a read made just before a concurrent publish landed would.
@@ -78,9 +81,10 @@ function post(body: unknown, from = caller) {
 }
 
 /** A content release row of the caller's tenant's canary_0. */
-function insertRelease(releaseVersion: number, status: string) {
-  return prisma.contentRelease.create({
-    data: {
+async function insertRelease(releaseVersion: number, status: string) {
+  const [release] = await db
+    .insert(contentReleases)
+    .values({
       tenantId: caller.tenantId,
       ring: "canary_0",
       releaseVersion,
@@ -88,18 +92,23 @@ function insertRelease(releaseVersion: number, status: string) {
       manifestSha256: "0".repeat(64),
       status,
       releasedAt: new Date(),
-    },
-  });
+    })
+    .returning();
+  return release;
 }
 
 /** Sets the caller's role in its own tenant. */
 async function callerRole(role: string) {
-  await prisma.member.updateMany({ where: { organizationId: caller.tenantId, userId: caller.userId }, data: { role } });
+  await db
+    .update(authMember)
+    .set({ role })
+    .where(and(eq(authMember.organizationId, caller.tenantId), eq(authMember.userId, caller.userId)));
 }
 
-const releases = () => prisma.contentRelease.findMany({ where: { tenantId: caller.tenantId }, orderBy: { releaseVersion: "asc" } });
+const releases = () =>
+  db.select().from(contentReleases).where(eq(contentReleases.tenantId, caller.tenantId)).orderBy(asc(contentReleases.releaseVersion));
 const created = async () => (await releases()).filter((r) => r.status === "active");
-const auditRows = () => prisma.auditLog.findMany();
+const auditRows = () => db.select().from(auditLogs);
 
 function publishBody(manifest: Buffer, overrides: Record<string, unknown> = {}) {
   return {
@@ -124,7 +133,7 @@ beforeEach(async () => {
   // The ring's highest release is 4 (rolled back): the next number is 5.
   await insertRelease(4, "rolled_back");
   // provisionTenant's own `tenant.create` row is not what these tests count.
-  await prisma.auditLog.deleteMany();
+  await db.delete(auditLogs);
 });
 
 afterEach(() => {
@@ -134,7 +143,6 @@ afterEach(() => {
 
 afterAll(async () => {
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 describe("POST /api/content/release: nothing is published that an agent could not apply (#665)", () => {
@@ -368,7 +376,7 @@ describe("POST /api/content/release: nothing is published that an agent could no
   });
 
   it("numbers the first release of an empty ring 1", async () => {
-    await prisma.contentRelease.deleteMany();
+    await db.delete(contentReleases);
     const manifest = manifestFor({ release_version: 1 });
     store(manifest, GOOD_ARTIFACTS);
     expect((await publish(post(publishBody(manifest)))).status).toBe(200);
@@ -400,7 +408,7 @@ describe("POST /api/content/rollback: it says what it does not do (#665)", () =>
 
   it("names the corrective release after the ring's highest release, rolled-back ones included, and audits it", async () => {
     // Current: 3 (active); target: 2; highest of the ring: 4 (rolled back, no status filter).
-    await prisma.contentRelease.deleteMany();
+    await db.delete(contentReleases);
     await insertRelease(2, "rolled_back");
     await insertRelease(3, "active");
     await insertRelease(4, "rolled_back");
@@ -453,7 +461,7 @@ describe("content/release, content/rollback and content/halt require the admin r
   });
 
   it("refuses a caller with no membership row at all", async () => {
-    await prisma.member.deleteMany({ where: { organizationId: caller.tenantId } });
+    await db.delete(authMember).where(eq(authMember.organizationId, caller.tenantId));
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
     expect((await publish(post(publishBody(manifest)))).status).toBe(403);
@@ -513,7 +521,7 @@ describe("content/release, content/rollback and content/halt require the admin r
     // split/compare had a bug of its own; this pins the same behavior on rollback too
     // (review of #831).
     await insertRelease(2, "rolled_back");
-    await prisma.contentRelease.updateMany({ where: { releaseVersion: 4 }, data: { status: "active" } });
+    await db.update(contentReleases).set({ status: "active" }).where(eq(contentReleases.releaseVersion, 4));
     await callerRole("member,admin");
     expect((await rollback(rollbackReq())).status).toBe(200);
   });

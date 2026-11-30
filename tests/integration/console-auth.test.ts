@@ -1,6 +1,9 @@
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { auth } from "@/lib/auth";
-import { cleanDatabase, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { authOrganization, authSession, tenants } from "@/lib/db/schema";
+import { cleanDatabase, createTestTenant } from "../helpers/db";
 
 // Console authentication against the real database (#810). Every other test calls a handler
 // with an `x-tenant-id` header or mocks `@/lib/auth`, so the session lookup the middleware
@@ -27,10 +30,6 @@ describe("console authentication (real database)", () => {
   beforeEach(async () => {
     await cleanDatabase();
   });
-  afterAll(async () => {
-    await prisma.$disconnect();
-  });
-
   it("signs a user up and reads the session back from the cookie it was given", async () => {
     const { cookie } = await signUp("sign-up@example.com");
 
@@ -43,10 +42,7 @@ describe("console authentication (real database)", () => {
   it("carries the active organization on the session: the middleware turns it into the tenant", async () => {
     const tenant = await createTestTenant();
     const { token, cookie } = await signUp("tenant@example.com");
-    await prisma.session.update({
-      where: { token: token! },
-      data: { activeOrganizationId: tenant.id },
-    });
+    await db.update(authSession).set({ activeOrganizationId: tenant.id }).where(eq(authSession.token, token!));
 
     const session = await auth.api.getSession({ headers: new Headers({ cookie }) });
 
@@ -54,7 +50,7 @@ describe("console authentication (real database)", () => {
   });
 
   it("a provisioned tenant's owner can make it their session's active organization through better-auth's own API", async () => {
-    // #821: unlike the test above (a raw `prisma.session.update`, which never checks
+    // #821: unlike the test above (a raw update of the session row, which never checks
     // `Organization`/`Member` at all), `setActiveOrganization` does — it is better-auth's own
     // real code path, the one a signed-in user's own console session actually calls. It
     // refused every id before a tenant's provisioning also made the paired `Organization` and
@@ -92,8 +88,8 @@ describe("console authentication (real database)", () => {
       })
     ).rejects.toThrow();
 
-    expect(await prisma.organization.findUnique({ where: { id: tenant.id } })).not.toBeNull();
-    expect(await prisma.tenant.findUnique({ where: { id: tenant.id } })).not.toBeNull();
+    expect(await db.query.authOrganization.findFirst({ where: eq(authOrganization.id, tenant.id) })).toBeDefined();
+    expect(await db.query.tenants.findFirst({ where: eq(tenants.id, tenant.id) })).toBeDefined();
   });
 
   it("signs in with the right password and refuses the wrong one", async () => {

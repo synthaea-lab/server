@@ -1,9 +1,11 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import React from "react";
-import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
 import { renderToStaticMarkup } from "react-dom/server";
-import { cleanDatabase, createTestTenant, prisma } from "../helpers/db";
+import { eq, like } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { auditLogs, contentReleases } from "@/lib/db/schema";
+import { cleanDatabase, createTestMember } from "../helpers/db";
 import { POST as halt } from "@/app/api/content/halt/route";
 import { POST as rollback } from "@/app/api/content/rollback/route";
 
@@ -28,18 +30,27 @@ const renderOps = async () => {
 };
 
 async function actor(role: string) {
-  const user = await prisma.user.create({ data: { id: randomUUID(), email: `${randomUUID()}@example.com`, name: "U" } });
-  const tenant = await createTestTenant(undefined, { userId: user.id });
-  await prisma.member.updateMany({ where: { organizationId: tenant.id, userId: user.id }, data: { role } });
-  activeOrganizationId = tenant.id;
-  userId = user.id;
-  return { tenantId: tenant.id, userId: user.id };
+  const member = await createTestMember(role);
+  activeOrganizationId = member.tenantId;
+  userId = member.userId;
+  return member;
 }
 
-const release = (tenantId: string, ring: string, releaseVersion: number, status: string) =>
-  prisma.contentRelease.create({
-    data: { tenantId, ring, releaseVersion, manifestUrl: `m/${ring}/${releaseVersion}`, manifestSha256: "0".repeat(64), status, releasedAt: new Date() },
-  });
+async function release(tenantId: string, ring: string, releaseVersion: number, status: string) {
+  const [row] = await db
+    .insert(contentReleases)
+    .values({ tenantId, ring, releaseVersion, manifestUrl: `m/${ring}/${releaseVersion}`, manifestSha256: "0".repeat(64), status, releasedAt: new Date() })
+    .returning();
+  return row;
+}
+
+async function releaseStatus(id: string): Promise<string> {
+  const [row] = await db.select({ status: contentReleases.status }).from(contentReleases).where(eq(contentReleases.id, id));
+  if (!row) throw new Error(`no content release ${id}`);
+  return row.status;
+}
+
+const auditOf = (action: string) => db.query.auditLogs.findFirst({ where: eq(auditLogs.action, action) });
 
 const post = (url: string, tenantId: string, uid: string, body: unknown) =>
   new NextRequest(`http://localhost${url}`, {
@@ -52,7 +63,6 @@ describe("ring controls on /console/content (#898)", () => {
   beforeEach(cleanDatabase);
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("an admin sees halt and roll back on a serving ring, only roll back on a halted one, nothing on the others", async () => {
@@ -109,8 +119,8 @@ describe("ring controls on /console/content (#898)", () => {
     const rel = await release(m.tenantId, "prod", 1, "active");
     expect((await halt(post("/api/content/halt", m.tenantId, m.userId, { ring: "prod" }))).status).toBe(403);
     expect((await rollback(post("/api/content/rollback", m.tenantId, m.userId, { ring: "prod" }))).status).toBe(403);
-    expect((await prisma.contentRelease.findUniqueOrThrow({ where: { id: rel.id } })).status).toBe("active");
-    expect(await prisma.auditLog.count({ where: { action: { startsWith: "content.release" } } })).toBe(0);
+    expect(await releaseStatus(rel.id)).toBe("active");
+    expect(await db.$count(auditLogs, like(auditLogs.action, "content.release%"))).toBe(0);
   });
 
   it("a halt by an admin halts the ring and writes the audit row with the reason and the actor", async () => {
@@ -118,10 +128,10 @@ describe("ring controls on /console/content (#898)", () => {
     await release(a.tenantId, "prod", 1, "active");
     const res = await halt(post("/api/content/halt", a.tenantId, a.userId, { ring: "prod", reason: "bad rule in v1" }));
     expect(res.status).toBe(200);
-    expect((await prisma.contentRelease.findFirstOrThrow({ where: { ring: "prod" } })).status).toBe("halted");
-    const audit = await prisma.auditLog.findFirstOrThrow({ where: { action: "content.release.halt" } });
-    expect(audit.userId).toBe(a.userId);
-    expect(audit.details).toMatchObject({ ring: "prod", releaseVersion: 1, reason: "bad rule in v1" });
+    expect((await db.query.contentReleases.findFirst({ where: eq(contentReleases.ring, "prod") }))?.status).toBe("halted");
+    const audit = await auditOf("content.release.halt");
+    expect(audit?.userId).toBe(a.userId);
+    expect(audit?.details).toMatchObject({ ring: "prod", releaseVersion: 1, reason: "bad rule in v1" });
   });
 
   it("a rollback of a halted ring works, names the corrective release, and is audited", async () => {
@@ -134,9 +144,9 @@ describe("ring controls on /console/content (#898)", () => {
     expect(body.status).toBe("rolled_back");
     expect(body.correctiveRelease).toMatchObject({ releaseVersion: 3, restoreVersion: 1 });
     expect(body.correctiveRelease.note).toContain("never goes to a lower release number");
-    const audit = await prisma.auditLog.findFirstOrThrow({ where: { action: "content.release.rollback" } });
-    expect(audit.userId).toBe(a.userId);
-    expect(audit.details).toMatchObject({ ring: "prod", fromVersion: 2, toVersion: 1, reason: "back to v1" });
+    const audit = await auditOf("content.release.rollback");
+    expect(audit?.userId).toBe(a.userId);
+    expect(audit?.details).toMatchObject({ ring: "prod", fromVersion: 2, toVersion: 1, reason: "back to v1" });
   });
 
   it("a rollback with no earlier release answers 404 and changes nothing", async () => {
@@ -144,6 +154,6 @@ describe("ring controls on /console/content (#898)", () => {
     const rel = await release(a.tenantId, "prod", 1, "active");
     const res = await rollback(post("/api/content/rollback", a.tenantId, a.userId, { ring: "prod" }));
     expect(res.status).toBe(404);
-    expect((await prisma.contentRelease.findUniqueOrThrow({ where: { id: rel.id } })).status).toBe("active");
+    expect(await releaseStatus(rel.id)).toBe("active");
   });
 });

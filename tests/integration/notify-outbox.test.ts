@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach, afterAll, vi } from "vitest";
-import { PrismaClient } from "@prisma/client";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { cleanDatabase, createTestTenant } from "../helpers/db";
+import { and, asc, eq, isNotNull, isNull, type SQL } from "drizzle-orm";
 import { db } from "@/lib/db";
+import { agents, notificationChannels, notifications, notificationStates } from "@/lib/db/schema";
 import { enqueue, claimDue, deliverDue, deliverOne, purge, rewrapChannels, resendFailed, failedCounts, TENANT_PER_MINUTE, PER_TENANT_PER_TICK, LEASE_MS, NOTIFY_SUBJECT_LOCK_KEY } from "@/lib/notify/outbox";
 import { takeTransactionLock } from "@/lib/db/locks";
 import { sealSecret } from "@/lib/notify/secret";
@@ -14,13 +15,34 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeChannel, NOTIFY_ENV } from "../helpers/notify";
 
-const prisma = new PrismaClient();
 const env = NOTIFY_ENV;
 const T0 = new Date("2026-10-19T10:00:00Z");
 const at = (s: number) => new Date(T0.getTime() + s * 1000);
 
 const channel = (tenantId: string, over: Record<string, unknown> = {}) =>
-  makeChannel(prisma, tenantId, { events: ["host.degraded", "host.recovered", "hunt.new_matches"], ...over });
+  makeChannel(db, tenantId, { events: ["host.degraded", "host.recovered", "hunt.new_matches"], ...over });
+/** A channel's stored row. */
+async function channelRow(id: string) {
+  const [row] = await db.select().from(notificationChannels).where(eq(notificationChannels.id, id));
+  if (!row) throw new Error(`no notification channel ${id}`);
+  return row;
+}
+
+const updateChannel = (id: string, set: Partial<typeof notificationChannels.$inferInsert>) =>
+  db.update(notificationChannels).set(set).where(eq(notificationChannels.id, id));
+
+/** The first notification row (of those `where` matches): a test reads one it knows exists. */
+async function notificationRow(where?: SQL) {
+  const [row] = await db.select().from(notifications).where(where).limit(1);
+  if (!row) throw new Error("no notification row");
+  return row;
+}
+
+async function insertAgent(values: typeof agents.$inferInsert) {
+  const [row] = await db.insert(agents).values(values).returning();
+  return row;
+}
+
 const ev = (tenantId: string, event: "host.degraded" | "host.recovered", subject = "agent-1") =>
   ({ tenantId, event, subject, data: { subject: { id: subject } } });
 
@@ -30,14 +52,13 @@ describe("notification outbox", () => {
     await cleanDatabase();
     tenantId = (await createTestTenant()).id;
   });
-  afterAll(() => prisma.$disconnect());
 
   it("dedups an undelivered duplicate and numbers rows per subject", async () => {
     await channel(tenantId);
     expect(await enqueue(db, ev(tenantId, "host.degraded"), T0)).toBe(1);
     expect(await enqueue(db, ev(tenantId, "host.degraded"), at(5))).toBe(0);
     expect(await enqueue(db, ev(tenantId, "host.recovered"), at(10))).toBe(1);
-    const rows = await prisma.notification.findMany({ orderBy: { seq: "asc" } });
+    const rows = await db.select().from(notifications).orderBy(asc(notifications.seq));
     expect(rows.map((r) => [r.event, r.seq])).toEqual([["host.degraded", 1], ["host.recovered", 2]]);
   });
 
@@ -82,13 +103,13 @@ describe("notification outbox", () => {
       t += delay;
       await deliverDue(db, at(t), { send: bad, env });
     }
-    const row = await prisma.notification.findFirstOrThrow();
+    const row = await notificationRow();
     expect(row.attempts).toBe(6);
     expect(row.failedAt).not.toBeNull();
     // Each attempt is signed when it is sent (the tick times here are far in the past).
     expect(sigs).toHaveLength(6);
     for (const h of sigs) expect(Math.abs(Number(/^t=(\d+)/.exec(h)![1]) - Date.now() / 1000)).toBeLessThan(5);
-    expect((await prisma.notificationChannel.findUniqueOrThrow({ where: { id: ch.id } })).lastError).toBe("http_status");
+    expect((await channelRow(ch.id)).lastError).toBe("http_status");
   });
 
   it("marks a delivery and keeps no response body", async () => {
@@ -97,7 +118,7 @@ describe("notification outbox", () => {
     const ok = async () => ({ ok: true, statusCode: 204 });
     const tally = await deliverDue(db, at(1), { send: ok, env });
     expect(tally.delivered).toBe(1);
-    const c = await prisma.notificationChannel.findUniqueOrThrow({ where: { id: ch.id } });
+    const c = await channelRow(ch.id);
     expect(c.lastStatusCode).toBe(204);
     // Within the cooldown the same degraded is not queued again, after it it is.
     expect(await enqueue(db, ev(tenantId, "host.degraded"), at(600))).toBe(0);
@@ -128,16 +149,16 @@ describe("notification outbox", () => {
       t += delay;
       await deliverDue(db, at(t), { send: bad, env });
     }
-    expect(await prisma.notification.count({ where: { failedAt: { not: null } } })).toBe(5);
-    expect((await prisma.notificationChannel.findUniqueOrThrow({ where: { id: ch.id } })).status).toBe("paused");
+    expect(await db.$count(notifications, isNotNull(notifications.failedAt))).toBe(5);
+    expect((await channelRow(ch.id)).status).toBe("paused");
     // Still queuing while paused, and nothing is claimed.
     expect(await enqueue(db, ev(tenantId, "host.degraded", "later"), at(t + 1))).toBe(1);
     expect(await claimDue(db, at(t + 2))).toHaveLength(0);
     // Failed rows stay visible; re-enabling replays the kept row.
-    await prisma.notificationChannel.update({ where: { id: ch.id }, data: { status: "active" } });
+    await updateChannel(ch.id, { status: "active" });
     const tally = await deliverDue(db, at(t + 3), { send: good, env });
     expect(tally.delivered).toBe(1);
-    expect(await prisma.notification.count({ where: { failedAt: { not: null } } })).toBe(5);
+    expect(await db.$count(notifications, isNotNull(notifications.failedAt))).toBe(5);
   });
 
   it("a delivery between failures resets the count: four failed rows then a success does not pause", async () => {
@@ -149,7 +170,7 @@ describe("notification outbox", () => {
       t += delay;
       await deliverDue(db, at(t), { send: bad, env });
     }
-    expect((await prisma.notificationChannel.findUniqueOrThrow({ where: { id: ch.id } })).status).toBe("active");
+    expect((await channelRow(ch.id)).status).toBe("active");
   });
 
   it(`defers rows past ${TENANT_PER_MINUTE} sends a minute for a tenant, without dropping them`, async () => {
@@ -161,7 +182,7 @@ describe("notification outbox", () => {
     for (let t = 1; t <= 8; t++) tallies.push(await deliverDue(db, at(t), { send: ok, env }));
     expect(tallies.reduce((n, x) => n + x.delivered, 0)).toBe(TENANT_PER_MINUTE);
     expect(tallies.reduce((n, x) => n + x.deferred, 0)).toBeGreaterThan(0);
-    expect(await prisma.notification.count({ where: { deliveredAt: null, failedAt: null } })).toBe(5);
+    expect(await db.$count(notifications, and(isNull(notifications.deliveredAt), isNull(notifications.failedAt)))).toBe(5);
     // A minute later the rest goes out.
     const c = await deliverDue(db, at(200), { send: ok, env });
     expect(c.delivered).toBe(5);
@@ -195,7 +216,7 @@ describe("notification outbox", () => {
       expect(got).toHaveLength(1);
       expect(verifySignature("whsec_x", got[0].body, got[0].sig, Math.floor(Date.now() / 1000))).toBe(true);
       const payload = JSON.parse(got[0].body);
-      const row = await prisma.notification.findFirstOrThrow();
+      const row = await notificationRow();
       expect(payload.id).toBe(row.id);
       expect(payload.event).toBe("host.degraded");
       expect(row.deliveredAt).not.toBeNull();
@@ -213,11 +234,10 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     await cleanDatabase();
     tenantId = (await createTestTenant()).id;
   });
-  afterAll(() => prisma.$disconnect());
 
   const answer = (statusCode: number, extra: object = {}) => async () => ({ ok: false, statusCode, errorClass: "http_status" as const, ...extra });
   const one = async (send: () => Promise<object>, subject = "agent-1") => {
-    if ((await prisma.notificationChannel.count({ where: { tenantId } })) === 0) await channel(tenantId);
+    if ((await db.$count(notificationChannels, eq(notificationChannels.tenantId, tenantId))) === 0) await channel(tenantId);
     await enqueue(db, ev(tenantId, "host.degraded", subject), T0);
     return deliverDue(db, at(1), { send: send as never, env });
   };
@@ -225,7 +245,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
   it.each([400, 401, 403, 404, 301])("a %i is final: the row is failed at once, with no retry", async (status) => {
     const tally = await one(answer(status));
     expect(tally.failed).toBe(1);
-    const row = await prisma.notification.findFirstOrThrow();
+    const row = await notificationRow();
     expect(row.attempts).toBe(1);
     expect(row.failedAt).not.toBeNull();
     expect(row.lastStatus).toBe(status);
@@ -234,7 +254,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
   it.each([408, 425, 429, 500, 502, 503])("a %i is retried on the schedule", async (status) => {
     const tally = await one(answer(status));
     expect(tally.retry).toBe(1);
-    const row = await prisma.notification.findFirstOrThrow();
+    const row = await notificationRow();
     expect(row.failedAt).toBeNull();
     expect(row.nextAttemptAt.getTime() - at(1).getTime()).toBe(60_000); // first step, 1 minute
   });
@@ -248,24 +268,24 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     await one(answer(429, { retryAfterSeconds: 1200 }), "a");
     await one(answer(503, { retryAfterSeconds: 10 }), "b");
     await one(answer(429, { retryAfterSeconds: 10 ** 7 }), "c");
-    const byHost = Object.fromEntries((await prisma.notification.findMany()).map((r) => [r.subject, r.nextAttemptAt.getTime() - at(1).getTime()]));
+    const byHost = Object.fromEntries((await db.select().from(notifications)).map((r) => [r.subject, r.nextAttemptAt.getTime() - at(1).getTime()]));
     expect(byHost.a).toBe(1_200_000);
     expect(byHost.b).toBe(60_000);
     expect(byHost.c).toBe(6 * 3_600_000);
     // A Retry-After on another status is ignored.
     await one(answer(500, { retryAfterSeconds: 3600 }), "d");
-    expect((await prisma.notification.findFirstOrThrow({ where: { subject: "d" } })).nextAttemptAt.getTime() - at(1).getTime()).toBe(60_000);
+    expect((await notificationRow(eq(notifications.subject, "d"))).nextAttemptAt.getTime() - at(1).getTime()).toBe(60_000);
   });
 
   it("a 410 pauses the channel at once and keeps the row, which is not failed", async () => {
     const ch = await channel(tenantId);
     await one(answer(410));
-    expect((await prisma.notificationChannel.findUniqueOrThrow({ where: { id: ch.id } })).status).toBe("paused");
-    const row = await prisma.notification.findFirstOrThrow();
+    expect((await channelRow(ch.id)).status).toBe("paused");
+    const row = await notificationRow();
     expect(row.failedAt).toBeNull();
     expect(row.deliveredAt).toBeNull();
     // Re-enabled, it goes out.
-    await prisma.notificationChannel.update({ where: { id: ch.id }, data: { status: "active" } });
+    await updateChannel(ch.id, { status: "active" });
     const tally = await deliverDue(db, at(2), { send: (async () => ({ ok: true, statusCode: 204 })) as never, env });
     expect(tally.delivered).toBe(1);
   });
@@ -275,7 +295,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     await enqueue(db, ev(tenantId, "host.degraded"), T0);
     const tally = await deliverDue(db, at(1), { send: (async () => ({ ok: true })) as never, env: { NOTIFY_SECRET_KEY: "k9:" + "22".repeat(32) } });
     expect(tally.retry).toBe(1);
-    expect((await prisma.notification.findFirstOrThrow()).lastError).toBe("blocked");
+    expect((await notificationRow()).lastError).toBe("blocked");
   });
 
   it("a failed row no longer blocks later rows of its subject; a pending one does", async () => {
@@ -285,9 +305,9 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     // Pending first row: the second waits.
     const first = await claimDue(db, at(2));
     expect(first).toHaveLength(1);
-    await prisma.notification.updateMany({ data: { lockedUntil: null } });
+    await db.update(notifications).set({ lockedUntil: null });
     // The first row fails: the second is now claimable.
-    await prisma.notification.updateMany({ where: { seq: 1 }, data: { failedAt: at(3), attempts: 6 } });
+    await db.update(notifications).set({ failedAt: at(3), attempts: 6 }).where(eq(notifications.seq, 1));
     const next = await claimDue(db, at(4));
     expect(next.map((r) => (r.payload as { seq: number }).seq)).toEqual([2]);
   });
@@ -296,11 +316,11 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     const ch = await channel(tenantId);
     for (const subject of ["a", "b"]) await enqueue(db, ev(tenantId, "host.degraded", subject), T0);
     await enqueue(db, ev(tenantId, "host.recovered", "a"), at(1)); // supersedes a's degraded
-    await prisma.notification.updateMany({ where: { event: "host.degraded" }, data: { failedAt: at(2), attempts: 6 } });
+    await db.update(notifications).set({ failedAt: at(2), attempts: 6 }).where(eq(notifications.event, "host.degraded"));
     const counts = await failedCounts(db, tenantId);
     expect(counts.get(ch.id)).toEqual({ resendable: 1, superseded: 1 });
     expect(await resendFailed(db, ch.id, at(3))).toBe(1);
-    const rows = await prisma.notification.findMany({ orderBy: [{ subject: "asc" }, { seq: "asc" }] });
+    const rows = await db.select().from(notifications).orderBy(asc(notifications.subject), asc(notifications.seq));
     expect(rows.map((r) => [r.subject, r.event, r.failedAt === null])).toEqual([
       ["a", "host.degraded", false], // superseded: left failed
       ["a", "host.recovered", true],
@@ -327,7 +347,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     await channel(tenantId);
     await enqueue(db, ev(tenantId, "host.degraded"), T0);
     await claimDue(db, at(1));
-    const row = await prisma.notification.findFirstOrThrow();
+    const row = await notificationRow();
     expect(row.lockedUntil!.getTime() - at(1).getTime()).toBe(LEASE_MS);
     expect(LEASE_MS).toBeGreaterThan(45_000);
     expect(await claimDue(db, at(60))).toHaveLength(0); // still leased a minute later
@@ -339,7 +359,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     const tally = await deliverDue(db, at(1), { send: (async () => ({ ok: true, statusCode: 204 })) as never, env, budgetMs: -1 });
     expect(tally.released).toBe(3);
     expect(tally.delivered).toBe(0);
-    expect((await prisma.notification.findMany()).every((r) => r.lockedUntil === null)).toBe(true);
+    expect((await db.select().from(notifications)).every((r) => r.lockedUntil === null)).toBe(true);
     // The next tick takes them.
     const next = await deliverDue(db, at(2), { send: (async () => ({ ok: true, statusCode: 204 })) as never, env });
     expect(next.delivered).toBe(3);
@@ -351,7 +371,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     await enqueue(db, ev(tenantId, "host.degraded"), T0);
     await deliverDue(db, at(1), { send: (async () => ({ ok: true, statusCode: 204 })) as never, env });
     await enqueue(db, ev(tenantId, "host.degraded"), at(300)); // five minutes later
-    const rows = await prisma.notification.findMany({ where: { event: "host.degraded" } });
+    const rows = await db.select().from(notifications).where(eq(notifications.event, "host.degraded"));
     expect(rows.filter((r) => r.channelId === quick.id)).toHaveLength(2);
     expect(rows.filter((r) => r.channelId === slow.id)).toHaveLength(1);
   });
@@ -359,10 +379,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
   it("signs with both secrets during a rotation overlap, with one afterwards, and forgets the old one", async () => {
     const ch = await channel(tenantId, { secret: "new-secret" });
     const old = sealSecret("old-secret", ch.id, env)!;
-    await prisma.notificationChannel.update({
-      where: { id: ch.id },
-      data: { prevSecretKeyId: old.keyId, prevSecretSealed: old.sealed, prevSecretUntil: at(86_400) },
-    });
+    await updateChannel(ch.id, { prevSecretKeyId: old.keyId, prevSecretSealed: old.sealed, prevSecretUntil: at(86_400) });
     const headers: string[] = [];
     const rec = async (_u: string, _b: string, h: Record<string, string>) => {
       headers.push(h["X-Synthaea-Signature"]);
@@ -377,7 +394,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     expect(verifySignature("new-secret", '{}', headers[0].replace(/,v1=[0-9a-f]+$/, ""), 0, 10 ** 12)).toBe(false); // body differs: a sanity check the check is real
     const res = await purge(db, at(86_502));
     expect(res.rotationsClosed).toBe(1);
-    const after = await prisma.notificationChannel.findUniqueOrThrow({ where: { id: ch.id } });
+    const after = await channelRow(ch.id);
     expect(after.prevSecretSealed).toBeNull();
   });
 
@@ -387,7 +404,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     const now = new Date("2026-10-19T10:00:00Z");
     let n = 0;
     const mk = (subject: string, seq: number, data: object) =>
-      prisma.notification.create({ data: { tenantId, channelId: ch.id, event: "host.degraded", subject, seq, payload: {}, ...data } });
+      db.insert(notifications).values({ tenantId, channelId: ch.id, event: "host.degraded", subject, seq, payload: {}, ...data });
     const old = (d: number) => new Date(now.getTime() - d * day);
     // Each subject has an older row (purgeable) and a newer one, so that the older one can go.
     await mk("a", 1, { deliveredAt: old(40) });
@@ -404,7 +421,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     void n;
     const res = await purge(db, now);
     expect(res).toMatchObject({ deliveredDeleted: 2, failedDeleted: 1 });
-    const left = (await prisma.notification.findMany({ orderBy: [{ subject: "asc" }, { seq: "asc" }] })).map((r) => `${r.subject}${r.seq}`);
+    const left = (await db.select().from(notifications).orderBy(asc(notifications.subject), asc(notifications.seq))).map((r) => `${r.subject}${r.seq}`);
     expect(left).toEqual(["a2", "b2", "c1", "c2", "d2", "e1", "e2", "f1"]);
   });
 
@@ -418,9 +435,9 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     // Day 31: both rows are past the 30 days. The purge may take the first, never the last.
     const later = new Date(T0.getTime() + 31 * day);
     await purge(db, later);
-    expect((await prisma.notification.findMany({ orderBy: { seq: "asc" } })).map((r) => r.seq)).toEqual([2]);
+    expect((await db.select().from(notifications).orderBy(asc(notifications.seq))).map((r) => r.seq)).toEqual([2]);
     await enqueue(db, ev(tenantId, "host.degraded", "web-01"), later);
-    const rows = await prisma.notification.findMany({ orderBy: { seq: "asc" } });
+    const rows = await db.select().from(notifications).orderBy(asc(notifications.seq));
     expect(rows.map((r) => r.seq)).toEqual([2, 3]);
     // A receiver that applied seq 2 accepts seq 3 (it would have discarded a restart at 1).
     expect(Math.max(...rows.map((r) => r.seq))).toBeGreaterThan(2);
@@ -428,24 +445,24 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
 
   it("forgets what channels were told about a host that no longer exists, and only that", async () => {
     const ch = await channel(tenantId);
-    const gone = await prisma.agent.create({ data: { tenantId, enrollmentId: "enr-gone", hostname: "gone", lastSeen: T0 } });
-    const kept = await prisma.agent.create({ data: { tenantId, enrollmentId: "enr-kept", hostname: "kept", lastSeen: T0 } });
-    for (const a of [gone, kept]) await prisma.notificationState.create({ data: { channelId: ch.id, subject: a.id, state: "healthy" } });
-    await prisma.agent.delete({ where: { id: gone.id } });
+    const gone = await insertAgent({ tenantId, enrollmentId: "enr-gone", hostname: "gone", lastSeen: T0 });
+    const kept = await insertAgent({ tenantId, enrollmentId: "enr-kept", hostname: "kept", lastSeen: T0 });
+    for (const a of [gone, kept]) await db.insert(notificationStates).values({ channelId: ch.id, subject: a.id, state: "healthy" });
+    await db.delete(agents).where(eq(agents.id, gone.id));
     const res = await purge(db, T0);
     expect(res.statesDeleted).toBe(1);
-    expect((await prisma.notificationState.findMany()).map((x) => x.subject)).toEqual([kept.id]);
+    expect((await db.select().from(notificationStates)).map((x) => x.subject)).toEqual([kept.id]);
   });
 
   it("rewrapping does not overwrite a rotation that happened after it read the channel", async () => {
-    const ch = await channel(tenantId, { secret: "whsec_one" });
+    await channel(tenantId, { secret: "whsec_one" });
     const K2 = "k2:" + "22".repeat(32);
     const both = { NOTIFY_SECRET_KEY: K2, NOTIFY_SECRET_KEY_PREVIOUS: NOTIFY_ENV.NOTIFY_SECRET_KEY };
     // The channel is rotated (a new sealed secret under the old key) while a rewrap is between its
     // read and its write.
     const first = await rewrapChannels(db, both, 20, 500, async (id) => {
       const fresh = sealSecret("whsec_two", id, env)!;
-      await prisma.notificationChannel.update({ where: { id }, data: { secretKeyId: fresh.keyId, secretSealed: fresh.sealed } });
+      await updateChannel(id, { secretKeyId: fresh.keyId, secretSealed: fresh.sealed });
     });
     expect(first).toBe(0); // the compare-and-set found a different row and wrote nothing
     // The next tick picks it up, and the secret that survives is the rotated one.
@@ -464,7 +481,7 @@ describe("delivery outcomes, ordering and housekeeping (the notification design 
     const K2 = "k2:" + "22".repeat(32);
     const res = await purge(db, at(1), { NOTIFY_SECRET_KEY: K2, NOTIFY_SECRET_KEY_PREVIOUS: NOTIFY_ENV.NOTIFY_SECRET_KEY });
     expect(res.rewrapped).toBe(1);
-    expect((await prisma.notificationChannel.findUniqueOrThrow({ where: { id: good.id } })).secretKeyId).toBe("k2");
+    expect((await channelRow(good.id)).secretKeyId).toBe("k2");
     expect(lost).toHaveLength(4);
   });
 });
@@ -475,7 +492,6 @@ describe("lease, concurrency, isolation and signing time (review of #887)", () =
     await cleanDatabase();
     tenantId = (await createTestTenant()).id;
   });
-  afterAll(() => prisma.$disconnect());
   const ok = async () => ({ ok: true, statusCode: 204 });
 
   it("a tick whose lease ran out cannot overwrite what the tick that took the row over recorded", async () => {
@@ -490,7 +506,7 @@ describe("lease, concurrency, isolation and signing time (review of #887)", () =
     // The slow tick finally finishes, and fails: its write matches nothing.
     const bad = async () => ({ ok: false, statusCode: 500, errorClass: "http_status" as const });
     expect(await deliverOne(db, slow, at(500), { send: bad as never, env })).toBe("lost");
-    const row = await prisma.notification.findFirstOrThrow();
+    const row = await notificationRow();
     expect(row.deliveredAt).not.toBeNull();
     expect(row.attempts).toBe(1); // only the delivery was recorded
     expect(row.lastStatus).toBe(204);
@@ -529,7 +545,7 @@ describe("lease, concurrency, isolation and signing time (review of #887)", () =
     log.mockRestore();
     expect(tally.errors).toBe(1);
     expect(tally.delivered).toBe(2);
-    const failedRow = await prisma.notification.findFirstOrThrow({ where: { deliveredAt: null } });
+    const failedRow = await notificationRow(isNull(notifications.deliveredAt));
     expect(failedRow.lockedUntil).toBeNull();
     expect(failedRow.leaseId).toBeNull();
   });
@@ -552,19 +568,19 @@ describe("lease, concurrency, isolation and signing time (review of #887)", () =
     const bad = async () => ({ ok: false, statusCode: 400, errorClass: "http_status" as const }); // final at once
     for (let i = 0; i < 5; i++) await enqueue(db, ev(tenantId, "host.degraded", `p${i}`), T0);
     for (let t = 1; t <= 2; t++) await deliverDue(db, at(t), { send: bad as never, env });
-    expect((await prisma.notificationChannel.findUniqueOrThrow({ where: { id: ch.id } })).status).toBe("paused");
-    await prisma.notificationChannel.update({ where: { id: ch.id }, data: { status: "active", pauseCountFrom: at(10) } });
+    expect((await channelRow(ch.id)).status).toBe("paused");
+    await updateChannel(ch.id, { status: "active", pauseCountFrom: at(10) });
     await enqueue(db, ev(tenantId, "host.degraded", "after"), at(11));
     await deliverDue(db, at(12), { send: bad as never, env });
     // Six failed rows in all, but one since the re-enable: still active.
-    expect((await prisma.notificationChannel.findUniqueOrThrow({ where: { id: ch.id } })).status).toBe("active");
+    expect((await channelRow(ch.id)).status).toBe("active");
   });
 
   it("overlapping enqueues of the same event write one row, not two", async () => {
     await channel(tenantId);
     const results = await Promise.all(Array.from({ length: 12 }, () => enqueue(db, ev(tenantId, "host.degraded", "same"), T0)));
     expect(results.reduce((a, b) => a + b, 0)).toBe(1);
-    expect(await prisma.notification.count()).toBe(1);
+    expect(await db.$count(notifications)).toBe(1);
   });
 
   it("the check and the insert wait for anyone holding the (channel, subject) lock", async () => {
@@ -599,7 +615,7 @@ describe("lease, concurrency, isolation and signing time (review of #887)", () =
     const both = { NOTIFY_SECRET_KEY: K2, NOTIFY_SECRET_KEY_PREVIOUS: NOTIFY_ENV.NOTIFY_SECRET_KEY };
     const res = await purge(db, at(1), both);
     expect(res.rewrapped).toBe(1);
-    const after = await prisma.notificationChannel.findUniqueOrThrow({ where: { id: ch.id } });
+    const after = await channelRow(ch.id);
     expect([after.secretKeyId, after.urlKeyId]).toEqual(["k2", "k2"]);
     // Delivery still works with only the new key.
     await enqueue(db, ev(tenantId, "host.degraded"), T0);
@@ -610,6 +626,6 @@ describe("lease, concurrency, isolation and signing time (review of #887)", () =
     // A channel sealed under a key that is gone is left alone, not corrupted.
     const lost = await channel(tenantId, { secretKeyId: "k0" });
     expect((await purge(db, at(3), { NOTIFY_SECRET_KEY: K2 })).rewrapped).toBe(0);
-    expect((await prisma.notificationChannel.findUniqueOrThrow({ where: { id: lost.id } })).secretKeyId).toBe("k0");
+    expect((await channelRow(lost.id)).secretKeyId).toBe("k0");
   });
 });

@@ -1,7 +1,10 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestCase, createTestTenant, prisma } from "../helpers/db";
+import { and, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import * as schema from "@/lib/db/schema";
+import { cleanDatabase, createTestCase, createTestTenant } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
 import { GET as ringHealth } from "@/app/api/rings/[ring]/health/route";
 import { GET as checkRingHealth } from "@/app/api/cron/check-ring-health/route";
@@ -20,17 +23,17 @@ const silent = () => new Date(Date.now() - 10 * MINUTE);
 /** Creates `count` agents in `ring`, each last seen at `lastSeen()`; returns their ids. */
 async function agents(tenantId: string, ring: string, count: number, lastSeen: () => Date) {
   const ids = Array.from({ length: count }, () => randomUUID());
-  await prisma.agent.createMany({
-    data: ids.map((id) => ({ id, tenantId, ring, enrollmentId: `e-${id}`, lastSeen: lastSeen() })),
-  });
+  await db.insert(schema.agents).values(ids.map((id) => ({ id, tenantId, ring, enrollmentId: `e-${id}`, lastSeen: lastSeen() })));
   return ids;
 }
 
 type DetectionPlacement = Partial<{ timestamp: Date; caseId: string; fleetCaseId: string }>;
 
 async function detections(tenantId: string, agentId: string, count: number, severity: string, placement: DetectionPlacement = {}) {
-  await prisma.detection.createMany({
-    data: Array.from({ length: count }, () => ({
+  // Some cases create none; an insert needs at least one row.
+  if (count === 0) return;
+  await db.insert(schema.detections).values(
+    Array.from({ length: count }, () => ({
       tenantId,
       agentId,
       severity,
@@ -40,8 +43,8 @@ async function detections(tenantId: string, agentId: string, count: number, seve
       technique: "T1059.001",
       event: { test: "data" },
       meta: { test: "meta" },
-    })),
-  });
+    }))
+  );
 }
 
 /** Creates `count` detections of `agentId` grouped into a case an analyst marked `false_positive`. */
@@ -53,15 +56,17 @@ async function analystMarkedFalsePositives(tenantId: string, agentId: string, co
 /** A fleet case an analyst marked `false_positive`; returns its id. */
 async function falsePositiveFleetCase(tenantId: string) {
   const now = new Date();
-  const fleetCase = await prisma.fleetCase.create({
-    data: { tenantId, severity: "critical", status: "false_positive", agentCount: 2, firstAt: now, lastAt: now },
-  });
+  const [fleetCase] = await db
+    .insert(schema.fleetCases)
+    .values({ tenantId, severity: "critical", status: "false_positive", agentCount: 2, firstAt: now, lastAt: now })
+    .returning();
   return fleetCase.id;
 }
 
-const release = (tenantId: string, ring: string, releaseVersion: number, status: string) =>
-  prisma.contentRelease.create({
-    data: {
+async function release(tenantId: string, ring: string, releaseVersion: number, status: string) {
+  const [row] = await db
+    .insert(schema.contentReleases)
+    .values({
       tenantId,
       ring,
       releaseVersion,
@@ -69,8 +74,13 @@ const release = (tenantId: string, ring: string, releaseVersion: number, status:
       manifestSha256: "a".repeat(64),
       status,
       releasedAt: new Date("2026-01-01T00:00:00Z"),
-    },
-  });
+    })
+    .returning();
+  return row;
+}
+
+const casesOf = (tenantId: string) => eq(schema.cases.tenantId, tenantId);
+const autoHaltAudit = eq(schema.auditLogs.action, "content.release.auto_halt");
 
 const getHealth = (ring: string, headers: Record<string, string>) =>
   ringHealth(new NextRequest(`http://localhost/api/rings/${ring}/health`, { headers }), { params: { ring } });
@@ -82,7 +92,6 @@ const runCron = (authorization = `Bearer ${process.env.CRON_SECRET}`) =>
 
 afterAll(async () => {
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 describe("GET /api/rings/[ring]/health", () => {
@@ -198,8 +207,8 @@ describe("GET /api/cron/check-ring-health", () => {
 
     await Promise.all([runCron(), runCron()]);
 
-    expect(await prisma.case.count({ where: { tenantId: tenant.id } })).toBe(1);
-    expect(await prisma.auditLog.count({ where: { tenantId: tenant.id, action: "content.release.auto_halt" } })).toBe(1);
+    expect(await db.$count(schema.cases, casesOf(tenant.id))).toBe(1);
+    expect(await db.$count(schema.auditLogs, and(eq(schema.auditLogs.tenantId, tenant.id), autoHaltAudit))).toBe(1);
   });
 
   it("checks the three canary rings of every tenant", async () => {
@@ -229,14 +238,14 @@ describe("GET /api/cron/check-ring-health", () => {
       checked: 3,
       halted: [{ tenantId: tenant.id, ring: "canary_0", reason }],
     });
-    const statuses = await prisma.contentRelease.findMany({ select: { id: true, status: true } });
+    const statuses = await db.select({ id: schema.contentReleases.id, status: schema.contentReleases.status }).from(schema.contentReleases);
     expect(Object.fromEntries(statuses.map((r) => [r.id, r.status]))).toEqual({
       [older.id]: "active",
       [latest.id]: "halted",
       [untouched.id]: "active",
     });
 
-    const cases = await prisma.case.findMany({ where: { tenantId: tenant.id } });
+    const cases = await db.select().from(schema.cases).where(casesOf(tenant.id));
     expect(cases).toHaveLength(1);
     expect(cases[0]).toMatchObject({
       title: "Auto-halt: canary_0 deployment regression",
@@ -252,7 +261,7 @@ describe("GET /api/cron/check-ring-health", () => {
         `Reason: ${reason}`
     );
 
-    const audit = await prisma.auditLog.findMany({ where: { tenantId: tenant.id, action: "content.release.auto_halt" } });
+    const audit = await db.select().from(schema.auditLogs).where(and(eq(schema.auditLogs.tenantId, tenant.id), autoHaltAudit));
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({
       userId: "system",
@@ -279,7 +288,7 @@ describe("GET /api/cron/check-ring-health", () => {
     const second = await (await runCron()).json();
 
     expect(second.halted).toEqual([]);
-    expect(await prisma.case.count({ where: { tenantId: tenant.id } })).toBe(1);
+    expect(await db.$count(schema.cases, casesOf(tenant.id))).toBe(1);
   });
 
   it("halts nothing for a regressed ring with no active release", async () => {
@@ -291,7 +300,7 @@ describe("GET /api/cron/check-ring-health", () => {
     const body = await (await runCron()).json();
 
     expect(body.halted).toEqual([]);
-    expect(await prisma.case.count()).toBe(0);
+    expect(await db.$count(schema.cases)).toBe(0);
   });
 
   it("skips the comparison when prod has no agents", async () => {
@@ -389,7 +398,7 @@ describe("the ring-health canary gate judges false positives by analyst verdict 
     const body = await (await runCron()).json();
 
     expect(body.halted).toEqual([]);
-    expect(await prisma.contentRelease.findFirstOrThrow({ where: { tenantId: tenant.id } })).toMatchObject({ status: "active" });
+    expect(await db.query.contentReleases.findFirst({ where: eq(schema.contentReleases.tenantId, tenant.id) })).toMatchObject({ status: "active" });
   });
 
   it("halts a canary whose analyst-marked false positives spike, whatever their severity", async () => {
@@ -400,7 +409,8 @@ describe("the ring-health canary gate judges false positives by analyst verdict 
     const body = await (await runCron()).json();
 
     expect(body.halted).toEqual([{ tenantId: tenant.id, ring: "canary_0", reason: "FP rate spike: 11 FPs (baseline: 0)" }]);
-    const audit = await prisma.auditLog.findFirstOrThrow({ where: { action: "content.release.auto_halt" } });
+    const [audit] = await db.select().from(schema.auditLogs).where(autoHaltAudit);
+    expect(audit).toBeDefined();
     const { metrics } = audit.details as { metrics: { canary: { falsePositiveCount: number }; baseline: { falsePositiveCount: number } } };
     expect(metrics.canary.falsePositiveCount).toBe(11);
     expect(metrics.baseline.falsePositiveCount).toBe(0);

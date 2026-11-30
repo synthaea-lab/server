@@ -1,6 +1,8 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanDatabase, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { cleanDatabase, createTestTenant } from "../helpers/db";
 import { db, type Db } from "@/lib/db";
+import { lakeDeletions, tenants } from "@/lib/db/schema";
 import { LakeNotDeletableError, type LakeStore } from "@/lib/lake/store";
 import { manifestHash, pruneLake } from "@/lib/lake/retention";
 
@@ -41,11 +43,11 @@ class MemoryStore implements LakeStore {
 
 async function tenantKeeping(lakeRetentionDays: number): Promise<string> {
   const tenant = await createTestTenant();
-  await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays } });
+  await db.update(tenants).set({ lakeRetentionDays }).where(eq(tenants.id, tenant.id));
   return tenant.id;
 }
 
-const deletions = () => prisma.lakeDeletion.findMany();
+const deletions = () => db.select().from(lakeDeletions);
 
 type DatabaseFailures = { insert?: (n: number) => boolean; update?: boolean; seen?: (call: "create" | "update") => void };
 
@@ -84,12 +86,11 @@ function databaseFailing({ insert, update, seen }: DatabaseFailures): Db {
 
 beforeEach(async () => {
   await cleanDatabase();
-  await prisma.lakeDeletion.deleteMany();
+  await db.delete(lakeDeletions);
 });
 afterAll(async () => {
-  await prisma.lakeDeletion.deleteMany();
+  await db.delete(lakeDeletions);
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 describe("pruneLake on a store that cannot prove a deletion", () => {

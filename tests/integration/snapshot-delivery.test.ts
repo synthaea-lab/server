@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { createMtlsHeaders } from "../helpers/http";
 import { recordObservations } from "@/lib/prevalence/prevalence";
 import { parseCommonSetSnapshot } from "@/lib/content/common-set-snapshot";
@@ -11,6 +12,7 @@ import { GET as getManifest } from "@/app/api/snapshot/manifest/route";
 import { GET as getArtifact } from "@/app/api/snapshot/artifact/route";
 import { GET as cron } from "@/app/api/cron/build-snapshots/route";
 import { db } from "@/lib/db";
+import { agents, commonSetSnapshots } from "@/lib/db/schema";
 
 const signer = signerFromSeed(TEST_SNAPSHOT_SEED);
 const SHA_COMMON = "a".repeat(64);
@@ -20,10 +22,17 @@ const later = (s: number) => new Date(T0.getTime() + s * 1000);
 
 /** Three hosts: SHA_COMMON on all of them, SHA_RARE on one. */
 async function fleet(tenantId: string) {
-  const agents = [await createTestAgent(tenantId), await createTestAgent(tenantId), await createTestAgent(tenantId)];
-  for (const a of agents) await recordObservations(db, tenantId, a.id, T0, [{ kind: "sha256", key: SHA_COMMON }]);
-  await recordObservations(db, tenantId, agents[0].id, T0, [{ kind: "sha256", key: SHA_RARE }]);
-  return agents;
+  const hosts = [await createTestAgent(tenantId), await createTestAgent(tenantId), await createTestAgent(tenantId)];
+  for (const a of hosts) await recordObservations(db, tenantId, a.id, T0, [{ kind: "sha256", key: SHA_COMMON }]);
+  await recordObservations(db, tenantId, hosts[0].id, T0, [{ kind: "sha256", key: SHA_RARE }]);
+  return hosts;
+}
+
+/** The tenant's stored snapshot; there is at most one per tenant. */
+async function snapshotOf(tenantId: string) {
+  const [row] = await db.select().from(commonSetSnapshots).where(eq(commonSetSnapshots.tenantId, tenantId));
+  if (!row) throw new Error(`no snapshot for tenant ${tenantId}`);
+  return row;
 }
 
 const req = (url: string, enrollmentId: string, proxy = true) =>
@@ -38,7 +47,6 @@ describe("snapshot delivery (real database)", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("publishes a signed snapshot whose artifact holds the common hash and not the rare one", async () => {
@@ -48,7 +56,7 @@ describe("snapshot delivery (real database)", () => {
     const out = await publishCommonSetSnapshot(db, t.id, signer, T0, { minHosts: 2, minHostsCovered: 2 });
     expect(out).toMatchObject({ status: "published", hostsCovered: 3, entryCount: 1 });
 
-    const row = await prisma.commonSetSnapshot.findUniqueOrThrow({ where: { tenantId: t.id } });
+    const row = await snapshotOf(t.id);
     const manifest = SnapshotManifest.parse(row.manifest);
     expect(verifySnapshotManifest(manifest, signer.publicKey())).toBe(true);
     expect(manifest).toMatchObject({ built_at: T0.getTime() / 1000, hosts_covered: 3, min_hosts: 2, entry_count: 1 });
@@ -65,7 +73,7 @@ describe("snapshot delivery (real database)", () => {
     const other = await createTestTenant();
     const [agent] = await fleet(mine.id);
     const otherAgents = await fleet(other.id);
-    await prisma.agent.update({ where: { id: otherAgents[0].id }, data: { hostname: "other" } });
+    await db.update(agents).set({ hostname: "other" }).where(eq(agents.id, otherAgents[0].id));
     await publishCommonSetSnapshot(db, mine.id, signer, T0, { minHosts: 2, minHostsCovered: 2 });
     // The other tenant's snapshot is built later, so the two differ in built_at.
     await publishCommonSetSnapshot(db, other.id, signer, later(60), { minHosts: 2, minHostsCovered: 2 });
@@ -107,25 +115,25 @@ describe("snapshot delivery (real database)", () => {
     await publishCommonSetSnapshot(db, t.id, signer, T0, p);
     expect(await publishCommonSetSnapshot(db, t.id, signer, T0, p)).toMatchObject({ status: "skipped", reason: expect.stringMatching(/not later/) });
     expect(await publishCommonSetSnapshot(db, t.id, signer, later(3600), p)).toMatchObject({ status: "published" });
-    expect(await prisma.commonSetSnapshot.count({ where: { tenantId: t.id } })).toBe(1);
-    expect((await prisma.commonSetSnapshot.findUniqueOrThrow({ where: { tenantId: t.id } })).builtAt).toEqual(later(3600));
+    expect(await db.$count(commonSetSnapshots, eq(commonSetSnapshots.tenantId, t.id))).toBe(1);
+    expect((await snapshotOf(t.id)).builtAt).toEqual(later(3600));
   });
 
   it("keeps the previous snapshot served when the next build is truncated", async () => {
     const t = await createTestTenant();
-    const agents = await fleet(t.id);
+    const hosts = await fleet(t.id);
     for (let i = 0; i < 9; i++) {
-      for (const a of agents) await recordObservations(db, t.id, a.id, T0, [{ kind: "sha256", key: String(i).repeat(64) }]);
+      for (const a of hosts) await recordObservations(db, t.id, a.id, T0, [{ kind: "sha256", key: String(i).repeat(64) }]);
     }
     const p = { minHosts: 2, minHostsCovered: 2 };
     await publishCommonSetSnapshot(db, t.id, signer, T0, p);
-    const before = await prisma.commonSetSnapshot.findUniqueOrThrow({ where: { tenantId: t.id } });
+    const before = await snapshotOf(t.id);
     expect(before.entryCount).toBe(10);
 
     // The same hosts now count a hash only at 4 hosts: almost nothing is common, no host fewer.
     const out = await publishCommonSetSnapshot(db, t.id, signer, later(3600), { ...p, minHosts: 4 });
     expect(out).toMatchObject({ status: "skipped", reason: expect.stringMatching(/truncated/) });
-    const after = await prisma.commonSetSnapshot.findUniqueOrThrow({ where: { tenantId: t.id } });
+    const after = await snapshotOf(t.id);
     expect(after.builtAt).toEqual(before.builtAt);
   });
 
@@ -142,7 +150,7 @@ describe("snapshot delivery (real database)", () => {
       status: "skipped",
       reason: expect.stringMatching(/raise K/),
     });
-    expect(await prisma.commonSetSnapshot.count()).toBe(0);
+    expect(await db.$count(commonSetSnapshots)).toBe(0);
   });
 
   describe("GET /api/cron/build-snapshots", () => {
@@ -158,7 +166,7 @@ describe("snapshot delivery (real database)", () => {
       const t = await createTestTenant();
       await fleet(t.id);
       expect((await call()).status).toBe(503);
-      expect(await prisma.commonSetSnapshot.count()).toBe(0);
+      expect(await db.$count(commonSetSnapshots)).toBe(0);
     });
 
     it("builds every tenant's snapshot with the test signer, one failing tenant not stopping the rest", async () => {

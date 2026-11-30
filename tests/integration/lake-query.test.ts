@@ -2,12 +2,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { FsLakeStore } from "@/lib/lake/store";
 import { drainLakeQueue, enqueueLakeBatch } from "@/lib/lake/writer";
 import { queryLake } from "@/lib/lake/query";
 import { pruneLake } from "@/lib/lake/retention";
 import { db } from "@/lib/db";
+import { lakeDeletions, tenants } from "@/lib/db/schema";
 
 const DAY = 86_400_000;
 const NOW = new Date(Date.UTC(2026, 9, 30, 12, 0, 0));
@@ -17,7 +19,7 @@ let store: FsLakeStore;
 
 beforeEach(async () => {
   await cleanDatabase();
-  await prisma.lakeDeletion.deleteMany();
+  await db.delete(lakeDeletions);
   dir = await mkdtemp(path.join(os.tmpdir(), "lake-query-int-"));
   store = new FsLakeStore(dir);
 });
@@ -25,9 +27,8 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 afterAll(async () => {
-  await prisma.lakeDeletion.deleteMany();
+  await db.delete(lakeDeletions);
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 /** Uploads events dated `daysAgo` days before NOW through the real queue and writer, drained the day they happened. */
@@ -67,7 +68,7 @@ describe("uploads land partitioned and are queryable", () => {
   it("no longer returns a partition once the retention job has deleted it", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
-    await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 3 } });
+    await db.update(tenants).set({ lakeRetentionDays: 3 }).where(eq(tenants.id, tenant.id));
     await upload(tenant.id, agent.id, 5, [{ type: "exec", image_path: "/a" }]);
     await upload(tenant.id, agent.id, 1, [{ type: "exec", image_path: "/b" }]);
     expect((await queryLake(store, { tenantId: tenant.id, from: day(6), to: day(0) })).rows).toHaveLength(2);

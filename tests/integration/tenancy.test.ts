@@ -6,7 +6,6 @@ import {
   createTestCase,
   createTestDetection,
   createTestTenant,
-  prisma,
 } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
 import { GET as getAgent } from "@/app/api/agents/[agentId]/route";
@@ -25,7 +24,6 @@ describe("Tenancy isolation through the routes (real database)", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("answers 404 for another tenant's agent", async () => {
