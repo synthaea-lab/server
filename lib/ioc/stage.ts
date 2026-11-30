@@ -87,57 +87,76 @@ function artifact(path: string, text: string): StagedArtifact {
   };
 }
 
-export function buildIocStage(input: StageInput): StageResult {
-  const isPublicSuffix = input.isPublicSuffix ?? realIsPublicSuffix;
-  let built: FeedResult;
+type Refused = { ok: false; error: string };
+
+/**
+ * What `build` returns, or the message of the `RangeError` it throws: a bad feed name, a source over
+ * the size cap, a CSV column that is not there, a bad version is the caller's mistake, said plainly.
+ * Any other error is not, and is thrown on.
+ */
+function refusingCallerMistakes<T>(build: () => T): { ok: true; value: T } | Refused {
   try {
-    switch (input.source.format) {
-      case "csv":
-        built = buildFeedFromCsv({ ...input.source, feed: input.feed, isPublicSuffix });
-        break;
-      case "stix":
-        built = buildFeedFromStix({ feed: input.feed, json: input.source.json, now: input.now ?? new Date(), isPublicSuffix });
-        break;
-      case "misp":
-        built = buildFeedFromMisp({ feed: input.feed, json: input.source.json, isPublicSuffix });
-        break;
-      case "plain":
-        built = buildFeed({ feed: input.feed, text: input.source.text, defaultKind: input.source.defaultKind, isPublicSuffix });
-        break;
-    }
+    return { ok: true, value: build() };
   } catch (error) {
-    // A bad feed name, a source over the size cap, a CSV column that is not there: the caller's
-    // mistake, said plainly.
     if (error instanceof RangeError) return { ok: false, error: error.message };
     throw error;
   }
+}
 
-  if (built.counts.total === 0 && !input.allowEmpty) {
-    return {
-      ok: false,
-      error:
-        `No indicator survived (${built.read} read, ${built.rejectedTotal} rejected). Publishing an empty ` +
-        `feed would unload the set on every agent of the ring, so it is refused; if that is the intent, ` +
-        `ask for it with allowEmpty.`,
-    };
+/** @throws RangeError for a source the caller got wrong. */
+function buildFeedFromSource(input: StageInput): FeedResult {
+  const { feed, source } = input;
+  const isPublicSuffix = input.isPublicSuffix ?? realIsPublicSuffix;
+  switch (source.format) {
+    case "csv":
+      return buildFeedFromCsv({ ...source, feed, isPublicSuffix });
+    case "stix":
+      return buildFeedFromStix({ feed, json: source.json, now: input.now ?? new Date(), isPublicSuffix });
+    case "misp":
+      return buildFeedFromMisp({ feed, json: source.json, isPublicSuffix });
+    case "plain":
+      return buildFeed({ feed, text: source.text, defaultKind: source.defaultKind, isPublicSuffix });
   }
+}
 
-  const artifacts = [artifact(`ioc/${input.feed}.txt`, built.text)];
-  if (input.version !== undefined) {
-    try {
-      artifacts.push(artifact("ioc/VERSION", versionFile(input.version)));
-    } catch (error) {
-      if (error instanceof RangeError) return { ok: false, error: error.message };
-      throw error;
-    }
-  }
+function emptyFeedRefusal(built: FeedResult): Refused {
+  return {
+    ok: false,
+    error:
+      `No indicator survived (${built.read} read, ${built.rejectedTotal} rejected). Publishing an empty ` +
+      `feed would unload the set on every agent of the ring, so it is refused; if that is the intent, ` +
+      `ask for it with allowEmpty.`,
+  };
+}
 
-  // The builder's output is what the publish check accepts; this is the proof, not a second rule.
+/** The `ioc/VERSION` artifact when a version is given; none otherwise. @throws RangeError for a bad version. */
+function versionArtifacts(version: string | undefined): StagedArtifact[] {
+  return version === undefined ? [] : [artifact("ioc/VERSION", versionFile(version))];
+}
+
+/** The first refusal the publish check would make of these artifacts, or null when it accepts them all. */
+function publishRefusal(artifacts: StagedArtifact[]): string | null {
   for (const { entry, bytes } of artifacts) {
     const refused = iocEntryError(entry, bytes);
-    if (refused !== null) return { ok: false, error: refused };
+    if (refused !== null) return refused;
   }
+  return null;
+}
 
-  const { read, counts, duplicates, rejected, rejectedTotal } = built;
+export function buildIocStage(input: StageInput): StageResult {
+  const built = refusingCallerMistakes(() => buildFeedFromSource(input));
+  if (!built.ok) return built;
+  const feed = built.value;
+  if (feed.counts.total === 0 && !input.allowEmpty) return emptyFeedRefusal(feed);
+
+  const version = refusingCallerMistakes(() => versionArtifacts(input.version));
+  if (!version.ok) return version;
+  const artifacts = [artifact(`ioc/${input.feed}.txt`, feed.text), ...version.value];
+
+  // The builder's output is what the publish check accepts; this is the proof, not a second rule.
+  const refused = publishRefusal(artifacts);
+  if (refused !== null) return { ok: false, error: refused };
+
+  const { read, counts, duplicates, rejected, rejectedTotal } = feed;
   return { ok: true, artifacts, report: { read, counts, duplicates, rejected, rejectedTotal } };
 }

@@ -27,6 +27,7 @@
  */
 
 import { parquetMetadata, parquetReadObjects } from "hyparquet";
+import { arrayBufferOf } from "@/lib/lake/bytes";
 import { isNotFound, type LakeReader } from "@/lib/lake/store";
 
 export const MAX_RANGE_DAYS = 366;
@@ -145,6 +146,19 @@ function dayString(dayNumber: number): string {
   return new Date(dayNumber * 86_400_000).toISOString().slice(0, 10);
 }
 
+/** What {@link listPartitionFiles} lists: one tenant's days from `first` to `last`, and the bounds of the listing. */
+export interface PartitionListing {
+  tenantId: string;
+  /** Day numbers (UTC), both included. */
+  first: number;
+  last: number;
+  /** Event types to list, each under its own prefix; null for every type. */
+  types: string[] | null;
+  maxFiles: number;
+  newestFirst?: boolean;
+  signal?: AbortSignal;
+}
+
 /**
  * The partition files of one tenant from day number `first` to `last` (UTC, both included), listed
  * one day (and, when `types` is given, one type) at a time and never past `maxFiles`: the reader is
@@ -157,31 +171,18 @@ function dayString(dayNumber: number): string {
  */
 export async function listPartitionFiles(
   reader: LakeReader,
-  tenantId: string,
-  first: number,
-  last: number,
-  types: string[] | null,
-  maxFiles: number,
-  newestFirst = false,
-  signal?: AbortSignal
+  listing: PartitionListing
 ): Promise<{ files: PartitionFile[]; truncated: boolean }> {
+  const { tenantId, maxFiles, signal } = listing;
   const files: PartitionFile[] = [];
-  const wanted = types === null ? null : Array.from(new Set(types));
-  // Days oldest first, or newest first when the caller wants the newest rows: the listing stops at the
-  // cap, so the direction decides which files a capped query keeps.
-  for (let n = 0; n <= last - first; n++) {
-    const day = newestFirst ? last - n : first + n;
-    const date = dayString(day);
-    const under = `tenant=${tenantId}/date=${date}/`;
-    for (const prefix of wanted === null ? [under] : wanted.map((type) => `${under}type=${type}/`)) {
+  const wanted = listing.types === null ? null : Array.from(new Set(listing.types));
+  for (const date of daysInListingOrder(listing)) {
+    for (const prefix of partitionPrefixes(tenantId, date, wanted)) {
       // A listing is one store call per day and type (up to MAX_RANGE_DAYS x MAX_TYPES): check the deadline before each.
       signal?.throwIfAborted();
       for (const { key } of await reader.list(prefix, { limit: maxFiles + 1 - files.length, signal })) {
-        const m = KEY.exec(key);
-        // The second layer: whatever the store listed, only this tenant's well-formed keys of this day are read.
-        if (m === null || m[1] !== tenantId || m[2] !== date) continue;
-        if (wanted !== null && !wanted.includes(m[3])) continue;
-        files.push({ key, date, type: m[3] });
+        const file = partitionFileOf(key, tenantId, date, wanted);
+        if (file !== null) files.push(file);
       }
       if (files.length > maxFiles) return { files: files.slice(0, maxFiles), truncated: true };
     }
@@ -189,52 +190,94 @@ export async function listPartitionFiles(
   return { files, truncated: false };
 }
 
+/**
+ * The days of a listing, oldest first, or newest first when the caller wants the newest rows: the
+ * listing stops at the cap, so the direction decides which files a capped query keeps.
+ */
+function daysInListingOrder({ first, last, newestFirst = false }: PartitionListing): string[] {
+  const days: string[] = [];
+  for (let n = 0; n <= last - first; n++) days.push(dayString(newestFirst ? last - n : first + n));
+  return days;
+}
+
+function partitionPrefixes(tenantId: string, date: string, wanted: string[] | null): string[] {
+  const under = `tenant=${tenantId}/date=${date}/`;
+  return wanted === null ? [under] : wanted.map((type) => `${under}type=${type}/`);
+}
+
+/** The second layer: whatever the store listed, only this tenant's well-formed keys of this day (and of a wanted type) are read. */
+function partitionFileOf(key: string, tenantId: string, date: string, wanted: string[] | null): PartitionFile | null {
+  const m = KEY.exec(key);
+  if (m === null || m[1] !== tenantId || m[2] !== date) return null;
+  if (wanted !== null && !wanted.includes(m[3])) return null;
+  return { key, date, type: m[3] };
+}
+
 /** The tenant, days and types every read of the lake is held to, a scan as much as a query. */
 function checkScope(q: { tenantId: string; from: string; to: string; types?: string[] }) {
   if (!TENANT_ID.test(q.tenantId)) throw new RangeError("invalid tenant id");
-  if (!DAY.test(q.from) || !DAY.test(q.to)) throw new RangeError("from and to must be YYYY-MM-DD days");
-  const first = dayNumber(q.from);
-  const last = dayNumber(q.to);
-  if (last < first) throw new RangeError("to is before from");
-  if (last - first + 1 > MAX_RANGE_DAYS) throw new RangeError(`a query spans at most ${MAX_RANGE_DAYS} days`);
-  for (const type of q.types ?? []) if (!TYPE.test(type)) throw new RangeError(`invalid event type: ${JSON.stringify(type)}`);
-  if ((q.types ?? []).length > MAX_TYPES) throw new RangeError(`a query names at most ${MAX_TYPES} event types`);
+  const { first, last } = checkDays(q.from, q.to);
+  checkTypes(q.types ?? []);
   return { first, last, types: q.types === undefined ? null : q.types };
 }
 
-/** One file's rows that pass `tests` (typed-column equality, ANDed). */
-async function readPartition(
-  reader: LakeReader,
-  file: PartitionFile,
-  tests: [string, string][],
-  withEvent = true,
-  signal?: AbortSignal
-): Promise<LakeRow[]> {
-  const bytes = await reader.get(file.key, { signal });
-  const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-  const rows: LakeRow[] = [];
+function checkDays(from: string, to: string): { first: number; last: number } {
+  if (!DAY.test(from) || !DAY.test(to)) throw new RangeError("from and to must be YYYY-MM-DD days");
+  const first = dayNumber(from);
+  const last = dayNumber(to);
+  if (last < first) throw new RangeError("to is before from");
+  if (last - first + 1 > MAX_RANGE_DAYS) throw new RangeError(`a query spans at most ${MAX_RANGE_DAYS} days`);
+  return { first, last };
+}
+
+function checkTypes(types: string[]): void {
+  for (const type of types) if (!TYPE.test(type)) throw new RangeError(`invalid event type: ${JSON.stringify(type)}`);
+  if (types.length > MAX_TYPES) throw new RangeError(`a query names at most ${MAX_TYPES} event types`);
+}
+
+/** How a file's rows are read: the typed-column equalities they must pass (ANDed), whether `event` is read, the deadline. */
+interface RowReading {
+  tests: [string, string][];
+  withEvent: boolean;
+  signal?: AbortSignal;
+}
+
+/** One file's rows that pass the reading's tests. */
+async function readPartition(reader: LakeReader, file: PartitionFile, reading: RowReading): Promise<LakeRow[]> {
+  const buffer = arrayBufferOf(await reader.get(file.key, { signal: reading.signal }));
+  const records = (await parquetReadObjects({ file: buffer, columns: columnsToRead(buffer, reading.withEvent) })) as Record<string, unknown>[];
+  return records
+    .filter((r) => reading.tests.every(([column, value]) => r[column] === value))
+    .map((r) => partitionRow(r, file, reading.withEvent));
+}
+
+function columnsToRead(buffer: ArrayBuffer, withEvent: boolean): string[] {
   // `archived_at` is read only from a file that has it: asking `hyparquet` for a column the file lacks throws.
   const hasArchivedAt = parquetMetadata(buffer).schema.some((element) => element.name === "archived_at");
   const wanted = [...COLUMNS, ...(hasArchivedAt ? ["archived_at"] : [])];
-  for (const r of (await parquetReadObjects({ file: buffer, columns: withEvent ? wanted : wanted.filter((c) => c !== "event") })) as Record<string, unknown>[]) {
-    if (!tests.every(([column, value]) => r[column] === value)) continue;
-    const ts = r.ts instanceof Date ? r.ts : new Date(Number(r.ts));
-    rows.push({
-      type: file.type,
-      date: file.date,
-      agentId: String(r.agent_id),
-      ts,
-      archivedAt: r.archived_at instanceof Date ? r.archived_at : ts,
-      comm: (r.comm as string | null) ?? null,
-      path: (r.path as string | null) ?? null,
-      imagePath: (r.image_path as string | null) ?? null,
-      daddr: (r.daddr as string | null) ?? null,
-      query: (r.query as string | null) ?? null,
-      sha256: (r.sha256 as string | null) ?? null,
-      event: withEvent ? String(r.event) : "",
-    });
-  }
-  return rows;
+  return withEvent ? wanted : wanted.filter((c) => c !== "event");
+}
+
+function textOrNull(value: unknown): string | null {
+  return (value as string | null) ?? null;
+}
+
+function partitionRow(r: Record<string, unknown>, file: PartitionFile, withEvent: boolean): LakeRow {
+  const ts = r.ts instanceof Date ? r.ts : new Date(Number(r.ts));
+  return {
+    type: file.type,
+    date: file.date,
+    agentId: String(r.agent_id),
+    ts,
+    archivedAt: r.archived_at instanceof Date ? r.archived_at : ts,
+    comm: textOrNull(r.comm),
+    path: textOrNull(r.path),
+    imagePath: textOrNull(r.image_path),
+    daddr: textOrNull(r.daddr),
+    query: textOrNull(r.query),
+    sha256: textOrNull(r.sha256),
+    event: withEvent ? String(r.event) : "",
+  };
 }
 
 /**
@@ -244,35 +287,41 @@ async function readPartition(
  * the partition is listed again and the files not yet read (`seen` holds every key this query has
  * listed or read) are read in its place. A key that vanishes again is skipped.
  */
-async function readListed(
-  reader: LakeReader,
-  file: PartitionFile,
-  seen: Set<string>,
-  tests: [string, string][],
-  withEvent = true,
-  signal?: AbortSignal
-): Promise<LakeRow[]> {
+async function readListed(reader: LakeReader, file: PartitionFile, seen: Set<string>, reading: RowReading): Promise<LakeRow[]> {
   try {
-    return await readPartition(reader, file, tests, withEvent, signal);
+    return await readPartition(reader, file, reading);
   } catch (e) {
     if (!isNotFound(e)) throw e;
   }
+  return readRelisted(reader, file, seen, reading);
+}
+
+/** The rows of the files of `file`'s partition that `seen` does not hold, listed again. */
+async function readRelisted(reader: LakeReader, file: PartitionFile, seen: Set<string>, reading: RowReading): Promise<LakeRow[]> {
   const self = KEY.exec(file.key);
   if (self === null) return [];
   const rows: LakeRow[] = [];
-  signal?.throwIfAborted();
-  for (const { key } of await reader.list(file.key.slice(0, file.key.lastIndexOf("/") + 1), { signal })) {
-    const m = KEY.exec(key);
+  reading.signal?.throwIfAborted();
+  for (const { key } of await reader.list(file.key.slice(0, file.key.lastIndexOf("/") + 1), { signal: reading.signal })) {
     // Same second layer as the listing: this tenant, this day, this type.
-    if (m === null || m[1] !== self[1] || m[2] !== self[2] || m[3] !== self[3] || seen.has(key)) continue;
+    if (!isSamePartition(KEY.exec(key), self) || seen.has(key)) continue;
     seen.add(key);
-    try {
-      rows.push(...(await readPartition(reader, { key, date: file.date, type: file.type }, tests, withEvent, signal)));
-    } catch (e) {
-      if (!isNotFound(e)) throw e;
-    }
+    rows.push(...(await readIfPresent(reader, { key, date: file.date, type: file.type }, reading)));
   }
   return rows;
+}
+
+function isSamePartition(key: RegExpExecArray | null, self: RegExpExecArray): boolean {
+  return key !== null && key[1] === self[1] && key[2] === self[2] && key[3] === self[3];
+}
+
+async function readIfPresent(reader: LakeReader, file: PartitionFile, reading: RowReading): Promise<LakeRow[]> {
+  try {
+    return await readPartition(reader, file, reading);
+  } catch (e) {
+    if (!isNotFound(e)) throw e;
+    return [];
+  }
 }
 
 export interface LakeScan {
@@ -313,10 +362,93 @@ export async function scanLake(
   const { first, last, types } = checkScope(q);
   const maxFiles = q.maxFiles ?? MAX_SCAN_FILES;
   if (!Number.isInteger(maxFiles) || maxFiles < 1) throw new RangeError("maxFiles must be a positive integer");
-  const listed = await listPartitionFiles(reader, q.tenantId, first, last, types, maxFiles);
+  const listed = await listPartitionFiles(reader, { tenantId: q.tenantId, first, last, types, maxFiles });
   const seen = new Set(listed.files.map((f) => f.key));
-  for (const file of listed.files) await onFile(await readListed(reader, file, seen, []), file);
+  const reading: RowReading = { tests: [], withEvent: true };
+  for (const file of listed.files) await onFile(await readListed(reader, file, seen, reading), file);
   return { filesMatched: listed.files.length, filesRead: listed.files.length, filesSkipped: listed.truncated ? 1 : 0, listingTruncated: listed.truncated };
+}
+
+/** @throws RangeError for an order other than "asc" or "desc". Returns whether the newest rows come first. */
+function checkOrder(order: LakeQuery["order"]): boolean {
+  if (order !== undefined && order !== "asc" && order !== "desc") throw new RangeError('order must be "asc" or "desc"');
+  return order === "desc";
+}
+
+function checkLimit(limit: number | undefined): number {
+  const rows = limit ?? DEFAULT_ROWS;
+  if (!Number.isInteger(rows) || rows < 1 || rows > MAX_ROWS) throw new RangeError(`limit must be 1 to ${MAX_ROWS}`);
+  return rows;
+}
+
+/** The `[column, value]` pairs a query's filters test, as the file names the columns. */
+function equalityTests(where: LakeQuery["where"]): [string, string][] {
+  const tests: [string, string][] = [];
+  for (const [name, value] of Object.entries(where ?? {})) {
+    if (!(name in EQUALITY_COLUMNS)) throw new RangeError(`unknown filter: ${JSON.stringify(name)}`);
+    if (typeof value !== "string") throw new RangeError(`filter ${name} must be a string`);
+    tests.push([EQUALITY_COLUMNS[name as LakeFilterName], name === "sha256" ? value.toLowerCase() : value]);
+  }
+  return tests;
+}
+
+/**
+ * Sorts the listed files in place by day, then key; reversed for "desc". The listing already walked
+ * the days in the order the query wants rows (newest first for "desc"), so the files kept are the ones
+ * that order reads first.
+ */
+function sortForReading(files: PartitionFile[], newestFirst: boolean): void {
+  files.sort((a, b) => (a.date !== b.date ? (a.date < b.date ? -1 : 1) : a.key < b.key ? -1 : 1));
+  if (newestFirst) files.reverse();
+}
+
+/** Runs of consecutive files of the same day, in order. */
+function consecutiveDays(files: PartitionFile[]): PartitionFile[][] {
+  const days: PartitionFile[][] = [];
+  for (const file of files) {
+    const current = days[days.length - 1];
+    if (current !== undefined && current[0].date === file.date) current.push(file);
+    else days.push([file]);
+  }
+  return days;
+}
+
+/** Appends rows to `rows` until it holds `limit`; true when a row was left out. */
+function takeUpTo(rows: LakeRow[], candidates: LakeRow[], limit: number): boolean {
+  for (const row of candidates) {
+    if (rows.length === limit) return true;
+    rows.push(row);
+  }
+  return false;
+}
+
+/**
+ * The rows of `files`, one day at a time: a day's matches are ordered by ts before they count against
+ * the limit, so the limit keeps the rows the order reads first (the newest for "desc", the oldest for
+ * "asc") and never cuts a day in file order.
+ */
+async function readRowsByDay(
+  reader: LakeReader,
+  files: PartitionFile[],
+  reading: RowReading,
+  order: { limit: number; newestFirst: boolean }
+): Promise<{ rows: LakeRow[]; truncated: boolean; filesRead: number }> {
+  const seen = new Set(files.map((f) => f.key));
+  const rows: LakeRow[] = [];
+  let truncated = false;
+  let filesRead = 0;
+  for (const dayFiles of consecutiveDays(files)) {
+    if (truncated) break;
+    const day: LakeRow[] = [];
+    for (const file of dayFiles) {
+      reading.signal?.throwIfAborted();
+      filesRead++;
+      day.push(...(await readListed(reader, file, seen, reading)));
+    }
+    day.sort((a, b) => (order.newestFirst ? b.ts.getTime() - a.ts.getTime() : a.ts.getTime() - b.ts.getTime()));
+    truncated = takeUpTo(rows, day, order.limit);
+  }
+  return { rows, truncated, filesRead };
 }
 
 /**
@@ -326,51 +458,14 @@ export async function scanLake(
  */
 export async function queryLake(reader: LakeReader, q: LakeQuery): Promise<LakeResult> {
   const { first, last, types } = checkScope(q);
-  if (q.order !== undefined && q.order !== "asc" && q.order !== "desc") throw new RangeError('order must be "asc" or "desc"');
-  const newestFirst = q.order === "desc";
-  const limit = q.limit ?? DEFAULT_ROWS;
-  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_ROWS) throw new RangeError(`limit must be 1 to ${MAX_ROWS}`);
-
-  const tests: [string, string][] = [];
-  for (const [name, value] of Object.entries(q.where ?? {})) {
-    if (!(name in EQUALITY_COLUMNS)) throw new RangeError(`unknown filter: ${JSON.stringify(name)}`);
-    if (typeof value !== "string") throw new RangeError(`filter ${name} must be a string`);
-    tests.push([EQUALITY_COLUMNS[name as LakeFilterName], name === "sha256" ? value.toLowerCase() : value]);
-  }
-  const listed = await listPartitionFiles(reader, q.tenantId, first, last, types, MAX_FILES, newestFirst, q.signal);
+  const newestFirst = checkOrder(q.order);
+  const limit = checkLimit(q.limit);
+  const tests = equalityTests(q.where);
+  const listed = await listPartitionFiles(reader, { tenantId: q.tenantId, first, last, types, maxFiles: MAX_FILES, newestFirst, signal: q.signal });
   const files = listed.files;
   const typesFound = Array.from(new Set(files.map((f) => f.type))).sort();
-  files.sort((a, b) => (a.date !== b.date ? (a.date < b.date ? -1 : 1) : a.key < b.key ? -1 : 1));
-  // The listing already walked the days in the order the query wants rows (newest first for "desc"),
-  // so the files kept are the ones that order reads first.
-  if (newestFirst) files.reverse();
-  const toRead = files;
-  const seen = new Set(files.map((f) => f.key));
-  const withEvent = q.includeEvent !== false;
-  const rows: LakeRow[] = [];
-  let truncated = false;
-  let filesRead = 0;
-
-  // One day at a time: its matches are ordered by ts before they count against the limit, so the
-  // limit keeps the rows the order reads first (the newest for "desc", the oldest for "asc") and never
-  // cuts a day in file order.
-  for (let i = 0; i < toRead.length && !truncated; ) {
-    const date = toRead[i].date;
-    const day: LakeRow[] = [];
-    for (; i < toRead.length && toRead[i].date === date; i++) {
-      q.signal?.throwIfAborted();
-      filesRead++;
-      day.push(...(await readListed(reader, toRead[i], seen, tests, withEvent, q.signal)));
-    }
-    day.sort((a, b) => (newestFirst ? b.ts.getTime() - a.ts.getTime() : a.ts.getTime() - b.ts.getTime()));
-    for (const row of day) {
-      if (rows.length === limit) {
-        truncated = true;
-        break;
-      }
-      rows.push(row);
-    }
-  }
-
+  sortForReading(files, newestFirst);
+  const reading: RowReading = { tests, withEvent: q.includeEvent !== false, signal: q.signal };
+  const { rows, truncated, filesRead } = await readRowsByDay(reader, files, reading, { limit, newestFirst });
   return { rows, truncated, filesMatched: files.length, filesRead, filesSkipped: listed.truncated ? 1 : 0, listingTruncated: listed.truncated, typesFound };
 }

@@ -4,9 +4,22 @@ import {
   GetObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
+  type DeleteObjectsCommandOutput,
+  type ListObjectsV2CommandOutput,
   type S3Client,
 } from "@aws-sdk/client-s3";
-import { assertSafeKey, LakeNotDeletableError, type DeleteResult, type LakeReader, type LakeStore } from "@/lib/lake/store";
+import {
+  abortReasonOr,
+  assertListLimit,
+  assertSafeKey,
+  assertSafePrefix,
+  LakeNotDeletableError,
+  sortByKey,
+  type DeleteResult,
+  type LakeReader,
+  type LakeStore,
+  type ListedFile,
+} from "@/lib/lake/store";
 
 /**
  * The lake on an S3-compatible object store (issue #77): AWS S3, or MinIO in the
@@ -51,6 +64,28 @@ class S3Keys {
   }
 }
 
+/** Fetches the listing page after `token`, asking for at most `remaining` keys when there is a limit. */
+type PageFetcher = (token: string | undefined, remaining: number | undefined) => Promise<ListObjectsV2CommandOutput>;
+
+/**
+ * Every key of a listing, its pages followed until there are no more or `limit` keys are in, the lake
+ * prefix stripped, in key order. S3 lists in key order, so with a limit the first `limit` keys are the
+ * answer.
+ */
+async function collectListing(keys: S3Keys, fetchPage: PageFetcher, limit?: number): Promise<ListedFile[]> {
+  const out: ListedFile[] = [];
+  let token: string | undefined;
+  do {
+    const page = await fetchPage(token, limit === undefined ? undefined : limit - out.length);
+    for (const object of page.Contents ?? []) {
+      if (object.Key === undefined) continue;
+      out.push({ key: keys.strip(object.Key), size: Number(object.Size ?? 0) });
+    }
+    token = page.IsTruncated ? page.NextContinuationToken : undefined;
+  } while (token !== undefined && (limit === undefined || out.length < limit));
+  return sortByKey(out).slice(0, limit);
+}
+
 /**
  * The query side of the lake on S3 (issue #1105). It is its own class, built on
  * its own client, and can only issue `ListObjectsV2` and `GetObject`: it has no write method to
@@ -69,40 +104,28 @@ export class S3LakeReader implements LakeReader {
     this.client = config.client;
   }
 
-  async list(prefix: string, opts: { limit?: number; signal?: AbortSignal } = {}): Promise<{ key: string; size: number }[]> {
-    if (prefix !== "") assertSafeKey(prefix.replace(/\/$/, ""));
+  async list(prefix: string, opts: { limit?: number; signal?: AbortSignal } = {}): Promise<ListedFile[]> {
+    assertSafePrefix(prefix);
     const { limit, signal } = opts;
-    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) throw new RangeError("list limit must be a positive integer");
+    assertListLimit(limit);
     const objectPrefix = this.keys.listPrefix(prefix);
-    const out: { key: string; size: number }[] = [];
-    let token: string | undefined;
-    do {
-      signal?.throwIfAborted();
-      // S3 lists in key order, so with a limit the first `limit` keys are the answer: ask for no more than are still wanted.
-      // `abortSignal` abandons the request in flight, so a slow store cannot hold the caller past its deadline.
-      let page;
-      try {
-        page = await this.client.send(
-          new ListObjectsV2Command({
-            Bucket: this.bucket,
-            Prefix: objectPrefix,
-            ContinuationToken: token,
-            MaxKeys: limit === undefined ? undefined : limit - out.length,
-          }),
-          { abortSignal: signal }
-        );
-      } catch (e) {
-        // The SDK rejects with an AbortError whose `cause` is the reason; the contract is the reason itself.
-        if (signal?.aborted) throw signal.reason;
-        throw e;
-      }
-      for (const object of page.Contents ?? []) {
-        if (object.Key === undefined) continue;
-        out.push({ key: this.keys.strip(object.Key), size: Number(object.Size ?? 0) });
-      }
-      token = page.IsTruncated ? page.NextContinuationToken : undefined;
-    } while (token !== undefined && (limit === undefined || out.length < limit));
-    return out.sort((a, b) => (a.key < b.key ? -1 : 1)).slice(0, limit);
+    return collectListing(
+      this.keys,
+      async (token, remaining) => {
+        signal?.throwIfAborted();
+        // Ask for no more than are still wanted. `abortSignal` abandons the request in flight, so a
+        // slow store cannot hold the caller past its deadline.
+        try {
+          return await this.client.send(
+            new ListObjectsV2Command({ Bucket: this.bucket, Prefix: objectPrefix, ContinuationToken: token, MaxKeys: remaining }),
+            { abortSignal: signal }
+          );
+        } catch (e) {
+          throw abortReasonOr(signal, e);
+        }
+      },
+      limit
+    );
   }
 
   async get(key: string, opts: { signal?: AbortSignal } = {}): Promise<Uint8Array> {
@@ -117,11 +140,12 @@ export class S3LakeReader implements LakeReader {
       signal?.throwIfAborted();
       return bytes;
     } catch (e) {
-      if (signal?.aborted) throw signal.reason;
-      throw e;
+      throw abortReasonOr(signal, e);
     }
   }
 }
+
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export class S3LakeStore implements LakeStore {
   private readonly bucket: string;
@@ -149,23 +173,13 @@ export class S3LakeStore implements LakeStore {
     );
   }
 
-  async list(prefix: string): Promise<{ key: string; size: number }[]> {
-    if (prefix !== "") assertSafeKey(prefix.replace(/\/$/, ""));
+  async list(prefix: string): Promise<ListedFile[]> {
+    assertSafePrefix(prefix);
     // With no lake prefix and no wanted prefix, list the whole bucket.
     const objectPrefix = this.keys.listPrefix(prefix);
-    const out: { key: string; size: number }[] = [];
-    let token: string | undefined;
-    do {
-      const page = await this.client.send(
-        new ListObjectsV2Command({ Bucket: this.bucket, Prefix: objectPrefix, ContinuationToken: token })
-      );
-      for (const object of page.Contents ?? []) {
-        if (object.Key === undefined) continue;
-        out.push({ key: this.keys.strip(object.Key), size: Number(object.Size ?? 0) });
-      }
-      token = page.IsTruncated ? page.NextContinuationToken : undefined;
-    } while (token !== undefined);
-    return out.sort((a, b) => (a.key < b.key ? -1 : 1));
+    return collectListing(this.keys, (token) =>
+      this.client.send(new ListObjectsV2Command({ Bucket: this.bucket, Prefix: objectPrefix, ContinuationToken: token }))
+    );
   }
 
   async assertDeletable(): Promise<void> {
@@ -173,9 +187,8 @@ export class S3LakeStore implements LakeStore {
     try {
       status = (await this.client.send(new GetBucketVersioningCommand({ Bucket: this.bucket }))).Status;
     } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
       throw new LakeNotDeletableError(
-        `Cannot read the versioning status of bucket ${this.bucket} (${error}); the retention job needs s3:GetBucketVersioning and deletes nothing without it`
+        `Cannot read the versioning status of bucket ${this.bucket} (${message(e)}); the retention job needs s3:GetBucketVersioning and deletes nothing without it`
       );
     }
     if (status !== undefined && status !== "") {
@@ -190,29 +203,41 @@ export class S3LakeStore implements LakeStore {
     const result: DeleteResult = { deleted: [], failed: [] };
     for (let i = 0; i < keys.length; i += DELETE_BATCH) {
       const batch = keys.slice(i, i + DELETE_BATCH);
-      let res;
+      let res: DeleteObjectsCommandOutput;
       try {
-        res = await this.client.send(
-          new DeleteObjectsCommand({
-            Bucket: this.bucket,
-            Delete: { Objects: batch.map((key) => ({ Key: this.keys.full(key) })), Quiet: true },
-          })
-        );
+        res = await this.deleteObjects(batch);
       } catch (e) {
         // The request itself failed (network, credentials, a 5xx): nothing is known about this batch, and the
         // ones after it are not tried. Earlier batches are already gone and stay in `deleted`.
-        const error = e instanceof Error ? e.message : String(e);
-        for (const key of keys.slice(i)) result.failed.push({ key, error: key === batch[0] || batch.includes(key) ? error : `not attempted: ${error}` });
+        for (const failure of unknownOutcomes(keys.slice(i), new Set(batch), message(e))) result.failed.push(failure);
         return result;
       }
-      // DeleteObjects answers 200 with a per-key error list: a missing key is not an error in S3, anything else is.
-      const errors = new Map((res.Errors ?? []).map((e) => [e.Key, `${e.Code}${e.Message ? `: ${e.Message}` : ""}`] as const));
-      for (const key of batch) {
-        const error = errors.get(this.keys.full(key));
-        if (error === undefined) result.deleted.push(key);
-        else result.failed.push({ key, error });
-      }
+      this.recordOutcomes(result, batch, res);
     }
     return result;
   }
+
+  private deleteObjects(batch: string[]): Promise<DeleteObjectsCommandOutput> {
+    return this.client.send(
+      new DeleteObjectsCommand({
+        Bucket: this.bucket,
+        Delete: { Objects: batch.map((key) => ({ Key: this.keys.full(key) })), Quiet: true },
+      })
+    );
+  }
+
+  /** DeleteObjects answers 200 with a per-key error list: a missing key is not an error in S3, anything else is. */
+  private recordOutcomes(result: DeleteResult, batch: string[], res: DeleteObjectsCommandOutput): void {
+    const errors = new Map((res.Errors ?? []).map((e) => [e.Key, `${e.Code}${e.Message ? `: ${e.Message}` : ""}`] as const));
+    for (const key of batch) {
+      const error = errors.get(this.keys.full(key));
+      if (error === undefined) result.deleted.push(key);
+      else result.failed.push({ key, error });
+    }
+  }
+}
+
+/** The failures of a batch whose request failed (`error`) and of the keys after it, which were not attempted. */
+function unknownOutcomes(keys: string[], batch: Set<string>, error: string): DeleteResult["failed"] {
+  return keys.map((key) => ({ key, error: batch.has(key) ? error : `not attempted: ${error}` }));
 }

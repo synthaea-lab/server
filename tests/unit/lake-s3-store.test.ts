@@ -26,57 +26,64 @@ function fakeBucket(
   let deleteCalls = 0;
   const objects = new Map<string, Uint8Array>();
   const sent: { name: string; input: Record<string, unknown> }[] = [];
+  const listPage = (input: FakeCommandInput) => {
+    const keys = Array.from(objects.keys()).filter((k) => k.startsWith(input.Prefix ?? "")).sort();
+    const start = input.ContinuationToken ? Number(input.ContinuationToken) : 0;
+    const size = Math.min(2, input.MaxKeys ?? 2);
+    const more = start + size < keys.length;
+    return {
+      Contents: keys.slice(start, start + size).map((Key) => ({ Key, Size: objects.get(Key)!.byteLength })),
+      IsTruncated: more,
+      NextContinuationToken: more ? String(start + size) : undefined,
+    };
+  };
+  const getObject = (input: FakeCommandInput) => {
+    const body = objects.get(input.Key);
+    if (body === undefined) throw new Error("NoSuchKey");
+    return { Body: { transformToByteArray: async () => body } };
+  };
+  const deleteObjects = (input: FakeCommandInput) => {
+    deleteCalls += 1;
+    if (opts.failDeleteCall === deleteCalls) throw new Error("connection reset");
+    const failing = new Set((opts.deleteErrors ?? []).map((e) => e.Key));
+    for (const o of input.Delete.Objects) if (!failing.has(o.Key)) objects.delete(o.Key);
+    return { Errors: opts.deleteErrors };
+  };
+  const bucketVersioning = () => {
+    if (opts.versioning === "denied") throw new Error("AccessDenied");
+    return opts.versioning === undefined ? {} : { Status: opts.versioning };
+  };
+  const handlers: [new (...args: never[]) => unknown, (input: FakeCommandInput) => unknown][] = [
+    [PutObjectCommand, (input) => (objects.set(input.Key, input.Body), {})],
+    [ListObjectsV2Command, listPage],
+    [GetObjectCommand, getObject],
+    [DeleteObjectsCommand, deleteObjects],
+    [GetBucketVersioningCommand, bucketVersioning],
+  ];
   const client = {
     async send(command: unknown, options?: { abortSignal?: AbortSignal }) {
       const c = command as { constructor: { name: string }; input: FakeCommandInput };
       sent.push({ name: c.constructor.name, input: c.input });
-      // A slow store: the call takes `delayMs`, and is abandoned when `abortSignal` fires. Like the real SDK it rejects with an
-      // AbortError whose `cause` is the signal's reason, not with the reason itself.
-      if (opts.delayMs !== undefined) {
-        const signal = options?.abortSignal;
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, opts.delayMs);
-          const abort = () => (clearTimeout(timer), reject(Object.assign(new Error("Request aborted"), { name: "AbortError", cause: signal?.reason })));
-          if (signal?.aborted) abort();
-          else signal?.addEventListener("abort", abort, { once: true });
-        });
-      }
-      if (command instanceof PutObjectCommand) {
-        objects.set(c.input.Key, c.input.Body);
-        return {};
-      }
-      if (command instanceof ListObjectsV2Command) {
-        const keys = Array.from(objects.keys()).filter((k) => k.startsWith(c.input.Prefix ?? "")).sort();
-        const start = c.input.ContinuationToken ? Number(c.input.ContinuationToken) : 0;
-        const size = Math.min(2, c.input.MaxKeys ?? 2);
-        const page = keys.slice(start, start + size);
-        const more = start + size < keys.length;
-        return {
-          Contents: page.map((Key) => ({ Key, Size: objects.get(Key)!.byteLength })),
-          IsTruncated: more,
-          NextContinuationToken: more ? String(start + size) : undefined,
-        };
-      }
-      if (command instanceof GetObjectCommand) {
-        const body = objects.get(c.input.Key);
-        if (body === undefined) throw new Error("NoSuchKey");
-        return { Body: { transformToByteArray: async () => body } };
-      }
-      if (command instanceof DeleteObjectsCommand) {
-        deleteCalls += 1;
-        if (opts.failDeleteCall === deleteCalls) throw new Error("connection reset");
-        const failing = new Set((opts.deleteErrors ?? []).map((e) => e.Key));
-        for (const o of c.input.Delete.Objects) if (!failing.has(o.Key)) objects.delete(o.Key);
-        return { Errors: opts.deleteErrors };
-      }
-      if (command instanceof GetBucketVersioningCommand) {
-        if (opts.versioning === "denied") throw new Error("AccessDenied");
-        return opts.versioning === undefined ? {} : { Status: opts.versioning };
-      }
-      throw new Error(`unexpected command ${c.constructor.name}`);
+      if (opts.delayMs !== undefined) await slowCall(opts.delayMs, options?.abortSignal);
+      const handler = handlers.find(([type]) => command instanceof type);
+      if (handler === undefined) throw new Error(`unexpected command ${c.constructor.name}`);
+      return handler[1](c.input);
     },
   } as unknown as Pick<S3Client, "send">;
   return { client, objects, sent };
+}
+
+/**
+ * A slow store: the call takes `delayMs`, and is abandoned when `signal` fires. Like the real SDK it rejects with an
+ * AbortError whose `cause` is the signal's reason, not with the reason itself.
+ */
+function slowCall(delayMs: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, delayMs);
+    const abort = () => (clearTimeout(timer), reject(Object.assign(new Error("Request aborted"), { name: "AbortError", cause: signal?.reason })));
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+  });
 }
 
 const KEY = (t: string, d = "2026-10-29", name = "f") => `tenant=${t}/date=${d}/type=exec/${name}.parquet`;

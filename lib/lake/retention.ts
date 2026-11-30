@@ -69,130 +69,201 @@ export type RetentionResult = {
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const MAX_ERRORS = 5;
 
-export async function pruneLake(
-  prisma: Pick<PrismaClient, "tenant" | "lakeDeletion">,
-  store: LakeStore,
-  now: Date = new Date()
-): Promise<RetentionResult> {
-  const runId = randomUUID();
+type Listed = { key: string; size: number };
+type RetentionDb = Pick<PrismaClient, "tenant" | "lakeDeletion">;
+
+/** One `date=` partition of one tenant, as the run's listing found it. */
+type Partition = { tenantId: string; date: string; files: Listed[] };
+
+export async function pruneLake(prisma: RetentionDb, store: LakeStore, now: Date = new Date()): Promise<RetentionResult> {
+  const run = new RetentionRun(randomUUID());
   // Before listing, and so before anything is written or deleted: a store that cannot prove a deletion deletes nothing.
   await store.assertDeletable?.();
-  const all = await store.list("");
-  const result: RetentionResult = {
-    runId,
-    partitionsDeleted: 0,
-    filesDeleted: 0,
-    bytesDeleted: 0,
-    notEmpty: 0,
-    failedPartitions: 0,
-    errors: [],
-    orphanTenantPrefixes: 0,
-  };
-  // A partition counts once however many things went wrong with it.
-  const failed = new Set<string>();
-  const fail = (where: string, what: string, e: unknown) => {
-    failed.add(where);
-    result.failedPartitions = failed.size;
-    if (result.errors.length < MAX_ERRORS) result.errors.push(`${where}: ${what}: ${message(e)}`);
-    console.error(`Lake retention: ${where}: ${what}:`, e);
-  };
+  const byTenant = partitionsByTenant(await store.list(""));
+  const retention = await retentionOf(prisma, Array.from(byTenant.keys()));
 
-  const byTenant = new Map<string, Map<string, { key: string; size: number }[]>>();
+  for (const [tenantId, dates] of Array.from(byTenant)) {
+    const days = retention.get(tenantId);
+    if (days === undefined) {
+      run.result.orphanTenantPrefixes += 1;
+      continue;
+    }
+    for (const [date, files] of Array.from(dates)) {
+      if (isExpired(date, days, now)) await deletePartition({ prisma, store, run, now }, { tenantId, date, files });
+    }
+  }
+  return run.result;
+}
+
+/** The lake's files by tenant, then by date; a key that is not a lake partition is not ours to delete. */
+function partitionsByTenant(all: Listed[]): Map<string, Map<string, Listed[]>> {
+  const byTenant = new Map<string, Map<string, Listed[]>>();
   for (const file of all) {
     const t = TENANT_DIR.exec(file.key);
     const d = DATE_DIR.exec(file.key);
-    if (!t || !d) continue; // not a lake partition: not ours to delete
-    const dates = byTenant.get(t[1]) ?? new Map();
+    if (!t || !d) continue;
+    const dates = byTenant.get(t[1]) ?? new Map<string, Listed[]>();
     const list = dates.get(d[1]) ?? [];
     list.push(file);
     dates.set(d[1], list);
     byTenant.set(t[1], dates);
   }
+  return byTenant;
+}
 
-  const tenants = await prisma.tenant.findMany({
-    where: { id: { in: Array.from(byTenant.keys()) } },
-    select: { id: true, lakeRetentionDays: true },
-  });
-  const retention = new Map(tenants.map((t) => [t.id, t.lakeRetentionDays]));
+async function retentionOf(prisma: RetentionDb, tenantIds: string[]): Promise<Map<string, number>> {
+  const tenants = await prisma.tenant.findMany({ where: { id: { in: tenantIds } }, select: { id: true, lakeRetentionDays: true } });
+  return new Map(tenants.map((t) => [t.id, t.lakeRetentionDays]));
+}
 
-  for (const [tenantId, dates] of Array.from(byTenant)) {
-    const days = retention.get(tenantId);
-    if (days === undefined) {
-      result.orphanTenantPrefixes += 1;
-      continue;
+/** One run's totals, and its failures, each partition counted once however many things went wrong with it. */
+class RetentionRun {
+  readonly result: RetentionResult;
+  private readonly failed = new Set<string>();
+
+  constructor(readonly runId: string) {
+    this.result = {
+      runId,
+      partitionsDeleted: 0,
+      filesDeleted: 0,
+      bytesDeleted: 0,
+      notEmpty: 0,
+      failedPartitions: 0,
+      errors: [],
+      orphanTenantPrefixes: 0,
+    };
+  }
+
+  fail(where: string, what: string, e: unknown): void {
+    this.failed.add(where);
+    this.result.failedPartitions = this.failed.size;
+    if (this.result.errors.length < MAX_ERRORS) this.result.errors.push(`${where}: ${what}: ${message(e)}`);
+    console.error(`Lake retention: ${where}: ${what}:`, e);
+  }
+
+  count(where: string, outcome: DeletionOutcome): void {
+    if (outcome.deletedCount !== null && outcome.deletedCount > 0) {
+      this.result.partitionsDeleted += 1;
+      this.result.filesDeleted += outcome.deletedCount;
+      this.result.bytesDeleted += outcome.bytesDeleted;
     }
-    for (const [date, files] of Array.from(dates)) {
-      if (!isExpired(date, days, now)) continue;
-      const where = `tenant=${tenantId}/date=${date}`;
-      const bytes = files.reduce((n, f) => n + f.size, 0);
-
-      // Intent first. If this cannot be written nothing has been deleted, and the partition waits for the next run.
-      let rowId: string;
-      try {
-        const row = await prisma.lakeDeletion.create({
-          data: { tenantId, date, objectCount: files.length, bytes: BigInt(bytes), manifestSha256: manifestHash(files), runId, deletedAt: now },
-        });
-        rowId = row.id;
-      } catch (e) {
-        fail(where, "not deleted, the audit row could not be written", e);
-        continue;
-      }
-
-      let deletedByStore: number | null = null;
-      let keysDeletedByStore: string[] = [];
-      let firstError: string | null = null;
-      let failedByStore = 0;
-      try {
-        const res = await store.delete(files.map((f) => f.key));
-        deletedByStore = res.deleted.length;
-        keysDeletedByStore = res.deleted;
-        failedByStore = res.failed.length;
-        if (res.failed.length > 0) firstError = `${res.failed[0].key}: ${res.failed[0].error}`;
-      } catch (e) {
-        firstError = message(e);
-      }
-
-      // What is really left decides, not what the store said: a delete that threw may have removed some.
-      // Only the keys of the listing the deletion started from count: a file written under the prefix
-      // since (an old-dated event flushed meanwhile) is not ours to have deleted, nor a failure.
-      const manifest = new Set(files.map((f) => f.key));
-      let left: number | null = null;
-      let arrived: number | null = null;
-      let bytesGone = 0;
-      try {
-        const listed = await store.list(`${where}/`);
-        const still = new Set(listed.filter((f) => manifest.has(f.key)).map((f) => f.key));
-        left = still.size;
-        arrived = listed.length - still.size;
-        bytesGone = files.filter((f) => !still.has(f.key)).reduce((n, f) => n + f.size, 0);
-      } catch (e) {
-        firstError ??= `could not list ${where}/ after the deletion: ${message(e)}`;
-      }
-      const deletedCount = left === null ? deletedByStore : files.length - left;
-      const verifiedEmpty = left === 0;
-      const failedCount = left ?? (failedByStore > 0 ? failedByStore : null);
-
-      try {
-        await prisma.lakeDeletion.update({
-          where: { id: rowId },
-          data: { completedAt: new Date(), deletedCount, failedCount, arrivedDuringDeletion: arrived, error: firstError, verifiedEmpty },
-        });
-      } catch (e) {
-        fail(where, "deleted, but the audit row could not be completed", e);
-      }
-
-      if (deletedCount !== null && deletedCount > 0) {
-        result.partitionsDeleted += 1;
-        result.filesDeleted += deletedCount;
-        // The sizes of the keys that went, not the planned total: a partial deletion adds only what it removed.
-        // When the listing failed afterwards, the store's own report is all there is.
-        result.bytesDeleted += left === null ? files.filter((f) => keysDeletedByStore.includes(f.key)).reduce((n, f) => n + f.size, 0) : bytesGone;
-      }
-      if (!verifiedEmpty) {
-        result.notEmpty += 1;
-        if (firstError !== null) fail(where, "not fully deleted", firstError);
-      }
+    if (!outcome.verifiedEmpty) {
+      this.result.notEmpty += 1;
+      if (outcome.error !== null) this.fail(where, "not fully deleted", outcome.error);
     }
   }
-  return result;
+}
+
+/** One retention run: where it records, what it deletes from, its totals, and the instant ages are judged at. */
+type PruneContext = { prisma: RetentionDb; store: LakeStore; run: RetentionRun; now: Date };
+
+async function deletePartition({ prisma, store, run, now }: PruneContext, partition: Partition): Promise<void> {
+  const where = `tenant=${partition.tenantId}/date=${partition.date}`;
+  // Intent first. If this cannot be written nothing has been deleted, and the partition waits for the next run.
+  let rowId: string;
+  try {
+    rowId = await recordIntent(prisma, run.runId, now, partition);
+  } catch (e) {
+    run.fail(where, "not deleted, the audit row could not be written", e);
+    return;
+  }
+  const attempt = await deleteFromStore(store, partition.files);
+  const remaining = await listRemaining(store, where, partition.files);
+  const outcome = deletionOutcome(where, partition.files, attempt, remaining);
+  try {
+    await prisma.lakeDeletion.update({
+      where: { id: rowId },
+      data: {
+        completedAt: new Date(),
+        deletedCount: outcome.deletedCount,
+        failedCount: outcome.failedCount,
+        arrivedDuringDeletion: outcome.arrived,
+        error: outcome.error,
+        verifiedEmpty: outcome.verifiedEmpty,
+      },
+    });
+  } catch (e) {
+    run.fail(where, "deleted, but the audit row could not be completed", e);
+  }
+  run.count(where, outcome);
+}
+
+/** Writes the deletion's audit row before anything is deleted; returns its id. */
+async function recordIntent(prisma: RetentionDb, runId: string, now: Date, { tenantId, date, files }: Partition): Promise<string> {
+  const bytes = files.reduce((n, f) => n + f.size, 0);
+  const row = await prisma.lakeDeletion.create({
+    data: { tenantId, date, objectCount: files.length, bytes: BigInt(bytes), manifestSha256: manifestHash(files), runId, deletedAt: now },
+  });
+  return row.id;
+}
+
+/** What the store said about a deletion: the keys it removed (null when it threw), how many it reported failed, the first error. */
+type StoreDeletion = { deletedKeys: string[] | null; failedCount: number; firstError: string | null };
+
+async function deleteFromStore(store: LakeStore, files: Listed[]): Promise<StoreDeletion> {
+  try {
+    const res = await store.delete(files.map((f) => f.key));
+    const firstError = res.failed.length > 0 ? `${res.failed[0].key}: ${res.failed[0].error}` : null;
+    return { deletedKeys: res.deleted, failedCount: res.failed.length, firstError };
+  } catch (e) {
+    return { deletedKeys: null, failedCount: 0, firstError: message(e) };
+  }
+}
+
+/**
+ * What is under the partition's prefix after the deletion: the listed files still there and the
+ * files that arrived meanwhile; or why it could not be listed.
+ */
+type RemainingListing = { ok: true; left: Set<string>; arrived: number } | { ok: false; error: string };
+
+async function listRemaining(store: LakeStore, where: string, files: Listed[]): Promise<RemainingListing> {
+  // Only the keys of the listing the deletion started from count: a file written under the prefix
+  // since (an old-dated event flushed meanwhile) is not ours to have deleted, nor a failure.
+  const manifest = new Set(files.map((f) => f.key));
+  try {
+    const listed = await store.list(`${where}/`);
+    const left = new Set(listed.filter((f) => manifest.has(f.key)).map((f) => f.key));
+    return { ok: true, left, arrived: listed.length - left.size };
+  } catch (e) {
+    return { ok: false, error: message(e) };
+  }
+}
+
+/** What the audit row and the run's totals say about one partition's deletion. */
+type DeletionOutcome = {
+  deletedCount: number | null;
+  failedCount: number | null;
+  arrived: number | null;
+  error: string | null;
+  verifiedEmpty: boolean;
+  bytesDeleted: number;
+};
+
+/**
+ * What is really left decides, not what the store said: a delete that threw may have removed some.
+ * When the listing failed afterwards, the store's own report is all there is.
+ */
+function deletionOutcome(where: string, files: Listed[], attempt: StoreDeletion, remaining: RemainingListing): DeletionOutcome {
+  const sizeOf = (kept: (f: Listed) => boolean) => files.filter(kept).reduce((n, f) => n + f.size, 0);
+  if (!remaining.ok) {
+    const deletedKeys = attempt.deletedKeys ?? [];
+    return {
+      deletedCount: attempt.deletedKeys === null ? null : attempt.deletedKeys.length,
+      failedCount: attempt.failedCount > 0 ? attempt.failedCount : null,
+      arrived: null,
+      error: attempt.firstError ?? `could not list ${where}/ after the deletion: ${remaining.error}`,
+      verifiedEmpty: false,
+      bytesDeleted: sizeOf((f) => deletedKeys.includes(f.key)),
+    };
+  }
+  const left = remaining.left.size;
+  return {
+    deletedCount: files.length - left,
+    failedCount: left,
+    arrived: remaining.arrived,
+    error: attempt.firstError,
+    verifiedEmpty: left === 0,
+    // The sizes of the keys that went, not the planned total: a partial deletion adds only what it removed.
+    bytesDeleted: sizeOf((f) => !remaining.left.has(f.key)),
+  };
 }

@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { parquetWriteBuffer } from "hyparquet-writer";
-import type { PrismaClient } from "@prisma/client";
+import type { LakeBatch, Prisma, PrismaClient } from "@prisma/client";
 import { eventTime } from "@/lib/ingest/event-time";
 import type { LakeStore } from "@/lib/lake/store";
+
+export { eventSources } from "@/lib/lake/event-sources";
 
 /**
  * The telemetry lake's write path (issue #77, section 3): ingest queues each accepted
@@ -17,6 +19,8 @@ import type { LakeStore } from "@/lib/lake/store";
  * it does not add. A batch that arrives meanwhile joins a different flush. Not covered: the same
  * event sent twice by the agent (a lost `2xx`), which ingest accepts twice; and files written by a
  * drain before this assignment existed, which nothing removes.
+ *
+ * The event text a queued batch carries comes from `eventSources` (`event-sources.ts`).
  */
 
 /** How many queued batches one drain takes (an agent batch is at most 1000 events, usually 100). */
@@ -82,84 +86,6 @@ export type LakeRow = {
   sha256: string | null;
   event: string;
 };
-
-/**
- * The source text of each element of the body's top-level `events` array, in order, or null when the
- * body has none. The `event` column is the event "byte for byte as received":
- * `JSON.parse` then `JSON.stringify` rounds every integer above 2^53, and `meta.timestamp_ns` (about
- * 1.8e18) always is, so the lake keeps the text the agent sent. The body must already be valid JSON
- * (the route parsed it); like `JSON.parse`, the last `events` key wins.
- */
-export function eventSources(raw: string): string[] | null {
-  let found: string[] | null = null;
-  let depth = 0;
-  let i = 0;
-  const n = raw.length;
-  const skipString = () => {
-    // raw[i] is the opening quote
-    i += 1;
-    while (i < n && raw[i] !== '"') i += raw[i] === "\\" ? 2 : 1;
-    i += 1;
-  };
-  const skipWs = () => {
-    while (i < n && /\s/.test(raw[i])) i += 1;
-  };
-  while (i < n) {
-    const c = raw[i];
-    if (c === '"') {
-      const start = i;
-      skipString();
-      if (depth === 1) {
-        const key = raw.slice(start, i);
-        const after = i;
-        skipWs();
-        if (raw[i] === ":" && key === '"events"') {
-          i += 1;
-          skipWs();
-          if (raw[i] === "[") {
-            const list: string[] = [];
-            i += 1;
-            let elementStart = -1;
-            let d = 0;
-            while (i < n) {
-              const ch = raw[i];
-              if (ch === '"') {
-                if (d === 0 && elementStart < 0) elementStart = i;
-                skipString();
-                continue;
-              }
-              if (ch === "{" || ch === "[") {
-                if (d === 0 && elementStart < 0) elementStart = i;
-                d += 1;
-              } else if (ch === "}" || ch === "]") {
-                if (d === 0) break; // the closing bracket of the events array
-                d -= 1;
-              } else if (ch === ",") {
-                if (d === 0 && elementStart >= 0) {
-                  list.push(raw.slice(elementStart, i).trimEnd());
-                  elementStart = -1;
-                }
-              } else if (d === 0 && elementStart < 0 && !/\s/.test(ch)) {
-                elementStart = i; // a number, true, false or null
-              }
-              i += 1;
-            }
-            if (elementStart >= 0) list.push(raw.slice(elementStart, i).trimEnd());
-            found = list;
-            i += 1;
-            continue;
-          }
-        }
-        i = after;
-      }
-      continue;
-    }
-    if (c === "{" || c === "[") depth += 1;
-    else if (c === "}" || c === "]") depth -= 1;
-    i += 1;
-  }
-  return found;
-}
 
 /**
  * `source` is the event's text as received; without it (a queue row written before the text was
@@ -242,8 +168,19 @@ export type DrainResult = {
   remaining: number;
 };
 
+type FlushResult = Omit<DrainResult, "remaining">;
+
 function emptyDrain(): DrainResult {
   return { batches: 0, events: 0, files: 0, droppedNoRetention: 0, droppedPastRetention: 0, skippedMalformed: 0, remaining: 0 };
+}
+
+function addFlush(total: DrainResult, part: FlushResult): void {
+  total.batches += part.batches;
+  total.events += part.events;
+  total.files += part.files;
+  total.droppedNoRetention += part.droppedNoRetention;
+  total.droppedPastRetention += part.droppedPastRetention;
+  total.skippedMalformed += part.skippedMalformed;
 }
 
 /**
@@ -265,9 +202,22 @@ export async function drainLakeQueue(
   store: LakeWriterStore,
   opts: { maxBatches?: number; now?: Date } = {}
 ): Promise<DrainResult> {
-  const max = opts.maxBatches ?? DEFAULT_MAX_BATCHES;
   const now = opts.now ?? new Date();
+  await assignNextFlush(prisma, opts.maxBatches ?? DEFAULT_MAX_BATCHES);
 
+  const total = emptyDrain();
+  const assigned = await prisma.lakeBatch.findMany({ where: { flushId: { not: null } }, select: { flushId: true }, distinct: ["flushId"] });
+  for (const { flushId } of assigned) {
+    if (flushId === null) continue;
+    const part = await writeFlush({ prisma, store, flushId, now, clock: () => opts.now ?? new Date() });
+    if (part !== null) addFlush(total, part);
+  }
+  total.remaining = await prisma.lakeBatch.count();
+  return total;
+}
+
+/** Gives the oldest `max` unassigned batches one new `flushId`, committed before any file is written. */
+async function assignNextFlush(prisma: PrismaClient, max: number): Promise<void> {
   await prisma.$transaction(async (tx) => {
     // SKIP LOCKED: two drains at once take different rows instead of waiting on, or repeating, each other.
     const picked = await tx.$queryRaw<{ id: string }[]>`
@@ -275,41 +225,40 @@ export async function drainLakeQueue(
     if (picked.length === 0) return;
     await tx.lakeBatch.updateMany({ where: { id: { in: picked.map((r) => r.id) } }, data: { flushId: randomUUID() } });
   });
-
-  const total = emptyDrain();
-  const assigned = await prisma.lakeBatch.findMany({ where: { flushId: { not: null } }, select: { flushId: true }, distinct: ["flushId"] });
-  for (const { flushId } of assigned) {
-    if (flushId === null) continue;
-    const part = await writeFlush(prisma, store, flushId, now, () => opts.now ?? new Date());
-    if (part === null) continue;
-    total.batches += part.batches;
-    total.events += part.events;
-    total.files += part.files;
-    total.droppedNoRetention += part.droppedNoRetention;
-    total.droppedPastRetention += part.droppedPastRetention;
-    total.skippedMalformed += part.skippedMalformed;
-  }
-  total.remaining = await prisma.lakeBatch.count();
-  return total;
 }
 
 /** What the writer needs from a store: `put`, and `list` when it can tell whether a flush left a file behind. */
 export type LakeWriterStore = Pick<LakeStore, "put"> & Partial<Pick<LakeStore, "list">>;
 
+function canList(store: LakeWriterStore): store is LakeWriterStore & Pick<LakeStore, "list"> {
+  return store.list !== undefined;
+}
+
 /** True when the store answers and holds at least one of the keys. Throws when the store cannot list. */
-async function anyKeyExists(list: LakeStore["list"], keys: string[]): Promise<boolean> {
-  for (const key of keys) if ((await list(key.slice(0, key.lastIndexOf("/")))).some((f) => f.key === key)) return true;
+async function anyKeyExists(store: Pick<LakeStore, "list">, keys: string[]): Promise<boolean> {
+  for (const key of keys) if ((await store.list(key.slice(0, key.lastIndexOf("/")))).some((f) => f.key === key)) return true;
   return false;
 }
 
+/** One flush being written, and the clock its archive stamp is read from. */
+type FlushContext = {
+  prisma: PrismaClient;
+  store: LakeWriterStore;
+  flushId: string;
+  /** The instant retention is judged against. */
+  now: Date;
+  clock: () => Date;
+};
+
+/** The rows of one file of a flush, and its key. */
+type FlushFile = { key: string; rows: LakeRow[] };
+
+/** The archive time a flush's rows are written with, and whether an earlier attempt gave it. */
+type ArchiveStamp = { at: Date; fromEarlierAttempt: boolean };
+
 /** Writes one assigned flush, or returns null when another drain holds it or it is already gone. */
-async function writeFlush(
-  prisma: PrismaClient,
-  store: LakeWriterStore,
-  flushId: string,
-  now: Date,
-  clock: () => Date
-): Promise<Omit<DrainResult, "remaining"> | null> {
+async function writeFlush(context: FlushContext): Promise<FlushResult | null> {
+  const { prisma, store, flushId, now, clock } = context;
   return prisma.$transaction(
     async (tx) => {
       // One drain per flush at a time. Two drains writing the same flush would write identical files,
@@ -323,92 +272,147 @@ async function writeFlush(
       // and after the queue read, so it is as late as it can be before the first put. A stamp from an
       // earlier attempt is only kept when that attempt may have left a file (decided below, before any put).
       const stamped = batches.find((b) => b.archivedAt !== null)?.archivedAt ?? null;
-      let archivedAt = stamped ?? clock();
-      const ids = batches.map((b) => b.id);
-      const tenants = await tx.tenant.findMany({
-        where: { id: { in: Array.from(new Set(batches.map((b) => b.tenantId))) } },
-        select: { id: true, lakeRetentionDays: true },
-      });
-      const retentionOf = new Map(tenants.map((t) => [t.id, t.lakeRetentionDays]));
-      const keepsNothing = new Set(tenants.filter((t) => t.lakeRetentionDays === 0).map((t) => t.id));
-      // A tenant that no longer exists cascades its batches away; one that raced the delete has no row here.
-      const known = new Set(tenants.map((t) => t.id));
+      const stamp: ArchiveStamp = { at: stamped ?? clock(), fromEarlierAttempt: stamped !== null };
+      const grouping = new FlushGrouping(await retentionOfTenants(tx, batches), stamp.at, now);
+      for (const batch of batches) grouping.add(batch);
+      const files = grouping.files(flushId);
 
-      const groups = new Map<string, { tenantId: string; day: string; type: string; rows: LakeRow[] }>();
-      let events = 0;
-      let droppedNoRetention = 0;
-      let droppedPastRetention = 0;
-      let skippedMalformed = 0;
-      for (const batch of batches) {
-        if (!known.has(batch.tenantId)) continue;
-        const list = Array.isArray(batch.events) ? batch.events : [];
-        for (const queued of list) {
-          let source: string | undefined;
-          let raw: unknown = queued;
-          if (typeof queued === "string") {
-            source = queued;
-            try {
-              raw = JSON.parse(queued);
-            } catch {
-              raw = null;
-            }
-          }
-          if (typeof raw !== "object" || raw === null || Array.isArray(raw) || typeof (raw as { type?: unknown }).type !== "string") {
-            skippedMalformed += 1;
-            continue;
-          }
-          if (keepsNothing.has(batch.tenantId)) {
-            droppedNoRetention += 1;
-            continue;
-          }
-          const event = raw as Record<string, unknown>;
-          const row = lakeRow(batch.agentId, event, batch.receivedAt, source, archivedAt);
-          const type = typeSegment(event.type);
-          const day = dayOf(row.at);
-          if (isPastRetention(day, retentionOf.get(batch.tenantId) ?? 0, now)) {
-            droppedPastRetention += 1;
-            continue;
-          }
-          const gk = `${batch.tenantId}\u0000${day}\u0000${type}`;
-          let group = groups.get(gk);
-          if (!group) {
-            group = { tenantId: batch.tenantId, day, type, rows: [] };
-            groups.set(gk, group);
-          }
-          group.rows.push(row);
-          events += 1;
-        }
-      }
-
-      const list = Array.from(groups.values());
-      const keys = list.map((g) => lakeKey(g.tenantId, g.day, g.type, flushId.replace(/-/g, "")));
-      let stampCommitted = stamped !== null;
-      if (stamped !== null && store.list && keys.length > 0) {
-        // A retry decides here, before it puts anything, whether the earlier attempt's stamp still holds.
-        // Some key exists: the stamp is on a file the archive may already have shown a run, keep it (a
-        // rewrite under a later stamp would count the events twice). None exists: nothing was ever
-        // readable under that stamp, so it is stale (an outage, a crash, a kill before the first put
-        // landed) and the flush takes a fresh one. The store cannot list: it is still unhealthy, so the
-        // error leaves the flush queued rather than putting under a stamp that cannot be justified.
-        const lister = store;
-        if (!(await anyKeyExists((prefix) => lister.list!(prefix), keys))) {
-          archivedAt = clock();
-          for (const g of list) for (const r of g.rows) r.archivedAt = archivedAt;
-          stampCommitted = false;
-        }
-      }
-      // Committed outside the transaction, so the stamp survives a transaction lost after a put. It runs on
-      // its own pool connection while this transaction holds one: a pool of one (`connection_limit=1`), or as
-      // many concurrent drains as connections, would wait for the pool timeout here.
-      if (!stampCommitted && list.length > 0) await prisma.lakeBatch.updateMany({ where: { flushId }, data: { archivedAt } });
+      await commitArchiveStamp(context, files, stamp);
       // A put that throws may still have written its file (a timeout that lands later is accepted, it can
       // count that flush's events twice); the stamp stays, and the retry decides.
-      for (let i = 0; i < list.length; i++) await store.put(keys[i], encodeParquet(list[i].rows));
+      for (const file of files) await store.put(file.key, encodeParquet(file.rows));
 
-      await tx.lakeBatch.deleteMany({ where: { id: { in: ids } } });
-      return { batches: ids.length, events, files: groups.size, droppedNoRetention, droppedPastRetention, skippedMalformed };
+      await tx.lakeBatch.deleteMany({ where: { id: { in: batches.map((b) => b.id) } } });
+      return grouping.result(batches.length);
     },
     // The transaction holds the lock while the files are written.
     { timeout: 120_000, maxWait: 10_000 }
   );
+}
+
+/**
+ * Each batch tenant's `lakeRetentionDays`. A tenant that no longer exists cascades its batches away;
+ * one that raced the delete has no entry here.
+ */
+async function retentionOfTenants(tx: Prisma.TransactionClient, batches: LakeBatch[]): Promise<Map<string, number>> {
+  const tenants = await tx.tenant.findMany({
+    where: { id: { in: Array.from(new Set(batches.map((b) => b.tenantId))) } },
+    select: { id: true, lakeRetentionDays: true },
+  });
+  return new Map(tenants.map((t) => [t.id, t.lakeRetentionDays]));
+}
+
+/**
+ * Decides, before anything is put, the archive stamp a flush's rows carry, and commits it when it is
+ * new. A retry decides here whether the earlier attempt's stamp still holds. Some key exists: the
+ * stamp is on a file the archive may already have shown a run, keep it (a rewrite under a later stamp
+ * would count the events twice). None exists: nothing was ever readable under that stamp, so it is
+ * stale (an outage, a crash, a kill before the first put landed) and the flush takes a fresh one. The
+ * store cannot list: it is still unhealthy, so the error leaves the flush queued rather than putting
+ * under a stamp that cannot be justified. A store without `list` keeps the earlier stamp.
+ */
+async function commitArchiveStamp({ prisma, store, flushId, clock }: FlushContext, files: FlushFile[], stamp: ArchiveStamp): Promise<void> {
+  if (files.length === 0) return;
+  let archivedAt = stamp.at;
+  if (stamp.fromEarlierAttempt) {
+    if (!canList(store)) return;
+    if (await anyKeyExists(store, files.map((f) => f.key))) return;
+    archivedAt = clock();
+    restamp(files, archivedAt);
+  }
+  // Committed outside the transaction, so the stamp survives a transaction lost after a put. It runs on
+  // its own pool connection while this transaction holds one: a pool of one (`connection_limit=1`), or as
+  // many concurrent drains as connections, would wait for the pool timeout here.
+  await prisma.lakeBatch.updateMany({ where: { flushId }, data: { archivedAt } });
+}
+
+function restamp(files: FlushFile[], archivedAt: Date): void {
+  for (const file of files) for (const row of file.rows) row.archivedAt = archivedAt;
+}
+
+/** A queued event as the lake reads it: its parsed object and, when the queue kept it, its source text. */
+type QueuedEvent = { event: Record<string, unknown>; source?: string };
+
+/** A queued element as an event, or null when it is not an object with a string `type`. */
+function queuedEvent(queued: unknown): QueuedEvent | null {
+  let source: string | undefined;
+  let raw: unknown = queued;
+  if (typeof queued === "string") {
+    source = queued;
+    raw = parseOrNull(queued);
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw) || typeof (raw as { type?: unknown }).type !== "string") return null;
+  return { event: raw as Record<string, unknown>, source };
+}
+
+function parseOrNull(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The rows of one flush, grouped by (tenant, day, type), and the events it left out and why. Pure:
+ * the archive stamp and the instant retention is judged against are given.
+ */
+class FlushGrouping {
+  private readonly groups = new Map<string, { tenantId: string; day: string; type: string; rows: LakeRow[] }>();
+  private events = 0;
+  private droppedNoRetention = 0;
+  private droppedPastRetention = 0;
+  private skippedMalformed = 0;
+
+  constructor(
+    private readonly retentionOf: Map<string, number>,
+    private readonly archivedAt: Date,
+    private readonly now: Date
+  ) {}
+
+  add(batch: LakeBatch): void {
+    const retentionDays = this.retentionOf.get(batch.tenantId);
+    if (retentionDays === undefined) return;
+    for (const queued of Array.isArray(batch.events) ? batch.events : []) this.addEvent(batch, retentionDays, queued);
+  }
+
+  private addEvent(batch: LakeBatch, retentionDays: number, queued: unknown): void {
+    const parsed = queuedEvent(queued);
+    if (parsed === null) {
+      this.skippedMalformed += 1;
+      return;
+    }
+    if (retentionDays === 0) {
+      this.droppedNoRetention += 1;
+      return;
+    }
+    const row = lakeRow(batch.agentId, parsed.event, batch.receivedAt, parsed.source, this.archivedAt);
+    const day = dayOf(row.at);
+    if (isPastRetention(day, retentionDays, this.now)) {
+      this.droppedPastRetention += 1;
+      return;
+    }
+    this.groupOf(batch.tenantId, day, typeSegment(parsed.event.type)).rows.push(row);
+    this.events += 1;
+  }
+
+  private groupOf(tenantId: string, day: string, type: string) {
+    const groupKey = `${tenantId}\u0000${day}\u0000${type}`;
+    let group = this.groups.get(groupKey);
+    if (!group) {
+      group = { tenantId, day, type, rows: [] };
+      this.groups.set(groupKey, group);
+    }
+    return group;
+  }
+
+  /** The files of the flush, in the order their groups were first met, named after the flush. */
+  files(flushId: string): FlushFile[] {
+    return Array.from(this.groups.values(), (g) => ({ key: lakeKey(g.tenantId, g.day, g.type, flushId.replace(/-/g, "")), rows: g.rows }));
+  }
+
+  result(batches: number): FlushResult {
+    const { events, droppedNoRetention, droppedPastRetention, skippedMalformed } = this;
+    return { batches, events, files: this.groups.size, droppedNoRetention, droppedPastRetention, skippedMalformed };
+  }
 }

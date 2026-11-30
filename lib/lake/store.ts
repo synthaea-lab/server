@@ -1,11 +1,12 @@
+import type { Dirent } from "node:fs";
 import { mkdir, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
  * Where the telemetry lake's files go (issue #77). The lake design makes the S3 API the
- * interface; the directory store is the only one built, so a lake can run on a mounted volume and
- * the writer and the retention job can be tested without a service. An S3 store implements the
- * same three methods.
+ * interface: the S3 store (`s3-store.ts`) implements it, and the directory store here implements the
+ * same methods, so a lake can run on a mounted volume and the writer and the retention job can be
+ * tested without a service.
  */
 export interface LakeStore {
   /** Writes `body` at `key`, replacing a file already there: the writer's keys are deterministic, so a retry rewrites the same bytes. */
@@ -66,6 +67,78 @@ export function assertSafeKey(key: string): void {
   }
 }
 
+/** A listing prefix is a safe key, with or without its trailing slash, or "" for the whole lake. */
+export function assertSafePrefix(prefix: string): void {
+  if (prefix !== "") assertSafeKey(prefix.replace(/\/$/, ""));
+}
+
+/** @throws RangeError for a listing limit that is set and is not a positive integer. */
+export function assertListLimit(limit: number | undefined): void {
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) throw new RangeError("list limit must be a positive integer");
+}
+
+export type ListedFile = { key: string; size: number };
+
+/** Sorts a listing in place, in key order, and returns it. */
+export function sortByKey(files: ListedFile[]): ListedFile[] {
+  return files.sort((a, b) => (a.key < b.key ? -1 : 1));
+}
+
+/**
+ * What a reader rejects with once a request failed: the signal's reason when it was aborted (the S3
+ * SDK and `readFile` reject with an `AbortError` whose `cause` is the reason; the contract is the
+ * reason itself), else the error.
+ */
+export function abortReasonOr(signal: AbortSignal | undefined, error: unknown): unknown {
+  return signal?.aborted ? signal.reason : error;
+}
+
+/** The entries of a directory in name order; none for a directory that is not there. */
+async function sortedEntries(dir: string): Promise<Dirent[]> {
+  let entries: Dirent[];
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw e;
+  }
+  return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/** One walk of a directory tree for {@link FsLakeStore.list}: the files under `prefix`, at most `limit`. */
+class DirectoryListing {
+  readonly files: ListedFile[] = [];
+
+  constructor(
+    private readonly root: string,
+    private readonly prefix: string,
+    private readonly limit: number | undefined
+  ) {}
+
+  /** Names are visited in order, so with a limit the walk stops at the first `limit` keys. */
+  async walk(rel: string): Promise<void> {
+    for (const entry of await sortedEntries(path.join(this.root, rel))) {
+      if (this.isFull()) return;
+      const key = rel === "" ? entry.name : `${rel}/${entry.name}`;
+      if (entry.isDirectory()) await this.walk(key);
+      else if (isFinishedFile(entry) && key.startsWith(this.prefix)) await this.add(key);
+    }
+  }
+
+  private isFull(): boolean {
+    return this.limit !== undefined && this.files.length >= this.limit;
+  }
+
+  private async add(key: string): Promise<void> {
+    this.files.push({ key, size: (await stat(path.join(this.root, key))).size });
+  }
+}
+
+/** A file, and not one still being written under its temporary name. */
+function isFinishedFile(entry: Dirent): boolean {
+  return entry.isFile() && !entry.name.includes(".tmp-");
+}
+
 /** Files under one directory. The write goes to a temporary name and is renamed, so a reader never lists half a file. */
 export class FsLakeStore implements LakeStore, LakeReader {
   constructor(private readonly root: string) {
@@ -88,41 +161,18 @@ export class FsLakeStore implements LakeStore, LakeReader {
     try {
       return new Uint8Array(await readFile(path.join(this.root, key), { signal }));
     } catch (e) {
-      if (signal?.aborted) throw signal.reason;
-      throw e;
+      throw abortReasonOr(signal, e);
     }
   }
 
-  async list(prefix: string, opts: { limit?: number; signal?: AbortSignal } = {}): Promise<{ key: string; size: number }[]> {
-    if (prefix !== "") assertSafeKey(prefix.replace(/\/$/, ""));
+  async list(prefix: string, opts: { limit?: number; signal?: AbortSignal } = {}): Promise<ListedFile[]> {
+    assertSafePrefix(prefix);
     opts.signal?.throwIfAborted();
-    const limit = opts.limit;
-    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) throw new RangeError("list limit must be a positive integer");
-    const out: { key: string; size: number }[] = [];
-    // Names are visited in order, so with a limit the walk stops at the first `limit` keys.
-    const walk = async (rel: string): Promise<void> => {
-      let entries;
-      try {
-        entries = await readdir(path.join(this.root, rel), { withFileTypes: true });
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
-        throw e;
-      }
-      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      for (const entry of entries) {
-        if (limit !== undefined && out.length >= limit) return;
-        const key = rel === "" ? entry.name : `${rel}/${entry.name}`;
-        if (entry.isDirectory()) {
-          await walk(key);
-        } else if (entry.isFile() && !entry.name.includes(".tmp-")) {
-          if (key.startsWith(prefix)) out.push({ key, size: (await stat(path.join(this.root, key))).size });
-        }
-      }
-    };
+    assertListLimit(opts.limit);
+    const listing = new DirectoryListing(this.root, prefix, opts.limit);
     // Start at the deepest whole directory of the prefix, so a tenant's listing does not walk the others.
-    const start = prefix.includes("/") ? prefix.slice(0, prefix.lastIndexOf("/")) : "";
-    await walk(start);
-    return out.sort((a, b) => (a.key < b.key ? -1 : 1));
+    await listing.walk(prefix.includes("/") ? prefix.slice(0, prefix.lastIndexOf("/")) : "");
+    return sortByKey(listing.files);
   }
 
   async delete(keys: string[]): Promise<DeleteResult> {
