@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   draftRuleFromHunt,
+  draftSelection,
   parseGraduationRequest,
   ruleSlug,
   type GraduationDetection,
@@ -212,6 +213,23 @@ describe("draftRuleFromHunt", () => {
       platform: "linux",
     });
     expect(result).toMatchObject({ ok: false, problems: [expect.stringContaining("line break")] });
+  });
+});
+
+describe("draftSelection", () => {
+  it("matches the image's file name with the separator before it, and the hunt's text", () => {
+    expect(draftSelection("/usr/bin/cp", "/etc/shadow")).toEqual({ endswith: "/cp", contains: "/etc/shadow" });
+    expect(draftSelection("C:\\Windows\\cmd.exe", undefined)).toEqual({ endswith: "\\cmd.exe" });
+  });
+
+  it("is none for an image with no file name: never a selection on the bare separator", () => {
+    expect(draftSelection("/", "x")).toBeUndefined();
+    expect(draftSelection("C:\\Windows\\", undefined)).toBeUndefined();
+  });
+
+  it("leaves the draft refused with the no-file-name problem", () => {
+    const result = draftRuleFromHunt(hunt({ text: "shadow" }), [exec("r", "/", "cat shadow")], { platform: "linux" });
+    expect(result).toEqual({ ok: false, problems: ["The sample image “/” has no file name to match on."] });
   });
 });
 
