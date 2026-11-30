@@ -82,7 +82,7 @@ and a session's `activeOrganizationId` is used as the tenant id.
 | Model | Notes |
 | --- | --- |
 | `AuditLog` | Tenant, user (`system` for jobs), action, resource and JSON details of every administrative change. Actions are listed in [`AuditAction`](../lib/audit.ts). |
-| `User`, `Session`, `Account`, `Verification`, `Organization`, `Member`, `Invitation` | better-auth's tables (`auth_*`), with its own model and field names. `Member.role` holds the tenant role. A better-auth upgrade can require new fields; [`tests/integration/console-auth.test.ts`](../tests/integration/console-auth.test.ts) fails when one is missing. |
+| `User`, `Session`, `Account`, `Verification`, `Organization`, `Member`, `Invitation` | better-auth's tables (`auth_*`), with its own model and field names. `Member.role` holds the tenant role. [`lib/auth.ts`](../lib/auth.ts) maps better-auth's model names (`user`, `session`, …) to these tables for its Drizzle adapter; the columns' TypeScript keys are better-auth's field names, so no field is mapped. A better-auth upgrade can require new fields; [`tests/integration/console-auth.test.ts`](../tests/integration/console-auth.test.ts) and [`auth-drizzle-adapter.test.ts`](../tests/integration/auth-drizzle-adapter.test.ts) fail when one is missing. |
 
 ## Applying the schema
 
@@ -100,20 +100,23 @@ a deployment before it starts the new version.
   A database built before the migrations (by `prisma db push`) is adopted: its tables are kept and
   the baseline recorded as applied. One older than the baseline is refused, with the one command
   to bring it up to date first.
-- **During the move from Prisma.** Prisma still reads and writes the modules not moved yet, so
-  `prisma/schema.prisma` must stay the same schema: no schema change lands until the move is done.
+- **During the move from Prisma.** The application code is all on Drizzle; the integration
+  tests' fixtures (`tests/helpers/db.ts`) still write through Prisma, so `prisma/schema.prisma`
+  must stay the same schema: no schema change lands until the tests have moved too.
 
 ## Moving a module from Prisma to Drizzle
 
-The server is moving from Prisma to Drizzle one area at a time. Until the last area has moved,
-both clients run on the same database. These rules keep every move alike:
+The server moved from Prisma to Drizzle one area at a time; access and authentication, with
+better-auth's adapter, were the last, and no application code imports Prisma any more. The tests
+still do until they move as well. These rules kept every move alike, and hold for the tests'
+move:
 
 - **A module moves whole**, with every function that shares its transactions, and the callers in
   other modules pass `db` (from [`lib/db`](../lib/db/index.ts)) instead of `prisma`. A transaction
   never spans the two clients.
 - **Store functions take an `Executor`** (`Db | Tx`), so they run alone or inside the caller's
   `db.transaction(async (tx) => …)`. An audited change writes its row with
-  [`recordAudit(tx, …)`](../lib/audit.ts), which takes either client during the move.
+  [`recordAudit(tx, …)`](../lib/audit.ts).
 - **The query builder, never raw SQL.** Each Prisma call has a builder form:
   - `findMany` or `findFirst` with `include`: `db.query.<table>.findMany({ where, with, orderBy, limit })`.
   - `select`: `db.select({ … }).from(…).where(and(eq(…), …))`.

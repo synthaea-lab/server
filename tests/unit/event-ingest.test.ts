@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-/** Agent authentication still reads the agent through Prisma. */
-const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+/** Agent authentication reads the agent through the enrollment store. */
+const agentEnrollment = vi.hoisted(() => ({ findEnrolledAgent: vi.fn() }));
+vi.mock("@/lib/ingest/agent-enrollment", () => agentEnrollment);
 
 /** The ingest runs on Drizzle: the route is tested against the store functions it calls there. */
 const drizzle = vi.hoisted(() => ({}));
@@ -88,7 +88,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
   process.env.NGINX_PROXY_SECRET = SECRET;
-  db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "prod" });
+  agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "prod" });
   store.markAgentSeen.mockResolvedValue({});
   store.recordIngest.mockResolvedValue(undefined);
   store.recordSightings.mockResolvedValue(undefined);
@@ -108,7 +108,7 @@ describe("POST /api/ingest/events authentication", () => {
   });
 
   it("refuses an agent that is not enrolled", async () => {
-    db.agent.findUnique.mockResolvedValue(null);
+    agentEnrollment.findEnrolledAgent.mockResolvedValue(null);
     expect((await post({ events: [exec()] })).status).toBe(403);
     expect(writtenSightings()).toHaveLength(0);
   });
@@ -150,7 +150,7 @@ describe("POST /api/ingest/events payload", () => {
 
   it("ignores the agent_id in the body: identity is the certificate", async () => {
     await post({ agent_id: "someone-else", events: [exec()] });
-    expect(db.agent.findUnique.mock.calls[0][0].where).toEqual({ enrollmentId: "agent-1" });
+    expect(agentEnrollment.findEnrolledAgent).toHaveBeenCalledWith(expect.anything(), "agent-1");
     expect(store.markAgentSeen.mock.calls[0][1]).toBe("a1");
   });
 });
@@ -249,7 +249,7 @@ describe("POST /api/ingest/events counts ingest health (#899)", () => {
   it("counts nothing before the agent is identified", async () => {
     const { "X-Proxy-Secret": _omit, ...forged } = AGENT_HEADERS;
     await post({ events: [exec()] }, forged);
-    db.agent.findUnique.mockResolvedValue(null);
+    agentEnrollment.findEnrolledAgent.mockResolvedValue(null);
     await post({ events: [exec()] });
     expect(stats()).toHaveLength(0);
   });

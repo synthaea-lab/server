@@ -1,6 +1,7 @@
 import { randomUUID } from "crypto";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { provisionTenant } from "@/lib/access/tenant-provisioning";
+import { db } from "@/lib/db";
 
 const prisma = new PrismaClient();
 
@@ -43,7 +44,7 @@ export async function createTestTenant(
   owner?: { userId: string; role?: string }
 ) {
   // Not `Date.now()`: two tenants made in the same millisecond must differ.
-  return provisionTenant(prisma, name || `Test Tenant ${randomUUID()}`, owner);
+  return provisionTenant(db, name || `Test Tenant ${randomUUID()}`, owner);
 }
 
 /**

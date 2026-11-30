@@ -5,8 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
-const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const agentEnrollment = vi.hoisted(() => ({ findEnrolledAgent: vi.fn() }));
+vi.mock("@/lib/ingest/agent-enrollment", () => agentEnrollment);
 const active = vi.hoisted(() => ({ loadActiveManifest: vi.fn() }));
 vi.mock("@/lib/content/active-manifest", () => active);
 
@@ -47,7 +47,7 @@ describe("GET /api/content/artifact is scoped to the agent's own manifest (issue
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.NGINX_PROXY_SECRET = SECRET;
-    db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "canary_0" });
+    agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "canary_0" });
     originalCwd = process.cwd();
     sandbox = mkdtempSync(join(tmpdir(), "artifact-scope-"));
     mkdirSync(join(sandbox, "storage", "artifacts"), { recursive: true });

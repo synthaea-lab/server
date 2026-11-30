@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-/** Agent authentication still reads the agent through Prisma. */
-const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+/** Agent authentication reads the agent through the enrollment store. */
+const agentEnrollment = vi.hoisted(() => ({ findEnrolledAgent: vi.fn() }));
+vi.mock("@/lib/ingest/agent-enrollment", () => agentEnrollment);
 
 /** Prevalence runs on Drizzle: the routes are tested against what they call there, the queries in tests/integration/prevalence.test.ts. */
 const drizzle = vi.hoisted(() => ({}));
@@ -136,7 +136,7 @@ describe("detection ingest feeds prevalence", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.NGINX_PROXY_SECRET = SECRET;
-    db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", tenant: {} });
+    agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "a1", tenantId: "t1", tenant: {} });
   });
 
   it("records the event's observations for the agent's tenant", async () => {

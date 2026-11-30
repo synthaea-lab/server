@@ -20,7 +20,7 @@ and the checks on each path in [Security model](security-model.md).
 | --- | --- | --- |
 | Proxy | nginx. Terminates TLS on port 8443, verifies agent client certificates, passes the verified subject and a shared secret to the application, and applies body-size and rate limits per path. | [`nginx.conf`](../nginx.conf) |
 | Application | One Next.js 14 application (App Router, TypeScript). Serves the agent endpoints, the console's API, the console pages and the scheduled-job routes. | [`app/`](../app), [`lib/`](../lib) |
-| Database | PostgreSQL 15, the system of record for every tenant, agent, detection, case, release and audit row. | [`prisma/schema.prisma`](../prisma/schema.prisma) |
+| Database | PostgreSQL 15, the system of record for every tenant, agent, detection, case, release and audit row. | [`lib/db/schema.ts`](../lib/db/schema.ts) |
 | Telemetry archive | Optional Parquet files on a local directory or an S3-compatible bucket, written by a scheduled job. | [`lib/lake/`](../lib/lake) |
 
 There is no background worker process. Everything that is not a response to a request runs
@@ -35,7 +35,7 @@ advisory locks rather than in-process ones.
 Next.js compiles parts of the application for two runtimes:
 
 - **Edge.** [`middleware.ts`](../middleware.ts) runs on every `/api/*` and `/console/*` request
-  before the route. The Edge runtime cannot load Prisma, so the middleware asks the
+  before the route. The Edge runtime cannot load the database client, so the middleware asks the
   application's own `/api/auth/get-session` route over the loopback to read a session
   ([`lib/access/session-lookup.ts`](../lib/access/session-lookup.ts)).
 - **Node.** Route handlers, server components and [`instrumentation.ts`](../instrumentation.ts),
@@ -81,9 +81,9 @@ two headers from the session. Route handlers read the tenant only from them, thr
 | [`app/api/`](../app/api) | Route handlers. One directory per resource; the path is the URL. |
 | [`app/console/`](../app/console), [`app/login/`](../app/login) | Console pages (React server components). |
 | [`components/`](../components) | Client components used by the console pages. |
-| [`lib/`](../lib) | Server logic, one folder per area: `access/` (who may call what), `ingest/`, `cases/`, `fleet/`, `prevalence/`, `hunt/`, `content/` (manifests, releases, rings), `ioc/`, `lake/` (the telemetry archive), `notify/`, plus `http/` and `cron/` helpers. `auth.ts`, `prisma.ts`, `env.ts`, `audit.ts` and `graph.ts` stay at the top. Most of it is pure functions over plain data, with the Prisma calls kept in thin store modules or in the route, so the logic is unit-testable without a database. It never imports from `app/` or `components/` (a lint rule). |
+| [`lib/`](../lib) | Server logic, one folder per area: `access/` (who may call what), `ingest/`, `cases/`, `fleet/`, `prevalence/`, `hunt/`, `content/` (manifests, releases, rings), `ioc/`, `lake/` (the telemetry archive), `notify/`, plus `http/` and `cron/` helpers. `auth.ts`, `env.ts`, `audit.ts` and `graph.ts` stay at the top. Most of it is pure functions over plain data, with the database calls kept in thin store modules or in the route, so the logic is unit-testable without a database. It never imports from `app/` or `components/` (a lint rule). |
 | [`assistant/`](../assistant) | The case-narrative evidence graph, prompt and LLM client. |
-| [`prisma/schema.prisma`](../prisma/schema.prisma) | The database schema, including the better-auth tables. |
+| [`lib/db/schema.ts`](../lib/db/schema.ts), [`drizzle/`](../drizzle) | The database schema, including the better-auth tables, and its migrations. |
 | [`middleware.ts`](../middleware.ts) | Session check and identity headers. |
 | [`nginx.conf`](../nginx.conf), [`Dockerfile`](../Dockerfile), [`docker-compose.yml`](../docker-compose.yml) | The proxy and the development stack. |
 | [`scripts/`](../scripts) | Development certificates, the standalone start script and the test runner. |

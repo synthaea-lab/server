@@ -50,12 +50,12 @@ Two ways to run the application:
 - **Agent and console identities never mix.** Agent routes authenticate with the certificate the
   proxy passed; console routes with a session. A route serves one or the other.
 - **The middleware runs on the Edge runtime.** [`middleware.ts`](../middleware.ts) and what it
-  imports cannot use Prisma, `lib/auth.ts` or `node:` modules. Server components and route
+  imports cannot use the database client (`lib/db`), `lib/auth.ts` or `node:` modules. Server components and route
   handlers run on Node.
 - **Tenants and organizations share an id.** Create tenants only with
   [`provisionTenant`](../lib/access/tenant-provisioning.ts).
 - **Logic in `lib/`, I/O at the edge.** Keep decisions in pure functions that take plain data and
-  a clock; keep Prisma calls in the route or a thin store module. Most of the unit suite depends on
+  a clock; keep database calls in the route or a thin store module. Most of the unit suite depends on
   this split.
 - **Errors.** Wrap handlers in [`route`](../lib/http/handler.ts) and throw `HttpError`
   subclasses (`BadRequest`, `NotFound`) for expected refusals; validate bodies with zod. Read a

@@ -5,9 +5,9 @@ import { NextRequest } from "next/server";
  * The agent authentication answers of the ingest routes, pinned per route: they must stay the
  * same whichever code produces them (the routes share `authenticateAgent`).
  */
-/** Agent authentication still reads the agent through Prisma. */
-const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+/** Agent authentication reads the agent through the enrollment store. */
+const agentEnrollment = vi.hoisted(() => ({ findEnrolledAgent: vi.fn() }));
+vi.mock("@/lib/ingest/agent-enrollment", () => agentEnrollment);
 
 /** The routes run on Drizzle: they are tested against the store functions they call there. */
 vi.mock("@/lib/db", () => ({ db: {} }));
@@ -54,7 +54,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, "error").mockImplementation(() => {});
   process.env.NGINX_PROXY_SECRET = SECRET;
-  db.agent.findUnique.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db", ring: "canary" });
+  agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db", ring: "canary" });
   store.markAgentSeen.mockResolvedValue({
     id: "agent-db",
     tenantId: "tenant-db",
@@ -70,7 +70,7 @@ describe.each(routes)("POST /api/ingest/%s agent authentication", (_, route) => 
       status: 403,
       body: { error: "Forbidden - invalid proxy authentication" },
     });
-    expect(db.agent.findUnique).not.toHaveBeenCalled();
+    expect(agentEnrollment.findEnrolledAgent).not.toHaveBeenCalled();
     expect(store.markAgentSeen).not.toHaveBeenCalled();
   });
 
@@ -89,7 +89,7 @@ describe.each(routes)("POST /api/ingest/%s agent authentication", (_, route) => 
   });
 
   it("refuses a certificate naming no enrolled agent with 403", async () => {
-    db.agent.findUnique.mockResolvedValue(null);
+    agentEnrollment.findEnrolledAgent.mockResolvedValue(null);
 
     expect(await answer(await call(route, valid))).toEqual({
       status: 403,
@@ -98,7 +98,7 @@ describe.each(routes)("POST /api/ingest/%s agent authentication", (_, route) => 
   });
 
   it("answers 500 when the agent lookup fails", async () => {
-    db.agent.findUnique.mockRejectedValue(new Error("connection lost"));
+    agentEnrollment.findEnrolledAgent.mockRejectedValue(new Error("connection lost"));
 
     expect(await answer(await call(route, valid))).toEqual({
       status: 500,

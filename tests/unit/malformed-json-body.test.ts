@@ -5,12 +5,9 @@ import { NextRequest } from "next/server";
  * A body that is not JSON is the caller's fault and never succeeds on retry: every route that
  * reads a JSON body answers it with 400, never the 500 an unhandled `SyntaxError` became (SV-005).
  */
-const db = vi.hoisted(() => ({
-  agent: { findUnique: vi.fn() },
-  member: { findFirst: vi.fn() },
-}));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
-/** The corpus submit route reads its agent through Drizzle. */
+const membership = vi.hoisted(() => ({ memberRole: vi.fn() }));
+vi.mock("@/lib/access/members", () => membership);
+/** The agent routes read their agent through the enrollment store. */
 vi.mock("@/lib/db", () => ({ db: {} }));
 vi.mock("@/lib/ingest/agent-enrollment", () => ({
   findEnrolledAgent: vi.fn(async () => ({ id: "agent-db", tenantId: "t1", ring: "prod" })),
@@ -59,8 +56,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, "error").mockImplementation(() => {});
   process.env.NGINX_PROXY_SECRET = PROXY_SECRET;
-  db.member.findFirst.mockResolvedValue({ role: "owner" });
-  db.agent.findUnique.mockResolvedValue({ id: "agent-db", tenantId: "t1", ring: "prod" });
+  membership.memberRole.mockResolvedValue("owner");
 });
 
 describe.each(routes)("POST /api/%s with a body that is not JSON", (path, handler, headers) => {
@@ -73,7 +69,7 @@ describe.each(routes)("POST /api/%s with a body that is not JSON", (path, handle
 
 describe("the body read on an admin route", () => {
   it("still comes after the role check: a plain member gets 403 for a malformed body", async () => {
-    db.member.findFirst.mockResolvedValue({ role: "member" });
+    membership.memberRole.mockResolvedValue("member");
     const res = await assignRing(malformedRequest("agents/a1/ring", adminHeaders), { params: { agentId: "a1" } });
     expect(res.status).toBe(403);
   });

@@ -1,17 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-// The routes run against stand-ins: a mocked Prisma client for membership (lib/access has not moved
-// yet), the ring assignment and the corpus finalize. No database.
-const db = vi.hoisted(() => {
-  const client = {
-    auditLog: { create: vi.fn() },
-    member: { findFirst: vi.fn() },
-  };
-  // An interactive transaction runs its callback on the same mocked client.
-  return { ...client, $transaction: async <T>(fn: (tx: typeof client) => Promise<T>) => fn(client) };
-});
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+// The routes run against stand-ins: the membership lookup, the ring assignment and the corpus
+// finalize. No database.
+const membership = vi.hoisted(() => ({ memberRole: vi.fn() }));
+vi.mock("@/lib/access/members", () => membership);
 const ringAssignment = vi.hoisted(() => ({ assignAgentRing: vi.fn() }));
 vi.mock("@/lib/fleet/ring-assignment", () => ringAssignment);
 
@@ -43,13 +36,12 @@ beforeEach(() => {
   vi.clearAllMocks();
   ringAssignment.assignAgentRing.mockResolvedValue({ outcome: "assigned", agent: { id: "a1", ring: "prod" }, previousRing: "canary_0" });
   corpus.finalizeCorpus.mockResolvedValue({ outcome: "finalized", exported });
-  db.auditLog.create.mockResolvedValue({});
-  db.member.findFirst.mockResolvedValue({ role: "owner" });
+  membership.memberRole.mockResolvedValue("owner");
 });
 
 describe("agents/[agentId]/ring and corpus/finalize require the admin role (#837)", () => {
   it("refuses a plain member on both routes, before either reads its body", async () => {
-    db.member.findFirst.mockResolvedValue({ role: "member" });
+    membership.memberRole.mockResolvedValue("member");
 
     expect((await assignRing(ringReq(), ringParams)).status).toBe(403);
     expect(ringAssignment.assignAgentRing).not.toHaveBeenCalled();
@@ -60,19 +52,19 @@ describe("agents/[agentId]/ring and corpus/finalize require the admin role (#837
 
   it("refuses a member with an invalid body with 403, not the schema's 400", async () => {
     // Pins the gate running before the body is parsed.
-    db.member.findFirst.mockResolvedValue({ role: "member" });
+    membership.memberRole.mockResolvedValue("member");
     expect((await assignRing(ringReq({ ring: "not-a-ring" }), ringParams)).status).toBe(403);
     expect((await finalizeCorpus(finalizeReq({ version: "x" }))).status).toBe(403);
   });
 
   it("refuses a caller with no membership row at all", async () => {
-    db.member.findFirst.mockResolvedValue(null);
+    membership.memberRole.mockResolvedValue(null);
     expect((await assignRing(ringReq(), ringParams)).status).toBe(403);
     expect((await finalizeCorpus(finalizeReq())).status).toBe(403);
   });
 
   it("moves the agent for an admin, as the caller", async () => {
-    db.member.findFirst.mockResolvedValue({ role: "admin" });
+    membership.memberRole.mockResolvedValue("admin");
     const res = await assignRing(ringReq(), ringParams);
     expect(res.status).toBe(200);
     expect(ringAssignment.assignAgentRing).toHaveBeenCalledWith(expect.anything(), {
@@ -109,10 +101,10 @@ describe("agents/[agentId]/ring and corpus/finalize require the admin role (#837
   it("looks the membership up by the caller's own tenant and user id", async () => {
     await assignRing(ringReq(), ringParams);
     await finalizeCorpus(finalizeReq());
-    for (const call of db.member.findFirst.mock.calls) {
-      expect(call[0]).toEqual({ where: { organizationId: "t1", userId: "u1" }, select: { role: true } });
+    for (const [, tenantId, userId] of membership.memberRole.mock.calls) {
+      expect([tenantId, userId]).toEqual(["t1", "u1"]);
     }
-    expect(db.member.findFirst).toHaveBeenCalledTimes(2);
+    expect(membership.memberRole).toHaveBeenCalledTimes(2);
   });
 });
 

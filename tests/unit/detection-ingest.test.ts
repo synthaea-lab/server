@@ -4,9 +4,9 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { itWithSibling, siblingPath } from "../helpers/siblings";
 
-/** Agent authentication still reads the agent through Prisma. */
-const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+/** Agent authentication reads the agent through the enrollment store. */
+const agentEnrollment = vi.hoisted(() => ({ findEnrolledAgent: vi.fn() }));
+vi.mock("@/lib/ingest/agent-enrollment", () => agentEnrollment);
 
 /** The ingest runs on Drizzle: the route is tested against the store functions it calls there. */
 vi.mock("@/lib/db", () => ({ db: {} }));
@@ -62,7 +62,7 @@ const post = (body: unknown, extraHeaders: Record<string, string> = {}) => POST(
 beforeEach(() => {
   vi.clearAllMocks();
   process.env.NGINX_PROXY_SECRET = "test-proxy-secret";
-  db.agent.findUnique.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db" });
+  agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db" });
   seen.markAgentSeen.mockResolvedValue({});
   rows.insertDetection.mockResolvedValue(undefined);
   rows.findKeyedDetection.mockResolvedValue(null);
@@ -258,7 +258,7 @@ describe("POST /api/ingest/detection", () => {
       expect(stored().case_id).toBe(longest);
 
       vi.clearAllMocks();
-      db.agent.findUnique.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db" });
+      agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db" });
       rows.insertDetection.mockResolvedValue(undefined);
       const padded = `12345:${"x".repeat(5000)}`;
       expect((await post(structured({ source: { engine: "correlator", case_id: padded } }))).status).toBe(200);
@@ -736,7 +736,7 @@ describe("POST /api/ingest/detection", () => {
     });
 
     it("counts nothing for an agent that is not enrolled, and still answers when stats fail", async () => {
-      db.agent.findUnique.mockResolvedValueOnce(null);
+      agentEnrollment.findEnrolledAgent.mockResolvedValueOnce(null);
       expect((await post(body)).status).toBe(403);
       expect(stats()).toHaveLength(0);
       // The real `recordIngest`, on a client that fails every query.

@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
 
-// The caller's membership and the agent's enrollment are read through a mocked Prisma client; the
+// The caller's membership and the agent's enrollment are read through stood-in stores; the
 // routes' own data is behind a Drizzle stand-in that records anything reached for. No database.
-const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() }, member: { findFirst: vi.fn() } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const agentEnrollment = vi.hoisted(() => ({ findEnrolledAgent: vi.fn() }));
+vi.mock("@/lib/ingest/agent-enrollment", () => agentEnrollment);
+const membership = vi.hoisted(() => ({ memberRole: vi.fn() }));
+vi.mock("@/lib/access/members", () => membership);
 const touched = vi.hoisted(() => [] as string[]);
 vi.mock("@/lib/db", async () => ({ db: (await import("../helpers/untouchable")).untouchableClient(touched) }));
 
@@ -45,8 +47,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   touched.length = 0;
   process.env.NGINX_PROXY_SECRET = SECRET;
-  db.member.findFirst.mockResolvedValue({ role: "owner" });
-  db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", ring: UNKNOWN_RING });
+  membership.memberRole.mockResolvedValue("owner");
+  agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "a1", tenantId: "t1", ring: UNKNOWN_RING });
 });
 
 const RING_BODY_ROUTES: Array<[string, (ring: string) => Promise<NextResponse>]> = [

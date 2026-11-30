@@ -1,15 +1,38 @@
 import { betterAuth } from "better-auth";
-import { prismaAdapter } from "better-auth/adapters/prisma";
+import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { organization } from "better-auth/plugins";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import {
+  authAccount,
+  authInvitation,
+  authMember,
+  authOrganization,
+  authSession,
+  authUser,
+  authVerification,
+} from "@/lib/db/schema";
 import { authTrustedOrigins } from "@/lib/env";
 import { defaultOrganizationId } from "@/lib/access/default-organization";
 
+/**
+ * better-auth's models, by the names it asks its adapter for, mapped to our `auth_*` tables. The
+ * tables' TypeScript keys are better-auth's own field names (`emailVerified`,
+ * `activeOrganizationId`, …), so no field needs mapping; only the model names differ.
+ */
+const authTables = {
+  user: authUser,
+  session: authSession,
+  account: authAccount,
+  verification: authVerification,
+  organization: authOrganization,
+  member: authMember,
+  invitation: authInvitation,
+};
+
 export const auth = betterAuth({
-  // The Prisma client the rest of the server uses; the auth tables are Prisma models
-  // (`prisma/schema.prisma`). A bare `{ provider, url }` is not a shape better-auth accepts:
-  // it left the adapter uninitialized and every sign-in failed (#810).
-  database: prismaAdapter(prisma, { provider: "postgresql" }),
+  // The Drizzle client the rest of the server uses. A bare `{ provider, url }` is not a shape
+  // better-auth accepts: it left the adapter uninitialized and every sign-in failed (#810).
+  database: drizzleAdapter(db, { provider: "pg", schema: authTables }),
   emailAndPassword: {
     enabled: true,
   },
@@ -31,7 +54,7 @@ export const auth = betterAuth({
         // A session starts in the user's organization (see `defaultOrganizationId`); a session
         // that already names one (a plugin set it) keeps it.
         before: async (session) => ({
-          data: { ...session, activeOrganizationId: session.activeOrganizationId ?? (await defaultOrganizationId(prisma, session.userId)) },
+          data: { ...session, activeOrganizationId: session.activeOrganizationId ?? (await defaultOrganizationId(db, session.userId)) },
         }),
       },
     },

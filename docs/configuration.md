@@ -17,14 +17,14 @@ machine ([Deployment](deployment.md#before-the-stack-leaves-one-machine)); gener
 
 | Variable | Required | Description | Development value |
 | --- | --- | --- | --- |
-| `DATABASE_URL` | Yes | PostgreSQL connection string, read by Prisma. | `postgresql://synthaea:synthaea_dev@localhost:5432/synthaea` |
+| `DATABASE_URL` | Yes | PostgreSQL connection string, read by the database client (`lib/db`). | `postgresql://synthaea:synthaea_dev@localhost:5432/synthaea` |
 | `BETTER_AUTH_SECRET` | Yes | Signs and encrypts console sessions (read by better-auth). | `dev_secret_change_in_production` |
 | `NGINX_PROXY_SECRET` | Yes | Shared secret nginx adds to every request as `X-Proxy-Secret`. Agent endpoints refuse a request without it, and refuse everything while it is unset. Set the same value on the application and the proxy. | `dev_nginx_secret_change_in_production` |
 | `CRON_SECRET` | For scheduled jobs | Bearer token of the `/api/cron/*` routes. Unset, every job call is refused. | `dev_cron_secret` |
 | `PLATFORM_OPERATOR_USER_IDS` | To create tenants | Comma-separated `auth_user.id` values allowed to call `POST /api/admin/tenants`. Unset, nobody can. | unset |
 | `AUTH_TRUSTED_ORIGINS` | In production | Comma-separated `http(s)://host[:port]` origins better-auth trusts on a request that carries a session cookie, for example `https://console.example.com`. Unset, it is `http://localhost:3000,http://localhost:8443`; set, it replaces those two (localhost is not added back by this variable). better-auth also trusts the origin of its own base URL and `BETTER_AUTH_TRUSTED_ORIGINS`, see [security model](security-model.md#console-users). An entry that is not an origin, or a value with no entry (`,`), makes the server log `Invalid configuration, exiting` and exit with status 1 at start (Next 14.2 would otherwise keep listening and answer every request with 500). | unset |
 | `NEXTAUTH_URL` | No | Public base URL of the console. Used only as the fallback for `NOTIFY_CONSOLE_URL`. | `http://localhost:3000` |
-| `NODE_ENV` | No | `development` logs every Prisma query; the production image sets `production`. | `development` |
+| `NODE_ENV` | No | `development` for the development server; the production image sets `production`. | `development` |
 | `PORT`, `HOSTNAME` | No | Where the Next.js server listens (default `3000`, and a `PORT` that is not an integer from 1 to 65535 stops the server at start; in the images `HOSTNAME` is `0.0.0.0`). The middleware calls the session route on `127.0.0.1:$PORT`. | `3000`, `0.0.0.0` |
 | `NEXT_MANUAL_SIG_HANDLE` | In production | `true` hands `SIGINT`/`SIGTERM` to the server's own handler, which writes pending decoy alarms (at most 5 seconds) before exiting. The production image sets it; the server logs a warning at start when it is missing. | set in the `runner` image |
 

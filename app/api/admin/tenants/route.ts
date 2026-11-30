@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requirePlatformOperator } from "@/lib/access/platform-operator";
 import { provisionTenant } from "@/lib/access/tenant-provisioning";
 import { readJsonBody } from "@/lib/http/json-body";
@@ -40,7 +40,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const tenant = await provisionTenant(prisma, validation.data.name, { userId });
+    const tenant = await provisionTenant(db, validation.data.name, { userId });
 
     return NextResponse.json({ tenant }, { status: 201 });
   } catch (error) {
