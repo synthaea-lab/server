@@ -3,7 +3,9 @@ import { NextRequest } from "next/server";
 import { generateKeyPairSync, sign as ed25519Sign, createHash } from "crypto";
 import { mkdirSync, writeFileSync, rmSync } from "fs";
 import { join } from "path";
-import { cleanDatabase, createTestTenant, createTestAgent, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
+import { contentReleases } from "@/lib/db/schema";
+import { cleanDatabase, createTestTenant, createTestAgent } from "../helpers/db";
 import { createMtlsHeaders } from "../helpers/http";
 import { canonicalJSON, type ContentManifest } from "@/lib/content/manifest";
 import { GET } from "@/app/api/content/manifest/[ring]/route";
@@ -69,7 +71,6 @@ describe("GET /api/content/manifest/[ring]", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   function writeManifestFile(filename: string, bytes: Buffer) {
@@ -84,15 +85,13 @@ describe("GET /api/content/manifest/[ring]", () => {
     writeManifestFile("content-canary_0-v1.json", bytes);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
 
-    await prisma.contentRelease.create({
-      data: {
-        tenantId: tenant.id,
-        ring: "canary_0",
-        releaseVersion: 1,
-        manifestUrl: "storage://manifests/content-canary_0-v1.json",
-        manifestSha256: sha256,
-        releasedAt: new Date(),
-      },
+    await db.insert(contentReleases).values({
+      tenantId: tenant.id,
+      ring: "canary_0",
+      releaseVersion: 1,
+      manifestUrl: "storage://manifests/content-canary_0-v1.json",
+      manifestSha256: sha256,
+      releasedAt: new Date(),
     });
 
     const res = await GET(request("agent-1"), { params: { ring: "canary_0" } });
@@ -108,27 +107,23 @@ describe("GET /api/content/manifest/[ring]", () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "agent-halted", { ring: "canary_0" });
 
-    await prisma.contentRelease.create({
-      data: {
-        tenantId: tenant.id,
-        ring: "canary_0",
-        releaseVersion: 1,
-        manifestUrl: "storage://manifests/content-canary_0-v1.json",
-        manifestSha256: "a".repeat(64),
-        status: "active",
-        releasedAt: new Date("2026-09-23T16:00:00Z"),
-      },
+    await db.insert(contentReleases).values({
+      tenantId: tenant.id,
+      ring: "canary_0",
+      releaseVersion: 1,
+      manifestUrl: "storage://manifests/content-canary_0-v1.json",
+      manifestSha256: "a".repeat(64),
+      status: "active",
+      releasedAt: new Date("2026-09-23T16:00:00Z"),
     });
-    await prisma.contentRelease.create({
-      data: {
-        tenantId: tenant.id,
-        ring: "canary_0",
-        releaseVersion: 2,
-        manifestUrl: "storage://manifests/content-canary_0-v2.json",
-        manifestSha256: "b".repeat(64),
-        status: "halted",
-        releasedAt: new Date("2026-09-24T16:00:00Z"),
-      },
+    await db.insert(contentReleases).values({
+      tenantId: tenant.id,
+      ring: "canary_0",
+      releaseVersion: 2,
+      manifestUrl: "storage://manifests/content-canary_0-v2.json",
+      manifestSha256: "b".repeat(64),
+      status: "halted",
+      releasedAt: new Date("2026-09-24T16:00:00Z"),
     });
 
     const res = await GET(request("agent-halted"), { params: { ring: "canary_0" } });
@@ -142,27 +137,23 @@ describe("GET /api/content/manifest/[ring]", () => {
     const bytes = signedManifestBytes({ release_version: 1 });
     writeManifestFile("content-canary_0-v1.json", bytes);
 
-    await prisma.contentRelease.create({
-      data: {
-        tenantId: tenant.id,
-        ring: "canary_0",
-        releaseVersion: 1,
-        manifestUrl: "storage://manifests/content-canary_0-v1.json",
-        manifestSha256: createHash("sha256").update(bytes).digest("hex"),
-        status: "active",
-        releasedAt: new Date("2026-09-23T16:00:00Z"),
-      },
+    await db.insert(contentReleases).values({
+      tenantId: tenant.id,
+      ring: "canary_0",
+      releaseVersion: 1,
+      manifestUrl: "storage://manifests/content-canary_0-v1.json",
+      manifestSha256: createHash("sha256").update(bytes).digest("hex"),
+      status: "active",
+      releasedAt: new Date("2026-09-23T16:00:00Z"),
     });
-    await prisma.contentRelease.create({
-      data: {
-        tenantId: tenant.id,
-        ring: "canary_0",
-        releaseVersion: 2,
-        manifestUrl: "storage://manifests/content-canary_0-v2.json",
-        manifestSha256: "b".repeat(64),
-        status: "rolled_back",
-        releasedAt: new Date("2026-09-24T16:00:00Z"),
-      },
+    await db.insert(contentReleases).values({
+      tenantId: tenant.id,
+      ring: "canary_0",
+      releaseVersion: 2,
+      manifestUrl: "storage://manifests/content-canary_0-v2.json",
+      manifestSha256: "b".repeat(64),
+      status: "rolled_back",
+      releasedAt: new Date("2026-09-24T16:00:00Z"),
     });
 
     const res = await GET(request("agent-rollback"), { params: { ring: "canary_0" } });
@@ -177,15 +168,13 @@ describe("GET /api/content/manifest/[ring]", () => {
     const bytes = signedManifestBytes({ release_version: 1 });
     writeManifestFile("content-canary_0-v1.json", bytes);
 
-    await prisma.contentRelease.create({
-      data: {
-        tenantId: tenant.id,
-        ring: "canary_0",
-        releaseVersion: 1,
-        manifestUrl: "storage://manifests/content-canary_0-v1.json",
-        manifestSha256: "f".repeat(64), // wrong on purpose
-        releasedAt: new Date(),
-      },
+    await db.insert(contentReleases).values({
+      tenantId: tenant.id,
+      ring: "canary_0",
+      releaseVersion: 1,
+      manifestUrl: "storage://manifests/content-canary_0-v1.json",
+      manifestSha256: "f".repeat(64), // wrong on purpose
+      releasedAt: new Date(),
     });
 
     const res = await GET(request("agent-2"), { params: { ring: "canary_0" } });
@@ -205,15 +194,13 @@ describe("GET /api/content/manifest/[ring]", () => {
     writeManifestFile("content-mismatch-v1.json", bytes);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
 
-    await prisma.contentRelease.create({
-      data: {
-        tenantId: tenant.id,
-        ring: "canary_0",
-        releaseVersion: 1,
-        manifestUrl: "storage://manifests/content-mismatch-v1.json",
-        manifestSha256: sha256,
-        releasedAt: new Date(),
-      },
+    await db.insert(contentReleases).values({
+      tenantId: tenant.id,
+      ring: "canary_0",
+      releaseVersion: 1,
+      manifestUrl: "storage://manifests/content-mismatch-v1.json",
+      manifestSha256: sha256,
+      releasedAt: new Date(),
     });
 
     const res = await GET(request("agent-3"), { params: { ring: "canary_0" } });
@@ -230,15 +217,13 @@ describe("GET /api/content/manifest/[ring]", () => {
     writeManifestFile("content-canary_0-v1.json", bytes);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
 
-    await prisma.contentRelease.create({
-      data: {
-        tenantId: tenant.id,
-        ring: "canary_0",
-        releaseVersion: 1, // the row says 1, the manifest bytes say 99
-        manifestUrl: "storage://manifests/content-canary_0-v1.json",
-        manifestSha256: sha256,
-        releasedAt: new Date(),
-      },
+    await db.insert(contentReleases).values({
+      tenantId: tenant.id,
+      ring: "canary_0",
+      releaseVersion: 1, // the row says 1, the manifest bytes say 99
+      manifestUrl: "storage://manifests/content-canary_0-v1.json",
+      manifestSha256: sha256,
+      releasedAt: new Date(),
     });
 
     const res = await GET(request("agent-4"), { params: { ring: "canary_0" } });
@@ -251,15 +236,13 @@ describe("GET /api/content/manifest/[ring]", () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "agent-5", { ring: "canary_0" });
 
-    await prisma.contentRelease.create({
-      data: {
-        tenantId: tenant.id,
-        ring: "canary_0",
-        releaseVersion: 1,
-        manifestUrl: "storage://manifests/does-not-exist.json",
-        manifestSha256: "a".repeat(64),
-        releasedAt: new Date(),
-      },
+    await db.insert(contentReleases).values({
+      tenantId: tenant.id,
+      ring: "canary_0",
+      releaseVersion: 1,
+      manifestUrl: "storage://manifests/does-not-exist.json",
+      manifestSha256: "a".repeat(64),
+      releasedAt: new Date(),
     });
 
     const res = await GET(request("agent-5"), { params: { ring: "canary_0" } });
@@ -290,15 +273,13 @@ describe("GET /api/content/manifest/[ring]", () => {
     });
     writeManifestFile("content-canary_0-v1.json", bytes);
 
-    await prisma.contentRelease.create({
-      data: {
-        tenantId: tenant.id,
-        ring: "canary_0",
-        releaseVersion: 1,
-        manifestUrl: "storage://manifests/content-canary_0-v1.json",
-        manifestSha256: createHash("sha256").update(bytes).digest("hex"),
-        releasedAt: new Date(),
-      },
+    await db.insert(contentReleases).values({
+      tenantId: tenant.id,
+      ring: "canary_0",
+      releaseVersion: 1,
+      manifestUrl: "storage://manifests/content-canary_0-v1.json",
+      manifestSha256: createHash("sha256").update(bytes).digest("hex"),
+      releasedAt: new Date(),
     });
 
     const res = await GET(request("agent-legacy"), { params: { ring: "canary_0" } });

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { NextRequest } from "next/server";
+import { eq } from "drizzle-orm";
 import {
   cleanDatabase,
   createTestTenant,
@@ -7,8 +8,9 @@ import {
   createTestCase,
   createTestDetection,
   createTestCaseNarrative,
-  prisma,
 } from "../helpers/db";
+import { db } from "@/lib/db";
+import { detections } from "@/lib/db/schema";
 import { createTenantHeaders } from "../helpers/http";
 import { GET } from "@/app/api/cases/[id]/route";
 
@@ -20,6 +22,12 @@ import { GET } from "@/app/api/cases/[id]/route";
  * `generatedAt` taken later, and failed about one run in three on a fast local database.
  */
 const NARRATIVE_CLOCK_MARGIN_MS = 1_000;
+
+async function storedDetection(id: string) {
+  const detection = await db.query.detections.findFirst({ where: eq(detections.id, id) });
+  if (!detection) throw new Error(`detection ${id} is not stored`);
+  return detection;
+}
 
 function request(tenantId: string) {
   return new NextRequest("http://localhost/api/cases/x", {
@@ -34,7 +42,6 @@ describe("GET /api/cases/[id]", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("returns the damage manifest of a ransomware case, read from the detection's further events", async () => {
@@ -135,17 +142,14 @@ describe("GET /api/cases/[id]", () => {
 
     // Detection exists, ungrouped, before the narrative is generated.
     const detection = await createTestDetection(tenant.id, agent.id, { caseId: null });
-    await prisma.detection.update({
-      where: { id: detection.id },
-      data: { createdAt: ingestedAt, updatedAt: ingestedAt },
-    });
+    await db.update(detections).set({ createdAt: ingestedAt, updatedAt: ingestedAt }).where(eq(detections.id, detection.id));
     await createTestCaseNarrative(tenant.id, case_.id, { generatedAt });
-    const beforeGrouping = await prisma.detection.findUniqueOrThrow({ where: { id: detection.id } });
+    const beforeGrouping = await storedDetection(detection.id);
     expect(beforeGrouping.updatedAt.getTime()).toBeLessThan(generatedAt.getTime());
 
     // Only grouped into the case afterwards, e.g. by the cron sweep.
-    await prisma.detection.update({ where: { id: detection.id }, data: { caseId: case_.id } });
-    const afterGrouping = await prisma.detection.findUniqueOrThrow({ where: { id: detection.id } });
+    await db.update(detections).set({ caseId: case_.id }).where(eq(detections.id, detection.id));
+    const afterGrouping = await storedDetection(detection.id);
     expect(afterGrouping.updatedAt.getTime()).toBeGreaterThan(generatedAt.getTime());
 
     const res = await GET(request(tenant.id), { params: { id: case_.id } });

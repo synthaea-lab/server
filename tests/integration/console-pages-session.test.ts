@@ -1,7 +1,9 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
+import { agentHealth, cases, huntRuns, hunts } from "@/lib/db/schema";
+import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant } from "../helpers/db";
 
 // Every console page reads its tenant from the session. Like the real one, `getSession` refuses a
 // call without the request's headers; the pages called it bare, so once a user could sign in
@@ -43,15 +45,10 @@ describe("console pages read the session with the request's headers (real databa
   beforeEach(async () => {
     await cleanDatabase();
   });
-  afterAll(async () => {
-    await prisma.$disconnect();
-  });
 
   it("renders the case list, the fleet page and a case for a tenant's session", async () => {
     const tenant = await createTestTenant();
-    const case_ = await prisma.case.create({
-      data: { tenantId: tenant.id, title: "T1059 activity", severity: "high", status: "open" },
-    });
+    const [case_] = await db.insert(cases).values({ tenantId: tenant.id, title: "T1059 activity", severity: "high", status: "open" }).returning();
     activeOrganizationId = tenant.id;
 
     expect(await render("cases/page")).toContain("T1059 activity");
@@ -62,19 +59,17 @@ describe("console pages read the session with the request's headers (real databa
   it("shows a host that lost telemetry recently as degraded, with the reason, on the hosts page (#83)", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id, "agent-ops-loss", { hostname: "lossy-host", lastSeen: new Date() });
-    await prisma.agentHealth.create({
-      data: {
-        agentId: agent.id,
-        tenantId: tenant.id,
-        beaconAt: new Date(),
-        receivedAt: new Date(),
-        agentVersion: "0.1.0",
-        spoolBytes: BigInt(0),
-        spoolDropped: BigInt(4096),
-        enrichDropped: BigInt(7560),
-        lossObservedAt: new Date(Date.now() - 60_000),
-        sensors: [{ name: "linux-ebpf", pulse_count: 3, silent: false }],
-      },
+    await db.insert(agentHealth).values({
+      agentId: agent.id,
+      tenantId: tenant.id,
+      beaconAt: new Date(),
+      receivedAt: new Date(),
+      agentVersion: "0.1.0",
+      spoolBytes: BigInt(0),
+      spoolDropped: BigInt(4096),
+      enrichDropped: BigInt(7560),
+      lossObservedAt: new Date(Date.now() - 60_000),
+      sensors: [{ name: "linux-ebpf", pulse_count: 3, silent: false }],
     });
     activeOrganizationId = tenant.id;
 
@@ -88,22 +83,20 @@ describe("console pages read the session with the request's headers (real databa
   it("shows the watchdog restarts, tamper events and parent-image evictions of a host in the pipeline and sensor views (#863)", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id, "agent-ops-self", { hostname: "selfprotect-host", lastSeen: new Date() });
-    await prisma.agentHealth.create({
-      data: {
-        agentId: agent.id,
-        tenantId: tenant.id,
-        beaconAt: new Date(),
-        receivedAt: new Date(),
-        agentVersion: "0.1.0",
-        spoolBytes: BigInt(0),
-        spoolDropped: BigInt(0),
-        enrichDropped: BigInt(0),
-        watchdogRestarts: BigInt(3),
-        tamperEvents: BigInt(5),
-        parentImageEvictedLive: BigInt(13),
-        parentImageEvictedDead: BigInt(209000),
-        sensors: [{ name: "linux-ebpf", pulse_count: 3, silent: false }],
-      },
+    await db.insert(agentHealth).values({
+      agentId: agent.id,
+      tenantId: tenant.id,
+      beaconAt: new Date(),
+      receivedAt: new Date(),
+      agentVersion: "0.1.0",
+      spoolBytes: BigInt(0),
+      spoolDropped: BigInt(0),
+      enrichDropped: BigInt(0),
+      watchdogRestarts: BigInt(3),
+      tamperEvents: BigInt(5),
+      parentImageEvictedLive: BigInt(13),
+      parentImageEvictedDead: BigInt(209000),
+      sensors: [{ name: "linux-ebpf", pulse_count: 3, silent: false }],
     });
     activeOrganizationId = tenant.id;
 
@@ -122,21 +115,19 @@ describe("console pages read the session with the request's headers (real databa
   it("shows the alerts a host could not write and what its ETW caches shed in the pipeline and sensor views (#91)", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id, "agent-ops-loss", { hostname: "windows-host", lastSeen: new Date() });
-    await prisma.agentHealth.create({
-      data: {
-        agentId: agent.id,
-        tenantId: tenant.id,
-        beaconAt: new Date(),
-        receivedAt: new Date(),
-        agentVersion: "0.1.0",
-        spoolBytes: BigInt(0),
-        spoolDropped: BigInt(0),
-        enrichDropped: BigInt(0),
-        alertsDropped: BigInt(8),
-        etwPidCacheEvicted: BigInt(40),
-        etwMarksDropped: BigInt(1),
-        sensors: [{ name: "windows-etw", pulse_count: 3, silent: false }],
-      },
+    await db.insert(agentHealth).values({
+      agentId: agent.id,
+      tenantId: tenant.id,
+      beaconAt: new Date(),
+      receivedAt: new Date(),
+      agentVersion: "0.1.0",
+      spoolBytes: BigInt(0),
+      spoolDropped: BigInt(0),
+      enrichDropped: BigInt(0),
+      alertsDropped: BigInt(8),
+      etwPidCacheEvicted: BigInt(40),
+      etwMarksDropped: BigInt(1),
+      sensors: [{ name: "windows-etw", pulse_count: 3, silent: false }],
     });
     activeOrganizationId = tenant.id;
 
@@ -152,20 +143,18 @@ describe("console pages read the session with the request's headers (real databa
   it("shows what a Linux host's eBPF rings lost in the sensor view, process starts included (#95)", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id, "agent-ops-ring", { hostname: "linux-host", lastSeen: new Date() });
-    await prisma.agentHealth.create({
-      data: {
-        agentId: agent.id,
-        tenantId: tenant.id,
-        beaconAt: new Date(),
-        receivedAt: new Date(),
-        agentVersion: "0.1.0",
-        spoolBytes: BigInt(0),
-        spoolDropped: BigInt(0),
-        enrichDropped: BigInt(0),
-        ringDropped: BigInt(1000),
-        execRingDropped: BigInt(3),
-        sensors: [{ name: "linux-ebpf", pulse_count: 3, silent: false }],
-      },
+    await db.insert(agentHealth).values({
+      agentId: agent.id,
+      tenantId: tenant.id,
+      beaconAt: new Date(),
+      receivedAt: new Date(),
+      agentVersion: "0.1.0",
+      spoolBytes: BigInt(0),
+      spoolDropped: BigInt(0),
+      enrichDropped: BigInt(0),
+      ringDropped: BigInt(1000),
+      execRingDropped: BigInt(3),
+      sensors: [{ name: "linux-ebpf", pulse_count: 3, silent: false }],
     });
     activeOrganizationId = tenant.id;
 
@@ -202,14 +191,13 @@ describe("console pages read the session with the request's headers (real databa
     const query = { version: 1, lastHours: 168, techniques: ["T1059"], severities: ["high"] };
     const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
 
-    async function hunt(tenantId: string, name: string, extra: Record<string, unknown> = {}) {
-      return prisma.hunt.create({ data: { tenantId, ownerId: "analyst-1", name, query, ...extra } });
+    async function hunt(tenantId: string, name: string, extra: Partial<typeof hunts.$inferInsert> = {}) {
+      const [created] = await db.insert(hunts).values({ tenantId, ownerId: "analyst-1", name, query, ...extra }).returning();
+      return created;
     }
-    const run = (h: { id: string; tenantId: string }, extra: Record<string, unknown>) =>
-      prisma.huntRun.create({
-        data: {
-          huntId: h.id, tenantId: h.tenantId, queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual", ...extra,
-        },
+    const run = (h: { id: string; tenantId: string }, extra: Partial<typeof huntRuns.$inferInsert>) =>
+      db.insert(huntRuns).values({
+        huntId: h.id, tenantId: h.tenantId, queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual", ...extra,
       });
 
     it("lists a tenant's hunts with their query, schedule and last result, and never another tenant's", async () => {
@@ -341,7 +329,7 @@ describe("console pages read the session with the request's headers (real databa
         const mine = await createTestTenant();
         const other = await createTestTenant();
         const agent = await createTestAgent(mine.id);
-        const grouped = await prisma.case.create({ data: { tenantId: mine.id, title: "T1059 activity", severity: "high", status: "open" } });
+        const [grouped] = await db.insert(cases).values({ tenantId: mine.id, title: "T1059 activity", severity: "high", status: "open" }).returning();
         await createTestDetection(mine.id, agent.id, { technique: "T1059.001", caseId: grouped.id, meta: { title: "Encoded <b>PowerShell</b>" } });
         const theirAgent = await createTestAgent(other.id);
         await createTestDetection(other.id, theirAgent.id, { technique: "T1059.001", meta: { title: "someone else's finding" } });
@@ -369,7 +357,7 @@ describe("console pages read the session with the request's headers (real databa
 
       it("searches cases, escapes their titles, and links them", async () => {
         const tenant = await createTestTenant();
-        const c = await prisma.case.create({ data: { tenantId: tenant.id, title: "<script>alert(1)</script> ransomware", severity: "critical", status: "open" } });
+        const [c] = await db.insert(cases).values({ tenantId: tenant.id, title: "<script>alert(1)</script> ransomware", severity: "critical", status: "open" }).returning();
         activeOrganizationId = tenant.id;
 
         const html = await render("hunts/search/page", { searchParams: { source: "cases", hours: "24", text: "ransomware", status: "open" } });
@@ -419,7 +407,7 @@ describe("console pages read the session with the request's headers (real databa
 
       it("tells the analyst to edit a hunt whose stored query no longer parses", async () => {
         const tenant = await createTestTenant();
-        const h = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "a", name: "old", query: { version: 99, lastHours: 2 } } });
+        const [h] = await db.insert(hunts).values({ tenantId: tenant.id, ownerId: "a", name: "old", query: { version: 99, lastHours: 2 } }).returning();
         activeOrganizationId = tenant.id;
         const html = await render("hunts/[id]/matches/page", { params: { id: h.id }, searchParams: {} });
         expect(html).toContain("no longer parses");
@@ -469,9 +457,7 @@ describe("console pages read the session with the request's headers (real databa
 
       it("warns that saving replaces a stored query that no longer parses", async () => {
         const tenant = await createTestTenant();
-        const h = await prisma.hunt.create({
-          data: { tenantId: tenant.id, ownerId: "analyst-1", name: "narrow hunt", query: { version: 99, lastHours: 2 } },
-        });
+        const [h] = await db.insert(hunts).values({ tenantId: tenant.id, ownerId: "analyst-1", name: "narrow hunt", query: { version: 99, lastHours: 2 } }).returning();
         activeOrganizationId = tenant.id;
 
         const html = await render("hunts/[id]/edit/page", { params: { id: h.id } });
@@ -483,12 +469,10 @@ describe("console pages read the session with the request's headers (real databa
 
     it("escapes what an analyst typed in a hunt's name, description and text", async () => {
       const tenant = await createTestTenant();
-      const h = await prisma.hunt.create({
-        data: {
-          tenantId: tenant.id, ownerId: "analyst-1", name: "<script>alert(1)</script>", description: "<img src=x onerror=alert(2)>",
-          query: { version: 1, lastHours: 24, text: "<b>bold</b>" },
-        },
-      });
+      const [h] = await db.insert(hunts).values({
+        tenantId: tenant.id, ownerId: "analyst-1", name: "<script>alert(1)</script>", description: "<img src=x onerror=alert(2)>",
+        query: { version: 1, lastHours: 24, text: "<b>bold</b>" },
+      }).returning();
       activeOrganizationId = tenant.id;
 
       for (const html of [await render("hunts/page"), await render("hunts/[id]/page", { params: { id: h.id } })]) {

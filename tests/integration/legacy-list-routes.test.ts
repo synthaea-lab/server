@@ -1,6 +1,9 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestCase, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { cases } from "@/lib/db/schema";
+import { cleanDatabase, createTestAgent, createTestCase, createTestTenant } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
 import { GET as listCases } from "@/app/api/cases/route";
 import { GET as getAgent } from "@/app/api/agents/[agentId]/route";
@@ -28,7 +31,6 @@ const titles = (body: { cases: { title: string }[] }) => body.cases.map((c) => c
 
 afterAll(async () => {
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 describe("GET /api/cases", () => {
@@ -41,7 +43,7 @@ describe("GET /api/cases", () => {
     await createTestCase(tenant.id, { title: "newer" });
     await createTestCase(other.id, { title: "foreign" });
     // `createdAt` defaults to now(); make the order explicit rather than rely on insert timing.
-    await prisma.case.updateMany({ where: { title: "older" }, data: { createdAt: new Date(Date.now() - MINUTE) } });
+    await db.update(cases).set({ createdAt: new Date(Date.now() - MINUTE) }).where(eq(cases.title, "older"));
 
     const res = await casesReq("", createTenantHeaders(tenant.id));
 

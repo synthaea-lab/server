@@ -2,7 +2,10 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
-import { cleanDatabase, createTestAgent, createTestCase, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { detections } from "@/lib/db/schema";
+import { cleanDatabase, createTestAgent, createTestCase, createTestTenant } from "../helpers/db";
 import { createMtlsHeaders, createTenantHeaders } from "../helpers/http";
 import { hasSibling, siblingPath } from "../helpers/siblings";
 import { POST as ingestDetection } from "@/app/api/ingest/detection/route";
@@ -19,15 +22,22 @@ import { GET as getCase } from "@/app/api/cases/[id]/route";
 const FIXTURES = siblingPath("agent", "crates/schema/tests/fixtures");
 const SECRET = "test-proxy-secret";
 
-/** The newest schema version's fixtures: the version moves, the shapes are the point. */
 /** A schema fixture: a JSON object whose `meta` block the tests rewrite. */
 type Fixture = Record<string, unknown> & { meta: Record<string, unknown> };
 
+/** The newest schema version's fixtures: the version moves, the shapes are the point. */
 function fixture(name: string): Fixture {
   const versions = readdirSync(FIXTURES)
     .filter((d) => /^v\d+$/.test(d) && existsSync(path.join(FIXTURES, d, name)))
     .sort((a, b) => Number(b.slice(1)) - Number(a.slice(1)));
   return JSON.parse(readFileSync(path.join(FIXTURES, versions[0], name), "utf8"));
+}
+
+/** The one detection `agentId` sent; fails when it stored none. */
+async function storedDetectionOf(agentId: string) {
+  const detection = await db.query.detections.findFirst({ where: eq(detections.agentId, agentId) });
+  if (!detection) throw new Error(`agent ${agentId} has no stored detection`);
+  return detection;
 }
 
 function rename(base: Fixture, from: string, to: string, ns: number) {
@@ -41,7 +51,6 @@ describe.skipIf(!hasSibling("agent", "crates/schema/tests/fixtures"))("damage ma
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("carries a T1486 detection's further events from the agent's JSON to the case's manifest", async () => {
@@ -69,13 +78,13 @@ describe.skipIf(!hasSibling("agent", "crates/schema/tests/fixtures"))("damage ma
     );
     expect(res.status).toBe(200);
 
-    const stored = await prisma.detection.findFirstOrThrow({ where: { agentId: agent.id } });
+    const stored = await storedDetectionOf(agent.id);
     expect(stored.technique).toBe("T1486");
     expect((stored.event as { new_path?: string }).new_path).toBe("/home/user/c.docx.locked");
     expect((stored.meta as { additional_events?: unknown[] }).additional_events).toHaveLength(2);
 
     const incident = await createTestCase(tenant.id, { title: "T1486 activity" });
-    await prisma.detection.update({ where: { id: stored.id }, data: { caseId: incident.id } });
+    await db.update(detections).set({ caseId: incident.id }).where(eq(detections.id, stored.id));
 
     const body = await (
       await getCase(
@@ -110,9 +119,9 @@ describe.skipIf(!hasSibling("agent", "crates/schema/tests/fixtures"))("damage ma
       })
     );
     expect(res.status).toBe(200);
-    const stored = await prisma.detection.findFirstOrThrow({ where: { agentId: agent.id } });
+    const stored = await storedDetectionOf(agent.id);
     const incident = await createTestCase(tenant.id);
-    await prisma.detection.update({ where: { id: stored.id }, data: { caseId: incident.id } });
+    await db.update(detections).set({ caseId: incident.id }).where(eq(detections.id, stored.id));
 
     const body = await (
       await getCase(

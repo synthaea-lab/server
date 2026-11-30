@@ -1,9 +1,9 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
-import { Prisma } from "@prisma/client";
 import { sql } from "drizzle-orm";
-import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant, prisma } from "../helpers/db";
+import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant } from "../helpers/db";
 import { db } from "@/lib/db";
+import { cases, detections, huntRuns, hunts } from "@/lib/db/schema";
 import { isStatementTimeout } from "@/lib/db/errors";
 import { createTenantHeaders } from "../helpers/http";
 import { POST as searchRoute } from "@/app/api/hunts/search/route";
@@ -42,7 +42,6 @@ describe("ad-hoc search over detections and cases (real database)", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("finds detections by window, technique, severity, host and text, newest first, never another tenant's", async () => {
@@ -75,7 +74,7 @@ describe("ad-hoc search over detections and cases (real database)", () => {
   it("gives the title of a rule and the title of the case a detection was grouped into, and nothing else of the event", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
-    const grouped = await prisma.case.create({ data: { tenantId: tenant.id, title: "T1059 activity", severity: "high", status: "open" } });
+    const [grouped] = await db.insert(cases).values({ tenantId: tenant.id, title: "T1059 activity", severity: "high", status: "open" }).returning();
     await createTestDetection(tenant.id, agent.id, { caseId: grouped.id, meta: { title: "Encoded PowerShell" }, event: { cmdline: "secret-token-123" } });
     await createTestDetection(tenant.id, agent.id, { event: { cmdline: "no title here" } });
 
@@ -164,17 +163,17 @@ describe("ad-hoc search over detections and cases (real database)", () => {
     const other = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
     const now = Date.now();
-    const mk = (extra: Record<string, unknown>) =>
-      prisma.case.create({
-        data: { tenantId: tenant.id, title: "case", severity: "high", status: "open", ...extra } as Prisma.CaseUncheckedCreateInput,
-      });
+    const mk = async (extra: Partial<typeof cases.$inferInsert>) => {
+      const [created] = await db.insert(cases).values({ tenantId: tenant.id, title: "case", severity: "high", status: "open", ...extra }).returning();
+      return created;
+    };
     const ransom = await mk({ title: "Ransomware on host-7", description: "encrypts 100%_of files", severity: "critical", status: "investigating" });
     const quiet = await mk({ title: "Port scan", severity: "low", status: "resolved" });
     const old = await mk({ title: "Old one", createdAt: new Date(now - 100 * HOUR) });
     await createTestDetection(tenant.id, agent.id, { caseId: ransom.id, technique: "T1486" });
     await createTestDetection(tenant.id, agent.id, { caseId: ransom.id, technique: "T1059.001" });
     await createTestDetection(tenant.id, agent.id, { caseId: quiet.id, technique: "T1046" });
-    await prisma.case.create({ data: { tenantId: other.id, title: "Ransomware elsewhere", severity: "high", status: "open" } });
+    await db.insert(cases).values({ tenantId: other.id, title: "Ransomware elsewhere", severity: "high", status: "open" });
 
     const q = { kind: "cases" as const, version: 1 as const, lastHours: 48 };
     const all = await run(tenant.id, { source: "cases", query: q });
@@ -194,7 +193,7 @@ describe("ad-hoc search over detections and cases (real database)", () => {
   it("does not count another tenant's detections in a case's technique match or detection count", async () => {
     const tenant = await createTestTenant();
     const other = await createTestTenant();
-    const mine = await prisma.case.create({ data: { tenantId: tenant.id, title: "mine", severity: "high", status: "open" } });
+    const [mine] = await db.insert(cases).values({ tenantId: tenant.id, title: "mine", severity: "high", status: "open" }).returning();
     const theirAgent = await createTestAgent(other.id);
     // A detection of another tenant pointing at this tenant's case id must not count for it.
     await createTestDetection(other.id, theirAgent.id, { caseId: mine.id, technique: "T1486" });
@@ -216,7 +215,7 @@ describe("ad-hoc search over detections and cases (real database)", () => {
     const injected = await searchRoute(post(tenant.id, { query: { ...huntQuery, text: "'; DROP TABLE detections; --" } }));
     expect(injected.status).toBe(200);
     expect((await injected.json()).total).toBe(0);
-    expect(await prisma.detection.count()).toBe(2);
+    expect(await db.$count(detections)).toBe(2);
 
     for (const body of [
       { query: { ...huntQuery, lastHours: 0 } },
@@ -277,12 +276,12 @@ describe("ad-hoc search over detections and cases (real database)", () => {
       const agent = await createTestAgent(tenant.id);
       const hit = await createTestDetection(tenant.id, agent.id, { technique: "T1059.001" });
       await createTestDetection(tenant.id, agent.id, { technique: "T1105" });
-      const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "analyst-1", name: "ps", query: { ...huntQuery, techniques: ["T1059"] } } });
+      const [hunt] = await db.insert(hunts).values({ tenantId: tenant.id, ownerId: "analyst-1", name: "ps", query: { ...huntQuery, techniques: ["T1059"] } }).returning();
 
       const res = await get(tenant.id, hunt.id);
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ total: 1, rows: [{ id: hit.id }] });
-      expect(await prisma.huntRun.count()).toBe(0);
+      expect(await db.$count(huntRuns)).toBe(0);
 
       expect((await get(other.id, hunt.id)).status).toBe(404);
       expect((await get(tenant.id, hunt.id, "?cursor=garbage")).status).toBe(400);
@@ -290,7 +289,7 @@ describe("ad-hoc search over detections and cases (real database)", () => {
 
     it("answers 422 for a stored query that no longer parses", async () => {
       const tenant = await createTestTenant();
-      const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "a", name: "old", query: { version: 99, lastHours: 2 } } });
+      const [hunt] = await db.insert(hunts).values({ tenantId: tenant.id, ownerId: "a", name: "old", query: { version: 99, lastHours: 2 } }).returning();
       const res = await get(tenant.id, hunt.id);
       expect(res.status).toBe(422);
       expect(await res.json()).toEqual({ error: "The hunt's stored query no longer parses; edit the hunt first" });
