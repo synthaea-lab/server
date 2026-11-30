@@ -1,8 +1,11 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { and, eq, inArray } from "drizzle-orm";
 import React from "react";
 import { NextRequest } from "next/server";
 import { renderToStaticMarkup } from "react-dom/server";
-import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
+import { cases, detections, fleetCaseEntities, fleetCases } from "@/lib/db/schema";
+import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
 import { GET as listApi } from "@/app/api/fleet-cases/route";
 import { GET as detailApi } from "@/app/api/fleet-cases/[id]/route";
@@ -46,20 +49,18 @@ const at = (m: number) => new Date(T0 + m * 60_000);
 async function fleetCase(tenantId: string, over: Partial<{ severity: string; hostA: string; hostB: string; key: string }> = {}) {
   const a = await createTestAgent(tenantId, undefined, { hostname: over.hostA ?? "host-a" });
   const b = await createTestAgent(tenantId, undefined, { hostname: over.hostB ?? "host-b" });
-  const row = await prisma.fleetCase.create({
-    data: {
-      tenantId,
-      severity: over.severity ?? "high",
-      agentCount: 2,
-      firstAt: at(0),
-      lastAt: at(5),
-      entities: { create: [{ tenantId, kind: "sha256", key: over.key ?? SHA }] },
-    },
-  });
-  const hostCase = await prisma.case.create({ data: { tenantId, title: "host case", severity: "high", status: "open" } });
+  const [row] = await db
+    .insert(fleetCases)
+    .values({ tenantId, severity: over.severity ?? "high", agentCount: 2, firstAt: at(0), lastAt: at(5) })
+    .returning();
+  await db.insert(fleetCaseEntities).values({ tenantId, fleetCaseId: row.id, kind: "sha256", key: over.key ?? SHA });
+  const [hostCase] = await db.insert(cases).values({ tenantId, title: "host case", severity: "high", status: "open" }).returning();
   await createTestDetection(tenantId, a.id, { technique: "T1059", severity: "medium", timestamp: at(0), caseId: hostCase.id });
   await createTestDetection(tenantId, b.id, { technique: "T1505.003", severity: "high", timestamp: at(5) });
-  await prisma.detection.updateMany({ where: { tenantId, agentId: { in: [a.id, b.id] } }, data: { fleetCaseId: row.id } });
+  await db
+    .update(detections)
+    .set({ fleetCaseId: row.id })
+    .where(and(eq(detections.tenantId, tenantId), inArray(detections.agentId, [a.id, b.id])));
   return { row, a, b, hostCase };
 }
 
@@ -73,7 +74,6 @@ describe("fleet cases in the console and the API (#62)", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   // Fleet cases are rows of the case queue (`/console/cases`); the old list redirects there.
@@ -110,12 +110,8 @@ describe("fleet cases in the console and the API (#62)", () => {
 
     it("lists the newest case first within a severity", async () => {
       const tenant = await createTestTenant();
-      const older = await prisma.fleetCase.create({
-        data: { tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-600), lastAt: at(-590) },
-      });
-      const newer = await prisma.fleetCase.create({
-        data: { tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-10), lastAt: at(-1) },
-      });
+      const [older] = await db.insert(fleetCases).values({ tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-600), lastAt: at(-590) }).returning();
+      const [newer] = await db.insert(fleetCases).values({ tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-10), lastAt: at(-1) }).returning();
       activeOrganizationId = tenant.id;
       const html = await render("cases/page");
       expect(html.indexOf(newer.id)).toBeGreaterThan(-1);
@@ -124,11 +120,9 @@ describe("fleet cases in the console and the API (#62)", () => {
 
     it("says when the list is cut at its limit", async () => {
       const tenant = await createTestTenant();
-      await prisma.fleetCase.createMany({
-        data: Array.from({ length: 201 }, (_, i) => ({
-          tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-i), lastAt: at(-i),
-        })),
-      });
+      await db.insert(fleetCases).values(Array.from({ length: 201 }, (_, i) => ({
+        tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-i), lastAt: at(-i),
+      })));
       activeOrganizationId = tenant.id;
       const html = await render("cases/page");
       expect(html).toContain("Only the 200 newest cases of each kind");
@@ -156,7 +150,7 @@ describe("fleet cases in the console and the API (#62)", () => {
     it("escapes a hostname and an entity that carry markup", async () => {
       const tenant = await createTestTenant();
       const { row } = await fleetCase(tenant.id, { hostA: "<img src=x onerror=alert(1)>" });
-      await prisma.fleetCaseEntity.create({ data: { tenantId: tenant.id, fleetCaseId: row.id, kind: "identity", key: "<b>eve</b>" } });
+      await db.insert(fleetCaseEntities).values({ tenantId: tenant.id, fleetCaseId: row.id, kind: "identity", key: "<b>eve</b>" });
       activeOrganizationId = tenant.id;
 
       const html = await render("fleet-cases/[id]/page", { params: { id: row.id } });

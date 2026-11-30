@@ -6,8 +6,9 @@ import {
   createTestCase,
   createTestDetection,
   createTestTenant,
-  prisma,
 } from "../helpers/db";
+import { db } from "@/lib/db";
+import { prevalenceSightings } from "@/lib/db/schema";
 import { createTenantHeaders } from "../helpers/http";
 import { GET as getCaseGraph } from "@/app/api/cases/[id]/graph/route";
 import { GET as getPivot } from "@/app/api/graph/pivot/route";
@@ -20,7 +21,6 @@ describe("GET /api/cases/[id]/graph", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("renders a case's subgraph from its detections, not from other cases' or tenants'", async () => {
@@ -80,7 +80,6 @@ describe("GET /api/graph/pivot", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("returns one host node per agent that showed the hash, scoped to the caller's tenant", async () => {
@@ -91,9 +90,7 @@ describe("GET /api/graph/pivot", () => {
     const a3 = await createTestAgent(other.id);
     const now = new Date();
     for (const agentId of [a1.id, a2.id, a3.id]) {
-      await prisma.prevalenceSighting.create({
-        data: { tenantId: agentId === a3.id ? other.id : tenant.id, agentId, kind: "sha256", key: SHA, firstSeen: now, lastSeen: now, count: 1 },
-      });
+      await db.insert(prevalenceSightings).values({ tenantId: agentId === a3.id ? other.id : tenant.id, agentId, kind: "sha256", key: SHA, firstSeen: now, lastSeen: now, count: 1 });
     }
 
     const req = new NextRequest(`http://localhost/api/graph/pivot?kind=sha256&key=${SHA}`, {
@@ -139,9 +136,7 @@ describe("GET /api/graph/pivot", () => {
     const agent = await createTestAgent(tenant.id);
     const now = new Date();
     const path = "/usr/bin/curl";
-    await prisma.prevalenceSighting.create({
-      data: { tenantId: tenant.id, agentId: agent.id, kind: "image_path", key: path, firstSeen: now, lastSeen: now, count: 1 },
-    });
+    await db.insert(prevalenceSightings).values({ tenantId: tenant.id, agentId: agent.id, kind: "image_path", key: path, firstSeen: now, lastSeen: now, count: 1 });
 
     const req = new NextRequest(`http://localhost/api/graph/pivot?kind=image_path&key=${encodeURIComponent(path)}`, {
       headers: createTenantHeaders(tenant.id),

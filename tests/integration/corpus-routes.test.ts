@@ -4,7 +4,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { and, asc, eq, sql, type SQL } from "drizzle-orm";
+import { pgSchema, text } from "drizzle-orm/pg-core";
+import { db } from "@/lib/db";
+import { auditLogs, authMember, authUser, corpusSamples, corpusVersions } from "@/lib/db/schema";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { createMtlsHeaders, createTenantHeaders } from "../helpers/http";
 import { FINALIZE_STALE_AFTER_MS } from "@/lib/ingest/corpus";
 import { POST as submit } from "@/app/api/corpus/submit/route";
@@ -47,29 +51,44 @@ function versionsReq(query: string, headers: Record<string, string>) {
 
 /** A tenant whose owner member has `role`, as `requireTenantAdmin` reads it. */
 async function tenantWithMember(role: string) {
-  const user = await prisma.user.create({
-    data: { id: randomUUID(), email: `${randomUUID()}@example.com`, name: "U" },
-  });
+  const [user] = await db.insert(authUser).values({ id: randomUUID(), email: `${randomUUID()}@example.com`, name: "U" }).returning();
   const tenant = await createTestTenant(undefined, { userId: user.id });
-  await prisma.member.updateMany({
-    where: { organizationId: tenant.id, userId: user.id },
-    data: { role },
-  });
+  await db
+    .update(authMember)
+    .set({ role })
+    .where(and(eq(authMember.organizationId, tenant.id), eq(authMember.userId, user.id)));
   return { tenantId: tenant.id, userId: user.id };
 }
 
-const corpusVersion = (tenantId: string, version: number, status = "collecting", sampleCount = 0) =>
-  prisma.corpusVersion.create({
-    data: { tenantId, version, status, sampleCount, collectionStart: new Date() },
-  });
+async function corpusVersion(tenantId: string, version: number, status = "collecting", sampleCount = 0) {
+  const [created] = await db
+    .insert(corpusVersions)
+    .values({ tenantId, version, status, sampleCount, collectionStart: new Date() })
+    .returning();
+  return created;
+}
+
+/** The stored corpus version `where` selects (any one when absent); fails when there is none. */
+async function storedVersion(where?: SQL) {
+  const version = await db.query.corpusVersions.findFirst({ where });
+  if (!version) throw new Error("no corpus version is stored");
+  return version;
+}
+
+/** PostgreSQL's view of its backends, the two columns `waitForLockWait` reads. */
+const pgStatActivity = pgSchema("pg_catalog").table("pg_stat_activity", {
+  datname: text(),
+  waitEventType: text("wait_event_type"),
+});
 
 /** Waits until a backend is blocked on a row lock, so a test knows the request reached it. */
 async function waitForLockWait() {
   for (let i = 0; i < 200; i++) {
-    const rows = await prisma.$queryRaw<{ n: bigint }[]>`
-      SELECT count(*) AS n FROM pg_stat_activity
-      WHERE datname = current_database() AND wait_event_type = 'Lock'`;
-    if (Number(rows[0].n) > 0) return;
+    const waiting = await db.$count(
+      pgStatActivity,
+      and(eq(pgStatActivity.datname, sql`current_database()`), eq(pgStatActivity.waitEventType, "Lock"))
+    );
+    if (waiting > 0) return;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error("no backend ever waited on a lock");
@@ -77,7 +96,6 @@ async function waitForLockWait() {
 
 afterAll(async () => {
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 describe("POST /api/corpus/submit", () => {
@@ -134,7 +152,7 @@ describe("POST /api/corpus/submit", () => {
     expect(res.status).toBe(400);
     expect(body.error).toBe("Invalid request");
     expect(body.details[0].path).toEqual(["samples"]);
-    expect(await prisma.corpusVersion.count()).toBe(0);
+    expect(await db.$count(corpusVersions)).toBe(0);
   });
 
   it("answers a malformed JSON body with 400, not 500 (SV-005)", async () => {
@@ -166,11 +184,9 @@ describe("POST /api/corpus/submit", () => {
       corpusVersion: 3,
       totalSamples: 2,
     });
-    const version = await prisma.corpusVersion.findUniqueOrThrow({
-      where: { tenantId_version: { tenantId: tenant.id, version: 3 } },
-    });
+    const version = await storedVersion(and(eq(corpusVersions.tenantId, tenant.id), eq(corpusVersions.version, 3)));
     expect(version).toMatchObject({ status: "collecting", sampleCount: 2, collectionEnd: null });
-    const samples = await prisma.corpusSample.findMany({ orderBy: { timestamp: "asc" } });
+    const samples = await db.query.corpusSamples.findMany({ orderBy: asc(corpusSamples.timestamp) });
     expect(samples.map((s) => [s.tenantId, s.corpusVersionId, s.agentId, s.eventType, s.event])).toEqual([
       [tenant.id, version.id, agent.id, "exec", { pid: 1 }],
       [tenant.id, version.id, agent.id, "connect", { port: 443 }],
@@ -189,8 +205,8 @@ describe("POST /api/corpus/submit", () => {
     });
 
     expect((await res.json()).totalSamples).toBe(3);
-    expect(await prisma.corpusVersion.count()).toBe(1);
-    expect((await prisma.corpusVersion.findFirstOrThrow()).sampleCount).toBe(3);
+    expect(await db.$count(corpusVersions)).toBe(1);
+    expect((await storedVersion()).sampleCount).toBe(3);
   });
 
   it("keeps each tenant's version of the same number apart", async () => {
@@ -203,7 +219,7 @@ describe("POST /api/corpus/submit", () => {
     const res = await submitReq("e-t2", { corpusVersion: 1, samples: [sample("2026-01-01T00:00:00Z")] });
 
     expect((await res.json()).totalSamples).toBe(1);
-    const versions = await prisma.corpusVersion.findMany({ orderBy: { tenantId: "asc" } });
+    const versions = await db.query.corpusVersions.findMany({ orderBy: asc(corpusVersions.tenantId) });
     expect(versions.map((v) => v.sampleCount)).toEqual([1, 1]);
     expect(new Set(versions.map((v) => v.tenantId))).toEqual(new Set([t1.id, t2.id]));
   });
@@ -222,9 +238,9 @@ describe("POST /api/corpus/submit", () => {
     );
 
     expect(responses.map((r) => r.status)).toEqual(ids.map(() => 200));
-    expect(await prisma.corpusVersion.count()).toBe(1);
-    expect((await prisma.corpusVersion.findFirstOrThrow()).sampleCount).toBe(8);
-    expect(await prisma.corpusSample.count()).toBe(8);
+    expect(await db.$count(corpusVersions)).toBe(1);
+    expect((await storedVersion()).sampleCount).toBe(8);
+    expect(await db.$count(corpusSamples)).toBe(8);
   });
 
   it("refuses a submit that waits on a finalize, rolls its samples back and leaves the count alone (SV-019)", async () => {
@@ -243,18 +259,18 @@ describe("POST /api/corpus/submit", () => {
     const version = await corpusVersion(tenant.id, 1);
 
     let submitted: Promise<Response> | undefined;
-    await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM corpus_versions WHERE id = ${version.id} FOR NO KEY UPDATE`;
+    await db.transaction(async (tx) => {
+      await tx.select({ id: corpusVersions.id }).from(corpusVersions).where(eq(corpusVersions.id, version.id)).for("no key update");
       submitted = submitReq("e-toctou", { corpusVersion: 1, samples: [sample("2026-01-01T00:00:00Z")] });
       await waitForLockWait();
       // Same transaction as the lock: this write does not wait on it.
-      await tx.$executeRaw`UPDATE corpus_versions SET status = 'finalizing' WHERE id = ${version.id}`;
+      await tx.update(corpusVersions).set({ status: "finalizing" }).where(eq(corpusVersions.id, version.id));
     });
 
     const res = await submitted!;
     expect(res.status).toBe(409);
-    expect(await prisma.corpusSample.count()).toBe(0);
-    expect((await prisma.corpusVersion.findUniqueOrThrow({ where: { id: version.id } })).sampleCount).toBe(0);
+    expect(await db.$count(corpusSamples)).toBe(0);
+    expect((await storedVersion(eq(corpusVersions.id, version.id))).sampleCount).toBe(0);
   });
 
   it("refuses samples for a version that is no longer collecting with 409", async () => {
@@ -269,7 +285,7 @@ describe("POST /api/corpus/submit", () => {
       error: "Corpus version is finalized",
       message: "Version 1 is no longer accepting samples (status: finalized)",
     });
-    expect(await prisma.corpusSample.count()).toBe(0);
+    expect(await db.$count(corpusSamples)).toBe(0);
   });
 });
 
@@ -307,7 +323,7 @@ describe("POST /api/corpus/finalize", () => {
 
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: "Admin role required" });
-    expect((await prisma.corpusVersion.findFirstOrThrow()).status).toBe("collecting");
+    expect((await storedVersion()).status).toBe("collecting");
   });
 
   it("refuses an invalid body with 400", async () => {
@@ -346,7 +362,7 @@ describe("POST /api/corpus/finalize", () => {
 
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: "Corpus version not found" });
-    expect((await prisma.corpusVersion.findFirstOrThrow()).status).toBe("collecting");
+    expect((await storedVersion()).status).toBe("collecting");
   });
 
   it("refuses a version that is not collecting with 409", async () => {
@@ -366,12 +382,10 @@ describe("POST /api/corpus/finalize", () => {
     const { tenantId, userId } = await tenantWithMember("admin");
     const agent = await createTestAgent(tenantId, "e-fin");
     const version = await corpusVersion(tenantId, 1, "collecting", 2);
-    await prisma.corpusSample.createMany({
-      data: [
-        { tenantId, corpusVersionId: version.id, agentId: agent.id, timestamp: new Date("2026-01-01T00:00:02Z"), eventType: "connect", event: { port: 443 } },
-        { tenantId, corpusVersionId: version.id, agentId: agent.id, timestamp: new Date("2026-01-01T00:00:01Z"), eventType: "exec", event: { pid: 7 } },
-      ],
-    });
+    await db.insert(corpusSamples).values([
+      { tenantId, corpusVersionId: version.id, agentId: agent.id, timestamp: new Date("2026-01-01T00:00:02Z"), eventType: "connect", event: { port: 443 } },
+      { tenantId, corpusVersionId: version.id, agentId: agent.id, timestamp: new Date("2026-01-01T00:00:01Z"), eventType: "exec", event: { pid: 7 } },
+    ]);
 
     const res = await finalize(finalizeReq(tenantId, userId, { version: 1 }));
     const body = await res.json();
@@ -389,11 +403,13 @@ describe("POST /api/corpus/finalize", () => {
     expect(res.status).toBe(200);
     expect(body).toEqual({ status: "finalized", version: 1, sampleCount: 2, exportUrl, exportSha256: sha256 });
 
-    const stored = await prisma.corpusVersion.findUniqueOrThrow({ where: { id: version.id } });
+    const stored = await storedVersion(eq(corpusVersions.id, version.id));
     expect(stored).toMatchObject({ status: "finalized", exportUrl, exportSha256: sha256 });
     expect(stored.collectionEnd).toBeInstanceOf(Date);
 
-    const audit = await prisma.auditLog.findMany({ where: { tenantId, action: "corpus.version.finalize" } });
+    const audit = await db.query.auditLogs.findMany({
+      where: and(eq(auditLogs.tenantId, tenantId), eq(auditLogs.action, "corpus.version.finalize")),
+    });
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({
       userId,
@@ -412,11 +428,14 @@ describe("POST /api/corpus/finalize", () => {
     const version = await corpusVersion(tenantId, 1);
 
     let finalized: Promise<Response> | undefined;
-    await prisma.$transaction(async (tx) => {
-      await tx.corpusSample.create({
-        data: { tenantId, corpusVersionId: version.id, agentId: agent.id, timestamp: new Date("2026-01-01T00:00:00Z"), eventType: "exec", event: { pid: 1 } },
-      });
-      await tx.corpusVersion.update({ where: { id: version.id }, data: { sampleCount: { increment: 1 } } });
+    await db.transaction(async (tx) => {
+      await tx
+        .insert(corpusSamples)
+        .values({ tenantId, corpusVersionId: version.id, agentId: agent.id, timestamp: new Date("2026-01-01T00:00:00Z"), eventType: "exec", event: { pid: 1 } });
+      await tx
+        .update(corpusVersions)
+        .set({ sampleCount: sql<number>`${corpusVersions.sampleCount} + 1` })
+        .where(eq(corpusVersions.id, version.id));
       finalized = finalize(finalizeReq(tenantId, userId, { version: 1 }));
       await waitForLockWait();
     });
@@ -439,7 +458,7 @@ describe("POST /api/corpus/finalize", () => {
 
     expect(res.status).toBe(409);
     expect((await res.json()).error).toBe("Corpus version is being finalized");
-    expect(await prisma.corpusSample.count()).toBe(0);
+    expect(await db.$count(corpusSamples)).toBe(0);
   });
 
   it("reopens the version when the export fails, and a retry finalizes it", async () => {
@@ -453,7 +472,7 @@ describe("POST /api/corpus/finalize", () => {
     const failed = await finalize(finalizeReq(tenantId, userId, { version: 1 }));
 
     expect(failed.status).toBe(500);
-    expect(await prisma.corpusVersion.findUniqueOrThrow({ where: { id: version.id } })).toMatchObject({
+    expect(await storedVersion(eq(corpusVersions.id, version.id))).toMatchObject({
       status: "collecting",
       finalizingSince: null,
     });
@@ -461,13 +480,13 @@ describe("POST /api/corpus/finalize", () => {
     await rm(path.join(workDir, "storage", "corpus", tenantId));
     const retried = await finalize(finalizeReq(tenantId, userId, { version: 1 }));
     expect(retried.status).toBe(200);
-    expect((await prisma.corpusVersion.findUniqueOrThrow({ where: { id: version.id } })).status).toBe("finalized");
+    expect((await storedVersion(eq(corpusVersions.id, version.id))).status).toBe("finalized");
   });
 
   it("refuses a finalize while another one holds a recent claim, with 409", async () => {
     const { tenantId, userId } = await tenantWithMember("admin");
     const version = await corpusVersion(tenantId, 1, "finalizing");
-    await prisma.corpusVersion.update({ where: { id: version.id }, data: { finalizingSince: new Date() } });
+    await db.update(corpusVersions).set({ finalizingSince: new Date() }).where(eq(corpusVersions.id, version.id));
 
     const res = await finalize(finalizeReq(tenantId, userId, { version: 1 }));
 
@@ -476,26 +495,24 @@ describe("POST /api/corpus/finalize", () => {
       error: "Corpus finalize in progress",
       message: "Version 1 is already in status: finalizing",
     });
-    expect((await prisma.corpusVersion.findUniqueOrThrow({ where: { id: version.id } })).status).toBe("finalizing");
+    expect((await storedVersion(eq(corpusVersions.id, version.id))).status).toBe("finalizing");
   });
 
   it("takes over a stale finalizing claim, so a crashed finalize is not stuck for good", async () => {
     const { tenantId, userId } = await tenantWithMember("admin");
     const agent = await createTestAgent(tenantId, "e-stale");
     const version = await corpusVersion(tenantId, 1, "finalizing", 1);
-    await prisma.corpusVersion.update({
-      where: { id: version.id },
-      data: { finalizingSince: new Date(Date.now() - FINALIZE_STALE_AFTER_MS - 60_000) },
-    });
-    await prisma.corpusSample.create({
-      data: { tenantId, corpusVersionId: version.id, agentId: agent.id, timestamp: new Date("2026-01-01T00:00:00Z"), eventType: "exec", event: { pid: 1 } },
-    });
+    await db
+      .update(corpusVersions)
+      .set({ finalizingSince: new Date(Date.now() - FINALIZE_STALE_AFTER_MS - 60_000) })
+      .where(eq(corpusVersions.id, version.id));
+    await db.insert(corpusSamples).values({ tenantId, corpusVersionId: version.id, agentId: agent.id, timestamp: new Date("2026-01-01T00:00:00Z"), eventType: "exec", event: { pid: 1 } });
 
     const res = await finalize(finalizeReq(tenantId, userId, { version: 1 }));
 
     expect(res.status).toBe(200);
     expect((await res.json()).sampleCount).toBe(1);
-    expect(await prisma.corpusVersion.findUniqueOrThrow({ where: { id: version.id } })).toMatchObject({
+    expect(await storedVersion(eq(corpusVersions.id, version.id))).toMatchObject({
       status: "finalized",
       finalizingSince: null,
     });

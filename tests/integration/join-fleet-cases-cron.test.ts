@@ -1,16 +1,17 @@
 import { describe, it, expect, beforeEach, afterAll, afterEach, vi } from "vitest";
 import { NextRequest } from "next/server";
+import { and, eq, isNull } from "drizzle-orm";
 import {
   cleanDatabase,
   createTestTenant,
   createTestAgent,
   createTestDetection,
-  prisma,
 } from "../helpers/db";
 import { MAX_AGENTS_PER_ENTITY } from "@/lib/cases/fleet-case";
 import { GET } from "@/app/api/cron/join-fleet-cases/route";
 import { recordObservations } from "@/lib/prevalence/prevalence";
 import { db } from "@/lib/db";
+import { cases, detections, fleetCaseEntities, fleetCases } from "@/lib/db/schema";
 
 const SHA = "a".repeat(64);
 const OTHER_SHA = "b".repeat(64);
@@ -34,6 +35,10 @@ const cronRequest = (secret: string | null = process.env.CRON_SECRET ?? null) =>
     headers: secret ? { Authorization: `Bearer ${secret}` } : {},
   });
 
+const fleetCasesWithEntities = (tenantId: string) =>
+  db.query.fleetCases.findMany({ where: eq(fleetCases.tenantId, tenantId), with: { fleetCaseEntities: true } });
+const fleetCasesOf = (tenantId: string) => db.query.fleetCases.findMany({ where: eq(fleetCases.tenantId, tenantId) });
+
 const T0 = Date.now() - 3_600_000;
 const at = (minutes: number) => new Date(T0 + minutes * 60_000);
 
@@ -48,7 +53,6 @@ describe("GET /api/cron/join-fleet-cases", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   describe("a hash that most of the fleet runs", () => {
@@ -73,17 +77,17 @@ describe("GET /api/cron/join-fleet-cases", () => {
     it("joins on the rare hash and not on the one every host has, once the fleet is big enough to tell", async () => {
       const tenant = await fleetOf(10);
       await GET(cronRequest());
-      const cases = await prisma.fleetCase.findMany({ where: { tenantId: tenant.id }, include: { entities: true } });
+      const cases = await fleetCasesWithEntities(tenant.id);
       expect(cases).toHaveLength(1);
-      expect(cases[0].entities.map((e) => e.key)).toEqual([OTHER_SHA]);
+      expect(cases[0].fleetCaseEntities.map((e) => e.key)).toEqual([OTHER_SHA]);
     });
 
     it("joins on both on a fleet of two, where a shared hash is the signal", async () => {
       const tenant = await fleetOf(2);
       await GET(cronRequest());
-      const cases = await prisma.fleetCase.findMany({ where: { tenantId: tenant.id }, include: { entities: true } });
+      const cases = await fleetCasesWithEntities(tenant.id);
       expect(cases).toHaveLength(1);
-      expect(cases[0].entities.map((e) => e.key).sort()).toEqual([SHA, OTHER_SHA].sort());
+      expect(cases[0].fleetCaseEntities.map((e) => e.key).sort()).toEqual([SHA, OTHER_SHA].sort());
     });
 
     it("counts the hosts of its own tenant only", async () => {
@@ -94,8 +98,8 @@ describe("GET /api/cron/join-fleet-cases", () => {
         await recordObservations(db, other.id, agent.id, at(0), [{ kind: "sha256", key: SHA }]);
       }
       await GET(cronRequest());
-      const cases = await prisma.fleetCase.findMany({ where: { tenantId: tenant.id }, include: { entities: true } });
-      expect(cases[0].entities.map((e) => e.key).sort()).toEqual([SHA, OTHER_SHA].sort());
+      const cases = await fleetCasesWithEntities(tenant.id);
+      expect(cases[0].fleetCaseEntities.map((e) => e.key).sort()).toEqual([SHA, OTHER_SHA].sort());
     });
   });
 
@@ -108,8 +112,8 @@ describe("GET /api/cron/join-fleet-cases", () => {
     const tenant = await createTestTenant();
     const a = await createTestAgent(tenant.id, "agent-a");
     const b = await createTestAgent(tenant.id, "agent-b");
-    const da = await createTestDetection(tenant.id, a.id, { event: exec(), severity: "medium", timestamp: at(0) });
-    const db = await createTestDetection(tenant.id, b.id, { event: exec(), severity: "critical", timestamp: at(5) });
+    const detectionA = await createTestDetection(tenant.id, a.id, { event: exec(), severity: "medium", timestamp: at(0) });
+    const detectionB = await createTestDetection(tenant.id, b.id, { event: exec(), severity: "critical", timestamp: at(5) });
 
     const res = await GET(cronRequest());
     const body = await res.json();
@@ -117,29 +121,30 @@ describe("GET /api/cron/join-fleet-cases", () => {
     expect(res.status).toBe(200);
     expect(body.fleetCasesCreated).toBe(1);
     expect(body.detectionsJoined).toBe(2);
-    const cases = await prisma.fleetCase.findMany({ where: { tenantId: tenant.id }, include: { entities: true } });
+    const cases = await fleetCasesWithEntities(tenant.id);
     expect(cases).toHaveLength(1);
     expect(cases[0]).toMatchObject({ severity: "critical", status: "open", agentCount: 2 });
     expect(cases[0].firstAt).toEqual(at(0));
     expect(cases[0].lastAt).toEqual(at(5));
-    expect(cases[0].entities.map((e) => [e.kind, e.key])).toEqual([["sha256", SHA]]);
-    const joined = await prisma.detection.findMany({ where: { fleetCaseId: cases[0].id }, select: { id: true } });
-    expect(joined.map((d) => d.id).sort()).toEqual([da.id, db.id].sort());
+    expect(cases[0].fleetCaseEntities.map((e) => [e.kind, e.key])).toEqual([["sha256", SHA]]);
+    const joined = await db.select({ id: detections.id }).from(detections).where(eq(detections.fleetCaseId, cases[0].id));
+    expect(joined.map((d) => d.id).sort()).toEqual([detectionA.id, detectionB.id].sort());
   });
 
   it("does not touch a detection's host case", async () => {
     const tenant = await createTestTenant();
     const a = await createTestAgent(tenant.id, "agent-a");
     const b = await createTestAgent(tenant.id, "agent-b");
-    const hostCase = await prisma.case.create({
-      data: { tenantId: tenant.id, title: "host case", severity: "high", status: "open" },
-    });
+    const [hostCase] = await db
+      .insert(cases)
+      .values({ tenantId: tenant.id, title: "host case", severity: "high", status: "open" })
+      .returning();
     await createTestDetection(tenant.id, a.id, { event: exec(), caseId: hostCase.id });
     await createTestDetection(tenant.id, b.id, { event: exec() });
 
     await GET(cronRequest());
 
-    const kept = await prisma.detection.findMany({ where: { agentId: a.id } });
+    const kept = await db.query.detections.findMany({ where: eq(detections.agentId, a.id) });
     expect(kept[0].caseId).toBe(hostCase.id);
     expect(kept[0].fleetCaseId).not.toBeNull();
   });
@@ -151,13 +156,13 @@ describe("GET /api/cron/join-fleet-cases", () => {
     await createTestDetection(tenant.id, a.id, { event: exec() });
     await createTestDetection(tenant.id, b.id, { event: exec() });
     await GET(cronRequest());
-    const before = await prisma.fleetCase.findMany({ where: { tenantId: tenant.id } });
+    const before = await fleetCasesOf(tenant.id);
 
     const body = await (await GET(cronRequest())).json();
 
     expect(body.fleetCasesCreated).toBe(0);
-    expect(await prisma.fleetCase.findMany({ where: { tenantId: tenant.id } })).toEqual(before);
-    expect(await prisma.fleetCaseEntity.count({ where: { tenantId: tenant.id } })).toBe(1);
+    expect(await fleetCasesOf(tenant.id)).toEqual(before);
+    expect(await db.$count(fleetCaseEntities, eq(fleetCaseEntities.tenantId, tenant.id))).toBe(1);
   });
 
   it("grows the case when a third agent shows the same hash later, and raises its severity but never lowers it", async () => {
@@ -168,13 +173,13 @@ describe("GET /api/cron/join-fleet-cases", () => {
     await createTestDetection(tenant.id, a.id, { event: exec(), severity: "high", timestamp: at(0) });
     await createTestDetection(tenant.id, b.id, { event: exec(), severity: "high", timestamp: at(1) });
     await GET(cronRequest());
-    const [first] = await prisma.fleetCase.findMany({ where: { tenantId: tenant.id } });
+    const [first] = await fleetCasesOf(tenant.id);
 
     await createTestDetection(tenant.id, c.id, { event: exec(), severity: "low", timestamp: at(10) });
     const body = await (await GET(cronRequest())).json();
 
     expect(body.fleetCasesCreated).toBe(0);
-    const cases = await prisma.fleetCase.findMany({ where: { tenantId: tenant.id } });
+    const cases = await fleetCasesOf(tenant.id);
     expect(cases).toHaveLength(1);
     expect(cases[0].id).toBe(first.id);
     expect(cases[0]).toMatchObject({ agentCount: 3, severity: "high" });
@@ -193,22 +198,26 @@ describe("GET /api/cron/join-fleet-cases", () => {
     await createTestDetection(tenant.id, c.id, { event: session("mallory"), timestamp: at(2) });
     await createTestDetection(tenant.id, d.id, { event: session("mallory"), timestamp: at(3) });
     await GET(cronRequest());
-    expect(await prisma.fleetCase.count({ where: { tenantId: tenant.id } })).toBe(2);
-    const older = await prisma.fleetCase.findFirstOrThrow({
-      where: { tenantId: tenant.id, entities: { some: { kind: "sha256" } } },
-    });
+    expect(await db.$count(fleetCases, eq(fleetCases.tenantId, tenant.id))).toBe(2);
+    const [older] = await db
+      .select({ id: fleetCases.id })
+      .from(fleetCases)
+      .innerJoin(fleetCaseEntities, eq(fleetCaseEntities.fleetCaseId, fleetCases.id))
+      .where(and(eq(fleetCases.tenantId, tenant.id), eq(fleetCaseEntities.kind, "sha256")))
+      .limit(1);
+    expect(older).toBeDefined();
 
     // Agent b also signed in as mallory, and agent c ran the hash: both entities now span all four.
     await createTestDetection(tenant.id, b.id, { event: session("mallory"), timestamp: at(4) });
     await createTestDetection(tenant.id, c.id, { event: exec(), timestamp: at(5) });
     await GET(cronRequest());
 
-    const cases = await prisma.fleetCase.findMany({ where: { tenantId: tenant.id }, include: { entities: true } });
+    const cases = await fleetCasesWithEntities(tenant.id);
     expect(cases).toHaveLength(1);
     expect(cases[0].agentCount).toBe(4);
-    expect(cases[0].entities.map((e) => e.kind).sort()).toEqual(["identity", "sha256"]);
+    expect(cases[0].fleetCaseEntities.map((e) => e.kind).sort()).toEqual(["identity", "sha256"]);
     expect(cases[0].id).toBe(older.id);
-    expect(await prisma.detection.count({ where: { tenantId: tenant.id, fleetCaseId: null } })).toBe(0);
+    expect(await db.$count(detections, and(eq(detections.tenantId, tenant.id), isNull(detections.fleetCaseId)))).toBe(0);
   });
 
   it("joins nothing for one agent, and nothing across tenants", async () => {
@@ -223,7 +232,7 @@ describe("GET /api/cron/join-fleet-cases", () => {
     const body = await (await GET(cronRequest())).json();
 
     expect(body.fleetCasesCreated).toBe(0);
-    expect(await prisma.fleetCase.count()).toBe(0);
+    expect(await db.$count(fleetCases)).toBe(0);
   });
 
   it("joins nothing on a hash that is on more agents than the cap", async () => {
@@ -236,7 +245,7 @@ describe("GET /api/cron/join-fleet-cases", () => {
     const body = await (await GET(cronRequest())).json();
 
     expect(body.fleetCasesCreated).toBe(0);
-    expect(await prisma.fleetCase.count()).toBe(0);
+    expect(await db.$count(fleetCases)).toBe(0);
   });
 
   it("does not join on a generic account, or on a different hash", async () => {
@@ -250,7 +259,7 @@ describe("GET /api/cron/join-fleet-cases", () => {
 
     await GET(cronRequest());
 
-    expect(await prisma.fleetCase.count()).toBe(0);
+    expect(await db.$count(fleetCases)).toBe(0);
   });
 
   describe("a Linux logon (an auth event)", () => {
@@ -263,10 +272,10 @@ describe("GET /api/cron/join-fleet-cases", () => {
 
       await GET(cronRequest());
 
-      const cases = await prisma.fleetCase.findMany({ where: { tenantId: tenant.id }, include: { entities: true } });
+      const cases = await fleetCasesWithEntities(tenant.id);
       expect(cases).toHaveLength(1);
-      expect(cases[0].entities.map((e) => [e.kind, e.key])).toEqual([["identity", "mallory"]]);
-      expect(await prisma.detection.count({ where: { fleetCaseId: cases[0].id } })).toBe(2);
+      expect(cases[0].fleetCaseEntities.map((e) => [e.kind, e.key])).toEqual([["identity", "mallory"]]);
+      expect(await db.$count(detections, eq(detections.fleetCaseId, cases[0].id))).toBe(2);
     });
 
     it.each([
@@ -282,7 +291,7 @@ describe("GET /api/cron/join-fleet-cases", () => {
 
       await GET(cronRequest());
 
-      expect(await prisma.fleetCase.count()).toBe(0);
+      expect(await db.$count(fleetCases)).toBe(0);
     });
 
     it("does not join on a generic account, or on a failed logon beside a successful one", async () => {
@@ -296,7 +305,7 @@ describe("GET /api/cron/join-fleet-cases", () => {
 
       await GET(cronRequest());
 
-      expect(await prisma.fleetCase.count()).toBe(0);
+      expect(await db.$count(fleetCases)).toBe(0);
     });
   });
 
@@ -319,6 +328,6 @@ describe("GET /api/cron/join-fleet-cases", () => {
     expect(res.status).toBe(207);
     expect(body.tenantsFailed).toBe(1);
     expect(body.fleetCasesCreated).toBe(1);
-    expect(await prisma.fleetCase.count()).toBe(1);
+    expect(await db.$count(fleetCases)).toBe(1);
   });
 });
