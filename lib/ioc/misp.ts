@@ -44,13 +44,17 @@ export interface MispFeedInput extends Omit<FeedInput, "text" | "defaultKind"> {
   json: string;
 }
 
-const KIND_OF: Record<string, IocKind> = {
-  sha256: "sha256",
-  "ip-src": "ip",
-  "ip-dst": "ip",
-  domain: "domain",
-  hostname: "domain",
-};
+/**
+ * The MISP attribute types the engine matches, and the kind each is. A `Map`, not an object
+ * literal: an attribute typed `constructor` must not find Object.prototype's.
+ */
+const KIND_OF = new Map<string, IocKind>([
+  ["sha256", "sha256"],
+  ["ip-src", "ip"],
+  ["ip-dst", "ip"],
+  ["domain", "domain"],
+  ["hostname", "domain"],
+]);
 
 /** MISP serialises booleans as `true`/`false` or as `"1"`/`"0"`, depending on the endpoint. */
 function truthy(value: unknown): boolean {
@@ -97,7 +101,7 @@ function attributeLine(line: number, { attribute, inDeletedObject }: ReadAttribu
   }
   const { type, value } = attribute;
   if (inDeletedObject || truthy(attribute.deleted)) return refusedLine(line, "deleted", value);
-  const kind: IocKind | undefined = KIND_OF[type];
+  const kind = KIND_OF.get(type);
   if (kind === undefined) return refusedLine(line, "unknown_kind", `${type}: ${value}`);
   if (!truthy(attribute.to_ids)) return refusedLine(line, "not_for_detection", value);
   return { line, text: `${kind}:${value.trim()}` };

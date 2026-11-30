@@ -127,12 +127,20 @@ async function requestCompletion(config: LlmConfig, graph: EvidenceGraph): Promi
 
 /** The first choice's message content, the only part of the completion that is read. */
 async function readMessageContent(response: Response): Promise<string> {
-  const body: unknown = await response.json();
-  const content = firstMessageContent(body);
+  const content = firstMessageContent(await readCompletionBody(response));
   if (typeof content !== "string") {
     throw new NarrativeGenerationError("LLM response missing message content");
   }
   return content;
+}
+
+/** The completion body; a body that is not JSON (a proxy's HTML error page, say) is the LLM's failure. */
+async function readCompletionBody(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    throw new NarrativeGenerationError("LLM response body is not valid JSON");
+  }
 }
 
 /** `body?.choices?.[0]?.message?.content`, on a body of unknown shape. */

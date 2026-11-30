@@ -4,6 +4,7 @@ import { requireTenantAdmin } from "@/lib/access/admin-auth";
 import { z } from "zod";
 import { finalizeCorpus, type FinalizeCorpusOutcome } from "@/lib/ingest/corpus";
 import { invalidRequest } from "@/lib/http/handler";
+import { readJsonBody } from "@/lib/http/json-body";
 
 const FinalizeSchema = z.object({
   version: z.number().int().min(1),
@@ -23,7 +24,9 @@ export async function POST(req: NextRequest) {
     if ("response" in authed) return authed.response;
     const { tenantId, userId } = authed;
 
-    const validation = FinalizeSchema.safeParse(await req.json());
+    const read = await readJsonBody(req);
+    if ("response" in read) return read.response;
+    const validation = FinalizeSchema.safeParse(read.body);
     if (!validation.success) return invalidRequest(validation.error);
     const { version: versionNumber } = validation.data;
 

@@ -146,6 +146,14 @@ describe("generateNarrative", () => {
     );
   });
 
+  it("reports a response body that is not JSON as a NarrativeGenerationError, not a raw SyntaxError", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("<html>Bad gateway</html>", { status: 200 })));
+
+    const failure = generateNarrative(graph);
+    await expect(failure).rejects.toBeInstanceOf(NarrativeGenerationError);
+    await expect(failure).rejects.toThrow("LLM response body is not valid JSON");
+  });
+
   it("names the model, provider and prompt version it used, from the environment", async () => {
     vi.stubEnv("LLM_MODEL", "m1");
     vi.stubEnv("LLM_PROVIDER_LABEL", "p1");

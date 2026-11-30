@@ -3,6 +3,7 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { requirePlatformOperator } from "@/lib/access/platform-operator";
 import { provisionTenant } from "@/lib/access/tenant-provisioning";
+import { readJsonBody } from "@/lib/http/json-body";
 
 const CreateTenantSchema = z.object({
   name: z.string().min(1).max(200),
@@ -29,13 +30,9 @@ export async function POST(req: NextRequest) {
     if ("response" in authed) return authed.response;
     const { userId } = authed;
 
-    let body: unknown;
-    try {
-      body = await req.json();
-    } catch {
-      return NextResponse.json({ error: "Request body is not valid JSON" }, { status: 400 });
-    }
-    const validation = CreateTenantSchema.safeParse(body);
+    const read = await readJsonBody(req);
+    if ("response" in read) return read.response;
+    const validation = CreateTenantSchema.safeParse(read.body);
     if (!validation.success) {
       return NextResponse.json(
         { error: "Invalid request", details: validation.error.errors },

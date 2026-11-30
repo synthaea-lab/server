@@ -18,18 +18,17 @@ export type ChannelCreation =
 
 /**
  * Writes a tenant's new channel unless it already has `CHANNELS_PER_TENANT`. The cap is checked
- * and the channel written under one advisory lock per tenant: two admins adding the fifth and the
- * sixth at once cannot both pass the count.
+ * and the channel written under one advisory lock per tenant, held until `tx` ends: two admins
+ * adding the fifth and the sixth at once cannot both pass the count. The caller owns `tx`, so the
+ * channel's audit row commits with it.
  */
-export function createChannelUnderCap(
-  db: PrismaClient,
+export async function createChannelUnderCap(
+  tx: Prisma.TransactionClient,
   channel: Prisma.NotificationChannelUncheckedCreateInput
 ): Promise<ChannelCreation> {
-  return db.$transaction(async (tx) => {
-    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`notify-channels:${channel.tenantId}`}))`);
-    if ((await tx.notificationChannel.count({ where: { tenantId: channel.tenantId } })) >= CHANNELS_PER_TENANT) {
-      return { outcome: "capReached" };
-    }
-    return { outcome: "created", channel: await tx.notificationChannel.create({ data: channel }) };
-  });
+  await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`notify-channels:${channel.tenantId}`}))`);
+  if ((await tx.notificationChannel.count({ where: { tenantId: channel.tenantId } })) >= CHANNELS_PER_TENANT) {
+    return { outcome: "capReached" };
+  }
+  return { outcome: "created", channel: await tx.notificationChannel.create({ data: channel }) };
 }

@@ -90,7 +90,9 @@ with that in mind:
 - **`4xx`** means the request will never succeed as sent (malformed, oversized, not enrolled).
   An agent does not retry it, so the server answers `4xx` only for faults of the request itself,
   and cuts agent-controlled text rather than refusing it wherever a process on the host could
-  choose that text (see [Detections](#detections)).
+  choose that text (see [Detections](#detections)). A body that is not JSON is such a fault:
+  resending the same bytes cannot help, so it is a `400` (for most routes through
+  [`readJsonBody`](../lib/http/json-body.ts)), never a `5xx` the agent would retry forever.
 - **`5xx`** means "try again". Work that is not essential to the upload (prevalence counters,
   `last_seen`, ingest statistics) is best effort and never turns an accepted upload into a `5xx`,
   which would make the agent resend data the server already has.

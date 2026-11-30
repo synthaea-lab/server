@@ -137,14 +137,14 @@ describe("POST /api/corpus/submit", () => {
     expect(await prisma.corpusVersion.count()).toBe(0);
   });
 
-  it("answers a malformed JSON body with 500 (current behavior, see SV-005)", async () => {
+  it("answers a malformed JSON body with 400, not 500 (SV-005)", async () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "e-json");
 
     const res = await submitReq("e-json", "{not json");
 
-    expect(res.status).toBe(500);
-    expect(await res.json()).toEqual({ error: "Internal server error" });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "Request body is not valid JSON" });
   });
 
   it("creates the version on first submit and stores every sample with its provenance", async () => {
@@ -321,7 +321,7 @@ describe("POST /api/corpus/finalize", () => {
     expect(body.details[0].path).toEqual(["version"]);
   });
 
-  it("answers a malformed JSON body with 500 (current behavior, see SV-005)", async () => {
+  it("answers a malformed JSON body with 400, not 500 (SV-005)", async () => {
     const { tenantId, userId } = await tenantWithMember("admin");
     vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -333,8 +333,8 @@ describe("POST /api/corpus/finalize", () => {
       })
     );
 
-    expect(res.status).toBe(500);
-    expect(await res.json()).toEqual({ error: "Internal server error" });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "Request body is not valid JSON" });
   });
 
   it("answers 404 for a version the tenant does not have, including another tenant's", async () => {

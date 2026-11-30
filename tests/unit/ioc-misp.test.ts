@@ -87,6 +87,16 @@ describe("buildFeedFromMisp", () => {
     expect(r.rejected.map((x) => x.reason)).toEqual(["unknown_kind", "unknown_kind", "unknown_kind"]);
   });
 
+  it("refuses a type named like an Object.prototype member as unknown_kind, with the attribute's own text", () => {
+    const r = build(event([attr("constructor", "203.0.113.9"), attr("__proto__", "203.0.113.9"), attr("toString", "203.0.113.9")]));
+    expect(r.text).toBe("");
+    expect(r.rejected.map((x) => [x.reason, x.value])).toEqual([
+      ["unknown_kind", "constructor: 203.0.113.9"],
+      ["unknown_kind", "__proto__: 203.0.113.9"],
+      ["unknown_kind", "toString: 203.0.113.9"],
+    ]);
+  });
+
   it("applies the device rules and the public-suffix gate to the values", () => {
     const r = build(event([attr("ip-src", "10.0.0.0/8"), attr("ip-src", "127.0.0.1"), attr("domain", "co.uk"), attr("sha256", "abc")]));
     expect(r.rejected.map((x) => x.reason)).toEqual(["bad_address", "unusable_address", "public_suffix", "bad_hash"]);

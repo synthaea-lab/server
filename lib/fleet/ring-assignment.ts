@@ -1,4 +1,4 @@
-import type { Agent, PrismaClient } from "@prisma/client";
+import type { Agent, Prisma, PrismaClient } from "@prisma/client";
 import { recordAudit } from "@/lib/audit";
 import type { Ring } from "@/lib/content/rings";
 
@@ -9,16 +9,20 @@ export type RingAssignmentOutcome =
   | { outcome: "notFound" };
 
 /**
- * Moves one of the tenant's agents to `ring` and audits the move. Another tenant's agent is
- * `notFound`, as an unknown id is.
+ * Moves one of the tenant's agents to `ring` and audits the move, in one transaction: the move
+ * never lands without its audit row. Another tenant's agent is `notFound`, as an unknown id is.
  */
-export async function assignAgentRing(db: PrismaClient, assignment: RingAssignment): Promise<RingAssignmentOutcome> {
+export function assignAgentRing(db: PrismaClient, assignment: RingAssignment): Promise<RingAssignmentOutcome> {
+  return db.$transaction((tx) => moveAgent(tx, assignment));
+}
+
+async function moveAgent(tx: Prisma.TransactionClient, assignment: RingAssignment): Promise<RingAssignmentOutcome> {
   const { tenantId, userId, agentId, ring } = assignment;
-  const agent = await db.agent.findFirst({ where: { id: agentId, tenantId } });
+  const agent = await tx.agent.findFirst({ where: { id: agentId, tenantId } });
   if (!agent) return { outcome: "notFound" };
 
-  const updated = await db.agent.update({ where: { id: agentId }, data: { ring } });
-  await recordAudit(db, {
+  const updated = await tx.agent.update({ where: { id: agentId }, data: { ring } });
+  await recordAudit(tx, {
     tenantId,
     userId,
     action: "agent.ring.assignment",

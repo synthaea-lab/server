@@ -135,7 +135,7 @@ export function ruleSlug(name: string): string {
 }
 
 /** What the engine will decide for the selection this exporter writes: the same case-insensitive rules. */
-function fires(selection: { endswith: string; contains?: string }, event: { image: string; cmdline: string }): boolean {
+function fires(selection: Selection, event: { image: string; cmdline: string }): boolean {
   return (
     event.image.toLowerCase().endsWith(selection.endswith.toLowerCase()) &&
     (selection.contains === undefined || contains(event.cmdline, selection.contains))
@@ -148,7 +148,7 @@ function mostFrequent(values: string[], tiebreak: (a: string, b: string) => numb
   return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || tiebreak(a[0], b[0]))[0]?.[0];
 }
 
-type Selection = { endswith: string; contains?: string };
+export type Selection = { endswith: string; contains?: string };
 type Negative = { image: string; cmdline: string; note: string };
 /** A negative sample, and what it adds to the to-do list or the problems. */
 type NegativeDraft = { negative: Negative; todo?: string; problem?: string };
@@ -160,9 +160,16 @@ type DraftParts = {
   technique: string | undefined;
   level: string | undefined;
   imageName: string;
-  selection: Selection;
+  /** None when the sample image has no file name to match on: the draft is then refused. */
+  selection: Selection | undefined;
   negative: NegativeDraft;
 };
+
+/** The parts of a draft that can be written: everything the rule needs is there. */
+type CompleteDraft = DraftParts & { technique: string; level: string; selection: Selection };
+
+const isComplete = (parts: DraftParts): parts is CompleteDraft =>
+  parts.technique !== undefined && parts.level !== undefined && parts.selection !== undefined;
 
 const NO_EXEC_PROBLEM =
   "None of the detections this hunt matched is a process start (an exec event with an image and a command line), and a Sigma draft can only be built from one. Run the hunt again, or narrow it to detections that carry an exec event.";
@@ -193,23 +200,30 @@ export function draftRuleFromHunt(
   const sample = text ? execs.find((e) => contains(e.cmdline, text)) : execs[0];
   if (!sample) return { ok: false, problems: [textNotInAnyCommandLine(text, execs.length)] };
 
-  const { name: imageName, separator } = basename(sample.image);
+  const imageName = basename(sample.image).name;
   const parts: DraftParts = {
     hunt,
     sample,
     technique: draftTechnique(hunt.query.techniques, detections),
     level: draftLevel(hunt.query.severities, detections),
     imageName,
-    selection: { endswith: `${separator}${imageName}`, ...(text ? { contains: text } : {}) },
+    selection: draftSelection(sample.image, text),
     negative: draftNegative(request.negative, sample, text, imageName),
   };
   const problems = draftProblems(parts);
-  if (problems.length > 0 || !parts.technique || !parts.level) return { ok: false, problems };
-  return {
-    ok: true,
-    files: draftFiles(parts, parts.technique, parts.level, request.platform),
-    todo: draftTodo(parts),
-  };
+  if (problems.length > 0 || !isComplete(parts)) return { ok: false, problems };
+  return { ok: true, files: draftFiles(parts, request.platform), todo: draftTodo(parts) };
+}
+
+/**
+ * The selection the rule fires on: the sample image's file name with the separator before it,
+ * and the hunt's text in the command line when it has one. None for an image with no file name
+ * (`/`, `C:\Windows\`): a selection on the bare separator would match nearly every start.
+ */
+export function draftSelection(image: string, text: string | undefined): Selection | undefined {
+  const { name, separator } = basename(image);
+  if (name === "") return undefined;
+  return { endswith: `${separator}${name}`, ...(text ? { contains: text } : {}) };
 }
 
 function textNotInAnyCommandLine(text: string | undefined, execCount: number): string {
@@ -264,11 +278,12 @@ function draftProblems(parts: DraftParts): string[] {
   const problems = [
     ...(parts.technique ? [] : [NO_TECHNIQUE_PROBLEM]),
     ...(parts.level ? [] : [NO_SEVERITY_PROBLEM]),
-    ...(parts.imageName === "" ? [`The sample image “${parts.sample.image}” has no file name to match on.`] : []),
+    ...(parts.selection ? [] : [`The sample image “${parts.sample.image}” has no file name to match on.`]),
     ...(parts.negative.problem ? [parts.negative.problem] : []),
     ...unsafeScalarProblems(parts),
   ];
-  return problems.length > 0 ? problems : engineVerdictProblems(parts.selection, parts.sample, parts.negative.negative);
+  if (problems.length > 0 || !parts.selection) return problems;
+  return engineVerdictProblems(parts.selection, parts.sample, parts.negative.negative);
 }
 
 /** What the YAML and JSON cannot carry safely. */
@@ -298,7 +313,7 @@ function engineVerdictProblems(selection: Selection, sample: Exec, negative: Neg
   return problems;
 }
 
-function draftTodo({ selection, negative }: DraftParts): string[] {
+function draftTodo({ selection, negative }: CompleteDraft): string[] {
   return [
     ...(selection.contains === undefined ? [NO_TEXT_SELECTION_TODO] : []),
     ...(negative.todo ? [negative.todo] : []),
@@ -306,10 +321,10 @@ function draftTodo({ selection, negative }: DraftParts): string[] {
   ];
 }
 
-function draftFiles(parts: DraftParts, technique: string, level: string, platform: Platform): DraftFile[] {
+function draftFiles(parts: CompleteDraft, platform: Platform): DraftFile[] {
   const base = `rules/sigma/${platform}/${ruleSlug(parts.hunt.name)}`;
   return [
-    { path: `${base}.yml`, content: ruleYaml(parts, technique, level) },
+    { path: `${base}.yml`, content: ruleYaml(parts) },
     { path: `${base}.samples.json`, content: samplesJson(parts.sample, parts.negative.negative) },
   ];
 }
@@ -321,8 +336,8 @@ function ruleDescription({ hunt, imageName }: DraftParts): string {
     : `Graduated from a saved hunt; review before merging. Matches ${imageName} starts${text ? ` whose command line contains ${text}` : ""}.`;
 }
 
-function ruleYaml(parts: DraftParts, technique: string, level: string): string {
-  const { hunt, selection } = parts;
+function ruleYaml(parts: CompleteDraft): string {
+  const { hunt, selection, technique, level } = parts;
   return [
     `# DRAFT graduated from hunt ${hunt.id} (query version ${hunt.version}). A person reviews it; it enters the normal PR and CI path.`,
     `title: ${quote(hunt.name)}`,

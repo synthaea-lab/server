@@ -87,6 +87,16 @@ describe("buildFeedFromCsv", () => {
     expect(result.rejected).toEqual([{ line: 2, reason: "unknown_kind", value: "md5" }]);
   });
 
+  it("refuses a kind named like an Object.prototype member as unknown_kind, with the cell's own text", () => {
+    const result = build(`indicator,type\n203.0.113.9,constructor\n203.0.113.9,__proto__\n203.0.113.9,toString\n`);
+    expect(result.text).toBe("");
+    expect(result.rejected).toEqual([
+      { line: 2, reason: "unknown_kind", value: "constructor" },
+      { line: 3, reason: "unknown_kind", value: "__proto__" },
+      { line: 4, reason: "unknown_kind", value: "toString" },
+    ]);
+  });
+
   it("counts a short or long row as bad_csv without dropping the others", () => {
     const result = build(`indicator,type\n203.0.113.9\n198.51.100.1,ip,extra\n192.0.2.1,ip\n`);
     expect(result.text).toBe("ip:192.0.2.1\n");
