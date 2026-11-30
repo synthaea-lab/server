@@ -1,4 +1,4 @@
-import { timeFraction } from "@/lib/cases/story";
+import { laneLabels, timeFraction } from "@/lib/cases/story";
 import { severityTone } from "@/lib/ui/tone";
 import { formatTime } from "@/lib/ui/time";
 import { TONE_FILL } from "./svg";
@@ -10,6 +10,8 @@ const LANE_HEIGHT = 44;
 const LEFT = 140;
 const RIGHT = 56;
 const TOP = 8;
+/** The narrowest space a label needs, in viewBox units: closer dots share one label. */
+const LABEL_GAP = 70;
 
 /**
  * Detections on one time axis, a lane per host: the order things happened in, and for a fleet case
@@ -35,17 +37,7 @@ export function Timeline({ points, laneLabel }: { points: TimelinePoint[]; laneL
                 {laneLabel(lane).slice(0, 18)}
               </text>
               <line x1={LEFT} x2={WIDTH - RIGHT} y1={laneY} y2={laneY} className="stroke-line" strokeWidth={1} />
-              {points
-                .filter((p) => p.lane === lane)
-                .map((p, i) => (
-                  <a key={p.id} href={`#detection-${p.id}`}>
-                    <title>{`${formatTime(p.at)} · ${p.label} (${p.severity})`}</title>
-                    <circle cx={xOf(p.at)} cy={laneY} r={5} className={`${TONE_FILL[severityTone(p.severity)]} stroke-canvas`} strokeWidth={2} />
-                    <text x={xOf(p.at)} y={i % 2 === 0 ? laneY - 10 : laneY + 18} textAnchor="middle" className="fill-fg-subtle font-mono text-[10px]">
-                      {p.label}
-                    </text>
-                  </a>
-                ))}
+              <LaneDots points={points.filter((p) => p.lane === lane)} laneY={laneY} xOf={xOf} />
             </g>
           );
         })}
@@ -57,5 +49,33 @@ export function Timeline({ points, laneLabel }: { points: TimelinePoint[]; laneL
         </text>
       </svg>
     </figure>
+  );
+}
+
+/**
+ * One lane's dots, oldest first, and its labels: a run of dots too close to label apart gets
+ * one label, "T1059.004 +3", above or below in turn. Every dot keeps its full tooltip.
+ */
+function LaneDots({ points, laneY, xOf }: { points: TimelinePoint[]; laneY: number; xOf: (at: Date) => number }) {
+  const ordered = [...points].sort((a, b) => a.at.getTime() - b.at.getTime());
+  const labels = laneLabels(ordered.map((p) => xOf(p.at)), LABEL_GAP);
+  return (
+    <>
+      {ordered.map((p) => (
+        <a key={p.id} href={`#detection-${p.id}`}>
+          <title>{`${formatTime(p.at)} · ${p.label} (${p.severity})`}</title>
+          <circle cx={xOf(p.at)} cy={laneY} r={5} className={`${TONE_FILL[severityTone(p.severity)]} stroke-canvas`} strokeWidth={2} />
+        </a>
+      ))}
+      {labels.map((label, i) => {
+        const point = ordered[label.index];
+        return (
+          <text key={point.id} x={xOf(point.at)} y={i % 2 === 0 ? laneY - 10 : laneY + 18} textAnchor="middle" className="fill-fg-subtle font-mono text-[10px]">
+            {point.label}
+            {label.more > 0 && ` +${label.more}`}
+          </text>
+        );
+      })}
+    </>
   );
 }
