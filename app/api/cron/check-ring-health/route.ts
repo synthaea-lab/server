@@ -3,6 +3,7 @@ import { analystMarkedFalsePositive } from "@/lib/cases/detection-verdict";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
 import { prisma } from "@/lib/prisma";
 import { CANARY_RINGS } from "@/lib/content/rings";
+import { recordAudit } from "@/lib/audit";
 import {
   MAX_DETECTION_RATE_DROP,
   MAX_FALSE_POSITIVE_RATE_INCREASE,
@@ -176,8 +177,11 @@ function haltCaseDescription(
 type RingComparison = { canary: RingMetrics; baseline: RingMetrics };
 
 /**
- * Halts the ring's latest active release, opens a SOC case and audits it. Returns false, doing
- * nothing, when the ring has no active release.
+ * Halts the ring's latest active release, opens a SOC case and audits it, in one transaction:
+ * the halt never lands without its case and its audit row. Returns false, doing nothing, when the
+ * ring has no active release, or when it stopped being active since it was read: an admin's halt
+ * or rollback in between (overlapping runs of this cron are already kept apart by the per-tenant
+ * lock). The update is conditional on the release still being active, so no second case opens.
  */
 async function haltActiveRelease(
   tenant: { id: string; name: string },
@@ -191,25 +195,27 @@ async function haltActiveRelease(
   });
   if (!release) return false;
 
-  await prisma.contentRelease.update({ where: { id: release.id }, data: { status: "halted" } });
-  await prisma.case.create({
-    data: {
-      tenantId: tenant.id,
-      title: `Auto-halt: ${ring} deployment regression`,
-      description: haltCaseDescription(release.releaseVersion, ring, metrics, reason),
-      severity: "high",
-      status: "open",
-    },
-  });
-  await prisma.auditLog.create({
-    data: {
+  const halted = await prisma.$transaction(async (tx) => {
+    const { count } = await tx.contentRelease.updateMany({ where: { id: release.id, status: "active" }, data: { status: "halted" } });
+    if (count === 0) return false;
+    await tx.case.create({
+      data: {
+        tenantId: tenant.id,
+        title: `Auto-halt: ${ring} deployment regression`,
+        description: haltCaseDescription(release.releaseVersion, ring, metrics, reason),
+        severity: "high",
+        status: "open",
+      },
+    });
+    await recordAudit(tx, {
       tenantId: tenant.id,
       userId: "system",
       action: "content.release.auto_halt",
       resource: `content_releases/${release.id}`,
       details: { ring, releaseVersion: release.releaseVersion, reason, metrics },
-    },
+    });
+    return true;
   });
-  console.log(`Auto-halted: tenant=${tenant.name}, ring=${ring}, reason=${reason}`);
-  return true;
+  if (halted) console.log(`Auto-halted: tenant=${tenant.name}, ring=${ring}, reason=${reason}`);
+  return halted;
 }
