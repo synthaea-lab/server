@@ -1,34 +1,34 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { eq, sql } from "drizzle-orm";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { eq, ilike, sql } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { db } from "@/lib/db";
-import { agentHealth, cases, commonSetSnapshots, tenants } from "@/lib/db/schema";
+import { agentHealth, auditLogs, cases, commonSetSnapshots, tenants } from "@/lib/db/schema";
 import { recordAudit } from "@/lib/audit";
 import { limitTransactionTime, takeTransactionLock, tryTransactionLock } from "@/lib/db/locks";
 import { containsPattern, isForeignKeyViolation, isStatementTimeout, isUniqueViolation } from "@/lib/db/errors";
-import { ilike } from "drizzle-orm";
 
 /**
- * The Drizzle client keeps what Prisma did in its client, on the same database: a module moved
- * from one to the other must read and write the same rows (lib/db/schema.ts says what was made
- * explicit). Each test writes with one client and reads with the other.
+ * What the schema makes explicit (lib/db/schema.ts): uuid ids, `updated_at`, `bigint` counters,
+ * `bytea` as a `Buffer`; and what the lib/db helpers promise their callers: audit rows inside the
+ * caller's transaction, advisory locks, transaction time limits, the refusals read from the
+ * SQLSTATE, and `containsPattern`.
  */
-describe("the Drizzle client and Prisma agree on the rows", () => {
+describe("the Drizzle client: generated values, types, transactions and the lib/db helpers", () => {
   beforeEach(async () => {
     await cleanDatabase();
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
-  it("gives a new row a uuid, as Prisma's @default(uuid()) did", async () => {
+  it("gives a new row a uuid", async () => {
     const [row] = await db.insert(tenants).values({ name: "Drizzle tenant" }).returning();
     expect(row.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-    expect((await prisma.tenant.findUniqueOrThrow({ where: { id: row.id } })).name).toBe("Drizzle tenant");
+    const stored = await db.query.tenants.findFirst({ where: eq(tenants.id, row.id) });
+    expect(stored?.name).toBe("Drizzle tenant");
   });
 
-  it("stamps updated_at on insert and on every update, as Prisma's @updatedAt did", async () => {
+  it("stamps updated_at on insert and on every update", async () => {
     const tenant = await createTestTenant();
     const [created] = await db.insert(cases).values({ tenantId: tenant.id, title: "t", severity: "low", status: "open" }).returning();
     expect(created.updatedAt).toBeInstanceOf(Date);
@@ -41,18 +41,16 @@ describe("the Drizzle client and Prisma agree on the rows", () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
     const big = BigInt("9007199254740993");
-    await prisma.agentHealth.create({
-      data: {
-        agentId: agent.id,
-        tenantId: tenant.id,
-        beaconAt: new Date(),
-        receivedAt: new Date(),
-        agentVersion: "0.1.0",
-        spoolBytes: big,
-        spoolDropped: BigInt(0),
-        enrichDropped: BigInt(0),
-        sensors: [],
-      },
+    await db.insert(agentHealth).values({
+      agentId: agent.id,
+      tenantId: tenant.id,
+      beaconAt: new Date(),
+      receivedAt: new Date(),
+      agentVersion: "0.1.0",
+      spoolBytes: big,
+      spoolDropped: BigInt(0),
+      enrichDropped: BigInt(0),
+      sensors: [],
     });
     const row = await db.query.agentHealth.findFirst({ where: eq(agentHealth.agentId, agent.id) });
     expect(row?.spoolBytes).toBe(big);
@@ -73,15 +71,14 @@ describe("the Drizzle client and Prisma agree on the rows", () => {
       manifest: {},
       artifact: bytes,
     });
-    const viaPrisma = await prisma.commonSetSnapshot.findFirstOrThrow({ where: { tenantId: tenant.id } });
-    expect(Buffer.from(viaPrisma.artifact).equals(bytes)).toBe(true);
-    const viaDrizzle = await db.query.commonSetSnapshots.findFirst({ where: eq(commonSetSnapshots.tenantId, tenant.id) });
-    expect(viaDrizzle?.artifact.equals(bytes)).toBe(true);
+    const stored = await db.query.commonSetSnapshots.findFirst({ where: eq(commonSetSnapshots.tenantId, tenant.id) });
+    expect(stored?.artifact).toBeInstanceOf(Buffer);
+    expect(stored?.artifact.equals(bytes)).toBe(true);
   });
 
   it("writes an audit row inside a Drizzle transaction, and rolls it back with the change", async () => {
     const tenant = await createTestTenant();
-    await prisma.auditLog.deleteMany();
+    await db.delete(auditLogs);
     await expect(
       db.transaction(async (tx) => {
         await tx.update(tenants).set({ name: "renamed" }).where(eq(tenants.id, tenant.id));
@@ -89,8 +86,10 @@ describe("the Drizzle client and Prisma agree on the rows", () => {
         throw new Error("abort");
       })
     ).rejects.toThrow("abort");
-    expect(await prisma.auditLog.count()).toBe(0);
-    expect((await prisma.tenant.findUniqueOrThrow({ where: { id: tenant.id } })).name).not.toBe("renamed");
+    expect(await db.$count(auditLogs)).toBe(0);
+    const stored = await db.query.tenants.findFirst({ where: eq(tenants.id, tenant.id) });
+    expect(stored).toBeDefined();
+    expect(stored?.name).not.toBe("renamed");
   });
 
   it("takes a transaction lock once, and bounds a transaction's statements", async () => {
@@ -111,7 +110,7 @@ describe("the Drizzle client and Prisma agree on the rows", () => {
     expect(isStatementTimeout(failure)).toBe(true);
 
     // Idle between two statements past the limit (the server busy elsewhere, a lock held): the
-    // database ends the transaction, as Prisma's whole-transaction timeout did.
+    // database ends the whole transaction.
     const idle = await db
       .transaction(async (tx) => {
         await limitTransactionTime(tx, 100);
