@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { PrismaClient } from "@prisma/client";
+import type { Executor } from "@/lib/db";
+import { notificationChannels } from "@/lib/db/schema";
 import { sealSecret, sealUrl } from "@/lib/notify/secret";
 
 export const NOTIFY_KEY = "k1:" + "11".repeat(32);
@@ -7,7 +8,7 @@ export const NOTIFY_ENV = { NOTIFY_SECRET_KEY: NOTIFY_KEY };
 
 /** A channel as the create route would write it: the URL and the secret sealed, the host in clear. */
 export async function makeChannel(
-  prisma: PrismaClient,
+  db: Executor,
   tenantId: string,
   over: Record<string, unknown> & { url?: string; secret?: string } = {}
 ) {
@@ -15,8 +16,9 @@ export async function makeChannel(
   const id = randomUUID();
   const sealedSecret = sealSecret(secret, id, NOTIFY_ENV)!;
   const sealedUrl = sealUrl(url, id, NOTIFY_ENV)!;
-  return prisma.notificationChannel.create({
-    data: {
+  const [channel] = await db
+    .insert(notificationChannels)
+    .values({
       id,
       tenantId,
       host: new URL(url).host,
@@ -27,6 +29,7 @@ export async function makeChannel(
       events: ["host.degraded", "host.silent", "host.recovered", "hunt.new_matches"],
       createdBy: "u",
       ...rest,
-    },
-  });
+    })
+    .returning();
+  return channel;
 }
