@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestCase, createTestTenant, prisma } from "../helpers/db";
+import { cleanDatabase, createTestCase, createTestTenant } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
 import { GET as listCases } from "@/app/api/cases/route";
 
@@ -19,7 +19,6 @@ describe("GET /api/cases (real database)", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("returns only the caller's tenant's cases", async () => {

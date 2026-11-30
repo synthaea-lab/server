@@ -1,5 +1,6 @@
-import { beforeEach, afterAll, describe, expect, it } from "vitest";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { beforeEach, describe, expect, it } from "vitest";
+import { asc, eq } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import {
   getPrevalenceBatch,
   MAX_LOOKUPS,
@@ -8,6 +9,7 @@ import {
   recordObservations,
 } from "@/lib/prevalence/prevalence";
 import { db } from "@/lib/db";
+import { prevalenceSightings } from "@/lib/db/schema";
 
 const day = (d: number) => new Date(Date.UTC(2026, 8, d));
 const domain = (n: number) => ({ kind: "domain" as const, key: `d${n}.example` });
@@ -19,9 +21,6 @@ async function seed(tenantId: string, agentId: string, n: number, at: Date) {
 describe("prevalence batch lookup and pruning (real database)", () => {
   beforeEach(async () => {
     await cleanDatabase();
-  });
-  afterAll(async () => {
-    await prisma.$disconnect();
   });
 
   it("looks several keys up at once and only within the tenant", async () => {
@@ -54,7 +53,7 @@ describe("prevalence batch lookup and pruning (real database)", () => {
     const r = await prunePrevalence(db, { olderThan: day(10), maxRowsPerTenant: 1000 });
 
     expect(r).toEqual({ expired: 1, overCap: 0 });
-    const left = await prisma.prevalenceSighting.findMany({ where: { tenantId: t.id } });
+    const left = await db.query.prevalenceSightings.findMany({ where: eq(prevalenceSightings.tenantId, t.id) });
     expect(left.map((s) => s.key)).toEqual(["d2.example"]);
   });
 
@@ -71,12 +70,12 @@ describe("prevalence batch lookup and pruning (real database)", () => {
     const r = await prunePrevalence(db, { olderThan: day(1), maxRowsPerTenant: 4 });
 
     expect(r.overCap).toBe(2);
-    const kept = await prisma.prevalenceSighting.findMany({
-      where: { tenantId: big.id },
-      orderBy: { key: "asc" },
+    const kept = await db.query.prevalenceSightings.findMany({
+      where: eq(prevalenceSightings.tenantId, big.id),
+      orderBy: asc(prevalenceSightings.key),
     });
     expect(kept.map((s) => s.key)).toEqual(["d2.example", "d3.example", "d4.example", "d5.example"]);
-    expect(await prisma.prevalenceSighting.count({ where: { tenantId: small.id } })).toBe(3);
+    expect(await db.$count(prevalenceSightings, eq(prevalenceSightings.tenantId, small.id))).toBe(3);
   });
 
   it("sums the events across the hosts of a key", async () => {
@@ -114,6 +113,6 @@ describe("prevalence batch lookup and pruning (real database)", () => {
     await seed(t.id, a.id, 4, day(5));
 
     expect(await prunePrevalence(db, { olderThan: day(1), maxRowsPerTenant: 4 })).toEqual({ expired: 0, overCap: 0 });
-    expect(await prisma.prevalenceSighting.count({ where: { tenantId: t.id } })).toBe(4);
+    expect(await db.$count(prevalenceSightings, eq(prevalenceSightings.tenantId, t.id))).toBe(4);
   });
 });

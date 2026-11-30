@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestMember, createTestTenant, prisma } from "../helpers/db";
+import { and, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { agents, auditLogs } from "@/lib/db/schema";
+import { cleanDatabase, createTestAgent, createTestMember, createTestTenant } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
 import { POST as assignRing } from "@/app/api/agents/[agentId]/ring/route";
 import { GET as ringAgents } from "@/app/api/rings/[ring]/agents/route";
@@ -24,6 +27,18 @@ const getRingAgents = (tenantId: string, ring: string, query = "") =>
     { params: { ring } }
   );
 
+async function storedAgent(id: string) {
+  const agent = await db.query.agents.findFirst({ where: eq(agents.id, id) });
+  if (!agent) throw new Error(`agent ${id} is not stored`);
+  return agent;
+}
+
+async function ringAssignmentAudit() {
+  const audit = await db.query.auditLogs.findFirst({ where: eq(auditLogs.action, "agent.ring.assignment") });
+  if (!audit) throw new Error("no ring assignment was audited");
+  return audit;
+}
+
 async function enrollmentIdsIn(tenantId: string, ring: string, query = "") {
   const res = await getRingAgents(tenantId, ring, query);
   expect(res.status).toBe(200);
@@ -37,7 +52,6 @@ describe("Canary rings (real database)", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   describe("POST /api/agents/[agentId]/ring", () => {
@@ -51,7 +65,7 @@ describe("Canary rings (real database)", () => {
       expect(await res.json()).toMatchObject({ status: "ok", previousRing: "prod" });
       expect(await enrollmentIdsIn(admin.tenantId, "canary_0")).toEqual(["agent-1"]);
       expect(
-        await prisma.auditLog.count({ where: { tenantId: admin.tenantId, action: "agent.ring.assignment" } })
+        await db.$count(auditLogs, and(eq(auditLogs.tenantId, admin.tenantId), eq(auditLogs.action, "agent.ring.assignment")))
       ).toBe(1);
     });
 
@@ -62,7 +76,7 @@ describe("Canary rings (real database)", () => {
       const body = await (await assign(admin, agent.id, "canary_1")).json();
 
       expect(body.agent).toMatchObject({ id: agent.id, ring: "canary_1" });
-      const audit = await prisma.auditLog.findFirstOrThrow({ where: { action: "agent.ring.assignment" } });
+      const audit = await ringAssignmentAudit();
       expect(audit).toMatchObject({ tenantId: admin.tenantId, userId: admin.userId, resource: `agents/${agent.id}` });
       expect(audit.details).toEqual({
         agentId: agent.id,
@@ -80,8 +94,8 @@ describe("Canary rings (real database)", () => {
       const res = await assign(admin, agent.id, "prod");
 
       expect(res.status).toBe(200);
-      expect(await prisma.agent.findUniqueOrThrow({ where: { id: agent.id } })).toMatchObject({ ring: "prod" });
-      const audit = await prisma.auditLog.findFirstOrThrow({ where: { action: "agent.ring.assignment" } });
+      expect(await storedAgent(agent.id)).toMatchObject({ ring: "prod" });
+      const audit = await ringAssignmentAudit();
       expect(audit).toMatchObject({ tenantId: admin.tenantId, userId: admin.userId });
     });
 
@@ -93,7 +107,7 @@ describe("Canary rings (real database)", () => {
 
       expect(res.status).toBe(400);
       expect((await res.json()).error).toBe("Invalid request");
-      expect((await prisma.agent.findUniqueOrThrow({ where: { id: agent.id } })).ring).toBe("prod");
+      expect((await storedAgent(agent.id)).ring).toBe("prod");
     });
 
     it("answers 404 for another tenant's agent and leaves it in its ring", async () => {
@@ -104,7 +118,7 @@ describe("Canary rings (real database)", () => {
       const res = await assign(admin, theirs.id, "canary_0");
 
       expect(res.status).toBe(404);
-      expect((await prisma.agent.findUniqueOrThrow({ where: { id: theirs.id } })).ring).toBe("prod");
+      expect((await storedAgent(theirs.id)).ring).toBe("prod");
     });
   });
 

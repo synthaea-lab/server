@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { db } from "@/lib/db";
+import { cases } from "@/lib/db/schema";
 import { loadLakeBacklog } from "@/lib/lake/backlog";
 import { LAKE_BACKLOG_CASE_TITLE, hasActiveLakeBacklogCase } from "@/lib/lake/backlog-case";
 import { enqueueLakeBatch } from "@/lib/lake/writer";
@@ -43,7 +44,7 @@ describe("hasActiveLakeBacklogCase", () => {
   beforeEach(cleanDatabase);
 
   const openCase = (tenantId: string, status: string, title = LAKE_BACKLOG_CASE_TITLE) =>
-    prisma.case.create({ data: { tenantId, title, severity: "high", status } });
+    db.insert(cases).values({ tenantId, title, severity: "high", status });
 
   it("counts an open or investigating lake-backlog case of that tenant", async () => {
     const open = await createTestTenant();

@@ -6,9 +6,11 @@ import {
   createTestAgent,
   createTestCase,
   createTestDetection,
-  prisma,
 } from "../helpers/db";
+import { and, eq } from "drizzle-orm";
 import { createTenantHeaders } from "../helpers/http";
+import { db } from "@/lib/db";
+import { auditLogs, caseNarratives } from "@/lib/db/schema";
 
 const { generateNarrative } = vi.hoisted(() => ({ generateNarrative: vi.fn() }));
 
@@ -35,7 +37,6 @@ describe("POST /api/cases/[id]/narrative/regenerate", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("creates a CaseNarrative row citing only detectionIds present on the case", async () => {
@@ -61,7 +62,7 @@ describe("POST /api/cases/[id]/narrative/regenerate", () => {
       { detectionId: detection.id, claim: "suspicious process" },
     ]);
 
-    const stored = await prisma.caseNarrative.findFirst({ where: { caseId: case_.id } });
+    const stored = await db.query.caseNarratives.findFirst({ where: eq(caseNarratives.caseId, case_.id) });
     expect(stored?.generatedBy).toBe("user:analyst-1");
   });
 
@@ -81,8 +82,8 @@ describe("POST /api/cases/[id]/narrative/regenerate", () => {
 
     await POST(request(tenant.id), { params: { id: case_.id } });
 
-    const auditLog = await prisma.auditLog.findFirst({
-      where: { tenantId: tenant.id, action: "case.narrative.generate" },
+    const auditLog = await db.query.auditLogs.findFirst({
+      where: and(eq(auditLogs.tenantId, tenant.id), eq(auditLogs.action, "case.narrative.generate")),
     });
     expect(auditLog?.resource).toBe(`cases/${case_.id}`);
     expect(auditLog?.userId).toBe("analyst-1");
@@ -111,7 +112,7 @@ describe("POST /api/cases/[id]/narrative/regenerate", () => {
     const res = await POST(request(tenant.id), { params: { id: case_.id } });
 
     expect(res.status).toBe(502);
-    const stored = await prisma.caseNarrative.findFirst({ where: { caseId: case_.id } });
-    expect(stored).toBeNull();
+    const stored = await db.query.caseNarratives.findFirst({ where: eq(caseNarratives.caseId, case_.id) });
+    expect(stored).toBeUndefined();
   });
 });

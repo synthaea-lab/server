@@ -1,36 +1,61 @@
 import { randomUUID } from "crypto";
-import { Prisma, PrismaClient } from "@prisma/client";
 import { provisionTenant } from "@/lib/access/tenant-provisioning";
 import { db } from "@/lib/db";
-
-const prisma = new PrismaClient();
+import {
+  agentHealth,
+  agents,
+  auditLogs,
+  authInvitation,
+  authOrganization,
+  authUser,
+  authVerification,
+  binaryReleases,
+  caseNarratives,
+  cases,
+  contentReleases,
+  corpusSamples,
+  corpusVersions,
+  decoyTokens,
+  detections,
+  fleetCases,
+  huntRuns,
+  hunts,
+  tenants,
+} from "@/lib/db/schema";
 
 /**
- * Cleans the test database by deleting all records.
- * Respects foreign key constraints by deleting in correct order.
+ * The tables cleared between tests, children before their parents so no foreign key refuses a
+ * delete. The tables not listed cascade from one that is: a tenant's or an agent's rows, and a
+ * user's sessions, accounts and memberships (console authentication, #810).
+ */
+const TABLES_IN_DELETE_ORDER = [
+  huntRuns,
+  hunts,
+  auditLogs,
+  caseNarratives,
+  cases,
+  detections,
+  fleetCases,
+  corpusSamples,
+  corpusVersions,
+  contentReleases,
+  binaryReleases,
+  agentHealth,
+  decoyTokens,
+  agents,
+  tenants,
+  authVerification,
+  authInvitation,
+  authUser,
+  authOrganization,
+];
+
+/**
+ * Deletes every row of the test database. Not in a transaction: tests spy on `db.transaction`,
+ * and clearing the database must not depend on what they make it do.
  */
 export async function cleanDatabase() {
-  // Delete in order respecting foreign keys
-  await prisma.huntRun.deleteMany();
-  await prisma.hunt.deleteMany();
-  await prisma.auditLog.deleteMany();
-  await prisma.caseNarrative.deleteMany();
-  await prisma.case.deleteMany();
-  await prisma.detection.deleteMany();
-  await prisma.fleetCase.deleteMany();
-  await prisma.corpusSample.deleteMany();
-  await prisma.corpusVersion.deleteMany();
-  await prisma.contentRelease.deleteMany();
-  await prisma.binaryRelease.deleteMany();
-  await prisma.agentHealth.deleteMany();
-  await prisma.decoyToken.deleteMany();
-  await prisma.agent.deleteMany();
-  await prisma.tenant.deleteMany();
-  // Console authentication (#810): users cascade to sessions, accounts and memberships.
-  await prisma.verification.deleteMany();
-  await prisma.invitation.deleteMany();
-  await prisma.user.deleteMany();
-  await prisma.organization.deleteMany();
+  for (const table of TABLES_IN_DELETE_ORDER) await db.delete(table);
 }
 
 /**
@@ -60,8 +85,9 @@ export async function createTestAgent(
     lastSeen: Date;
   }>
 ) {
-  return prisma.agent.create({
-    data: {
+  const [agent] = await db
+    .insert(agents)
+    .values({
       tenantId,
       // A random suffix, not `Date.now()`: `enrollment_id` is unique, and two agents
       // created back to back share a millisecond on a fast runner (a flaky
@@ -71,8 +97,9 @@ export async function createTestAgent(
       version: overrides?.version || "0.1.0",
       ring: overrides?.ring || "prod",
       lastSeen: overrides?.lastSeen || new Date(),
-    },
-  });
+    })
+    .returning();
+  return agent;
 }
 
 /**
@@ -90,18 +117,20 @@ export async function createTestDetection(
     meta: Record<string, unknown>;
   }>
 ) {
-  return prisma.detection.create({
-    data: {
+  const [detection] = await db
+    .insert(detections)
+    .values({
       tenantId,
       agentId,
       caseId: overrides?.caseId,
       timestamp: overrides?.timestamp || new Date(),
       technique: overrides?.technique || "T1059.001",
       severity: overrides?.severity || "high",
-      event: (overrides?.event || { test: "data" }) as Prisma.InputJsonValue,
-      meta: (overrides?.meta || { test: "meta" }) as Prisma.InputJsonValue,
-    },
-  });
+      event: overrides?.event || { test: "data" },
+      meta: overrides?.meta || { test: "meta" },
+    })
+    .returning();
+  return detection;
 }
 
 /**
@@ -117,8 +146,9 @@ export async function createTestCaseNarrative(
     generatedBy: string;
   }>
 ) {
-  return prisma.caseNarrative.create({
-    data: {
+  const [caseNarrative] = await db
+    .insert(caseNarratives)
+    .values({
       tenantId,
       caseId,
       narrative: overrides?.narrative || "Test narrative.",
@@ -128,8 +158,9 @@ export async function createTestCaseNarrative(
       promptVersion: 1,
       generatedBy: overrides?.generatedBy || "system:test",
       generatedAt: overrides?.generatedAt || new Date(),
-    },
-  });
+    })
+    .returning();
+  return caseNarrative;
 }
 
 /**
@@ -143,18 +174,18 @@ export async function createTestCase(
     status: string;
   }>
 ) {
-  return prisma.case.create({
-    data: {
+  const [testCase] = await db
+    .insert(cases)
+    .values({
       tenantId,
       title: overrides?.title || "Test Case",
       description: "Test case description",
       severity: overrides?.severity || "high",
       status: overrides?.status || "open",
-    },
-  });
+    })
+    .returning();
+  return testCase;
 }
-
-export { prisma };
 
 /**
  * Creates a user and a tenant it is a member of with `role`: the identity a console session
@@ -162,9 +193,10 @@ export { prisma };
  * `requireTenantAdmin` checks.
  */
 export async function createTestMember(role = "owner") {
-  const user = await prisma.user.create({
-    data: { id: randomUUID(), email: `${randomUUID()}@example.com`, name: "Test User" },
-  });
+  const [user] = await db
+    .insert(authUser)
+    .values({ id: randomUUID(), email: `${randomUUID()}@example.com`, name: "Test User" })
+    .returning();
   const tenant = await createTestTenant(undefined, { userId: user.id, role });
   return { tenantId: tenant.id, userId: user.id };
 }

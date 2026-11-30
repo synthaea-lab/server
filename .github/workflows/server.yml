@@ -82,9 +82,6 @@ jobs:
           cache-dependency-path: server/package-lock.json
       - name: install
         run: npm ci
-      - name: prisma client
-        run: npx prisma generate
-      # After `prisma generate`: both read the generated client's types.
       - name: type check
         run: npm run typecheck
       - name: lint
@@ -169,7 +166,5 @@ jobs:
           cache-dependency-path: server/package-lock.json
       - name: install
         run: npm ci
-      - name: prisma client
-        run: npx prisma generate
       - name: unit tests
         run: npx vitest run tests/unit

@@ -1,7 +1,9 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { db } from "@/lib/db";
+import { detections } from "@/lib/db/schema";
 import { loadDetectionFeed, type FeedFilter } from "@/lib/detections/feed";
-import { cleanDatabase, createTestAgent, createTestCase, createTestDetection, createTestTenant, prisma } from "../helpers/db";
+import { cleanDatabase, createTestAgent, createTestCase, createTestDetection, createTestTenant } from "../helpers/db";
 
 const everything: FeedFilter = { severity: null, ungrouped: false, after: null };
 const at = (minute: number) => new Date(Date.UTC(2026, 10, 1, 12, minute));
@@ -12,7 +14,6 @@ describe("loadDetectionFeed (real database)", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("lists the tenant's detections newest first with their host, never another tenant's", async () => {
@@ -74,7 +75,7 @@ describe("loadDetectionFeed (real database)", () => {
     const first = await loadDetectionFeed(db, tenant.id, ungrouped, 1);
     expect(first.rows.map((row) => row.id)).toEqual([rows[0].id]);
     // Grouped into a case between two page loads: it no longer matches the ungrouped view.
-    await prisma.detection.update({ where: { id: rows[0].id }, data: { caseId: case_.id } });
+    await db.update(detections).set({ caseId: case_.id }).where(eq(detections.id, rows[0].id));
     const second = await loadDetectionFeed(db, tenant.id, first.older ?? everything, 1);
 
     expect(second.rows.map((row) => row.id)).toEqual([rows[1].id]);

@@ -21,7 +21,7 @@ export function parsePositiveInteger(raw: string | null): number | undefined {
 
 /**
  * The `limit` query parameter as a row count for `take`: `fallback` when it is absent or not a
- * whole number (so `?limit=abc` cannot reach Prisma as `NaN`), otherwise clamped to
+ * whole number (so `?limit=abc` cannot reach a query as `NaN`), otherwise clamped to
  * `[min, max]` (so a negative count cannot flip the query's order).
  */
 export function parseLimit(searchParams: URLSearchParams, { fallback, max, min = 1 }: LimitBounds): number {

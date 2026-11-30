@@ -1,6 +1,9 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestCase, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { agents } from "@/lib/db/schema";
+import { cleanDatabase, createTestAgent, createTestCase, createTestTenant } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
 import { GET } from "@/app/api/console/jump/route";
 
@@ -15,13 +18,12 @@ describe("GET /api/console/jump (the command bar)", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("finds a tenant's host and case by a part of their name, whatever the case", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
-    await prisma.agent.update({ where: { id: agent.id }, data: { hostname: "FIN-WS-114" } });
+    await db.update(agents).set({ hostname: "FIN-WS-114" }).where(eq(agents.id, agent.id));
     const case_ = await createTestCase(tenant.id, { title: "Credential dumping on fin-ws-114" });
 
     const { status, body } = await jump(tenant.id, "fin-ws");

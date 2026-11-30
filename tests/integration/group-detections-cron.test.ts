@@ -5,19 +5,50 @@ import {
   createTestTenant,
   createTestAgent,
   createTestDetection,
-  prisma,
 } from "../helpers/db";
 import { GROUPING_BATCH_SIZE } from "@/lib/cases/grouping";
 import { GET } from "@/app/api/cron/group-detections/route";
-// The route runs on Drizzle's `db`, not on the Prisma client `../helpers/db` constructs for test
-// setup and assertions (review, Jihair54: spying on the wrong client meant the mock below was
-// never actually hit).
+// The mocks below spy on `db`, the client the route runs on (review, Jihair54: spying on the
+// wrong client meant the mock was never actually hit).
 import { db } from "@/lib/db";
+import { and, asc, eq, isNotNull, isNull } from "drizzle-orm";
+import * as schema from "@/lib/db/schema";
 
 function cronRequest() {
   return new NextRequest("http://localhost/api/cron/group-detections", {
     headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` },
   });
+}
+
+const casesOf = (tenantId: string) => db.select().from(schema.cases).where(eq(schema.cases.tenantId, tenantId));
+
+/** The tenant's cases with their detections, oldest case first. */
+const casesWithDetections = (tenantId: string) =>
+  db.query.cases.findMany({ where: eq(schema.cases.tenantId, tenantId), with: { detections: true }, orderBy: asc(schema.cases.createdAt) });
+
+const detectionsOf = (tenantId: string) => db.select().from(schema.detections).where(eq(schema.detections.tenantId, tenantId));
+
+const ungroupedCount = (tenantId: string) => db.$count(schema.detections, and(eq(schema.detections.tenantId, tenantId), isNull(schema.detections.caseId)));
+
+const groupedCount = (tenantId: string) => db.$count(schema.detections, and(eq(schema.detections.tenantId, tenantId), isNotNull(schema.detections.caseId)));
+
+async function setCaseStatus(tenantId: string, status: string) {
+  await db.update(schema.cases).set({ status }).where(eq(schema.cases.tenantId, tenantId));
+}
+
+/** Inserts `total` ungrouped T1059.001 detections, one a second from `t0`. */
+async function insertDetections(tenantId: string, agentId: string, total: number, t0: Date) {
+  await db.insert(schema.detections).values(
+    Array.from({ length: total }, (_, i) => ({
+      tenantId,
+      agentId,
+      technique: "T1059.001",
+      severity: "high",
+      timestamp: new Date(t0.getTime() + i * 1000),
+      event: { test: "data" },
+      meta: { test: "meta" },
+    }))
+  );
 }
 
 describe("GET /api/cron/group-detections", () => {
@@ -31,7 +62,6 @@ describe("GET /api/cron/group-detections", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("attaches related detections from the same agent to one case", async () => {
@@ -53,9 +83,9 @@ describe("GET /api/cron/group-detections", () => {
     expect(body.casesCreated).toBe(1);
     expect(body.detectionsGrouped).toBe(2);
 
-    const cases = await prisma.case.findMany({ where: { tenantId: tenant.id } });
+    const cases = await casesOf(tenant.id);
     expect(cases).toHaveLength(1);
-    const grouped = await prisma.detection.findMany({ where: { tenantId: tenant.id } });
+    const grouped = await detectionsOf(tenant.id);
     expect(grouped.every((d) => d.caseId === cases[0].id)).toBe(true);
   });
 
@@ -98,9 +128,9 @@ describe("GET /api/cron/group-detections", () => {
       const body = await (await GET(cronRequest())).json();
 
       expect(body.casesCreated).toBe(0);
-      const cases = await prisma.case.findMany({ where: { tenantId: tenant.id } });
+      const cases = await casesOf(tenant.id);
       expect(cases).toHaveLength(1);
-      const grouped = await prisma.detection.findMany({ where: { tenantId: tenant.id } });
+      const grouped = await detectionsOf(tenant.id);
       expect(grouped.every((d) => d.caseId === cases[0].id)).toBe(true);
     });
   }
@@ -136,7 +166,7 @@ describe("GET /api/cron/group-detections", () => {
 
     await GET(cronRequest());
 
-    const cases = await prisma.case.findMany({ where: { tenantId: tenant.id } });
+    const cases = await casesOf(tenant.id);
     expect(cases[0].severity).toBe("critical");
   });
 
@@ -161,7 +191,7 @@ describe("GET /api/cron/group-detections", () => {
 
     expect(body.casesCreated).toBe(0);
     expect(body.detectionsGrouped).toBe(2);
-    const cases = await prisma.case.findMany({ where: { tenantId: tenant.id }, include: { detections: true } });
+    const cases = await casesWithDetections(tenant.id);
     expect(cases).toHaveLength(1);
     expect(cases[0].severity).toBe("high");
     expect(cases[0].detections).toHaveLength(3);
@@ -173,7 +203,7 @@ describe("GET /api/cron/group-detections", () => {
     const t0 = new Date();
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", severity: "medium", timestamp: t0 });
     await GET(cronRequest());
-    await prisma.case.updateMany({ where: { tenantId: tenant.id }, data: { status: "investigating" } });
+    await setCaseStatus(tenant.id, "investigating");
 
     await createTestDetection(tenant.id, agent.id, {
       technique: "T1059.003",
@@ -183,7 +213,7 @@ describe("GET /api/cron/group-detections", () => {
     const body = await (await GET(cronRequest())).json();
 
     expect(body.casesCreated).toBe(0);
-    const cases = await prisma.case.findMany({ where: { tenantId: tenant.id }, include: { detections: true } });
+    const cases = await casesWithDetections(tenant.id);
     expect(cases).toHaveLength(1);
     expect(cases[0].status).toBe("investigating");
     expect(cases[0].severity).toBe("high");
@@ -204,7 +234,7 @@ describe("GET /api/cron/group-detections", () => {
       timestamp: t0,
     });
     await GET(cronRequest());
-    await prisma.case.updateMany({ where: { tenantId: tenant.id }, data: { status: "investigating" } });
+    await setCaseStatus(tenant.id, "investigating");
 
     await createTestDetection(tenant.id, agent.id, {
       technique: "T1204.002",
@@ -213,7 +243,7 @@ describe("GET /api/cron/group-detections", () => {
     const body = await (await GET(cronRequest())).json();
 
     expect(body.casesCreated).toBe(0);
-    const cases = await prisma.case.findMany({ where: { tenantId: tenant.id }, include: { detections: true } });
+    const cases = await casesWithDetections(tenant.id);
     expect(cases).toHaveLength(1);
     expect(cases[0].status).toBe("investigating");
     expect(cases[0].detections).toHaveLength(2);
@@ -226,7 +256,7 @@ describe("GET /api/cron/group-detections", () => {
       const t0 = new Date();
       await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: t0 });
       await GET(cronRequest());
-      await prisma.case.updateMany({ where: { tenantId: tenant.id }, data: { status: closed } });
+      await setCaseStatus(tenant.id, closed);
 
       await createTestDetection(tenant.id, agent.id, {
         technique: "T1059.003",
@@ -249,7 +279,7 @@ describe("GET /api/cron/group-detections", () => {
 
     await GET(cronRequest());
 
-    const cases = await prisma.case.findMany({ where: { tenantId: tenant.id } });
+    const cases = await casesOf(tenant.id);
     expect(cases).toHaveLength(1);
     expect(cases[0]).toMatchObject({ title: "T1566.001 activity on ws-042", severity: "low", status: "open" });
   });
@@ -277,11 +307,7 @@ describe("GET /api/cron/group-detections", () => {
     // t0, t0+20m join case 1 (both within 30m of t0). t0+40m is 40m from
     // t0 -> starts case 2; t0+60m is 20m from case 2's start -> joins it.
     expect(body.casesCreated).toBe(2);
-    const cases = await prisma.case.findMany({
-      where: { tenantId: tenant.id },
-      include: { detections: true },
-      orderBy: { createdAt: "asc" },
-    });
+    const cases = await casesWithDetections(tenant.id);
     expect(cases).toHaveLength(2);
     expect(cases[0].detections).toHaveLength(2);
     expect(cases[1].detections).toHaveLength(2);
@@ -303,13 +329,13 @@ describe("GET /api/cron/group-detections", () => {
     const [res1, res2] = await Promise.all([GET(cronRequest()), GET(cronRequest())]);
     const [body1, body2] = await Promise.all([res1.json(), res2.json()]);
 
-    const cases = await prisma.case.findMany({ where: { tenantId: tenant.id } });
+    const cases = await casesOf(tenant.id);
     expect(cases).toHaveLength(1);
 
     const totalGrouped = (body1.detectionsGrouped ?? 0) + (body2.detectionsGrouped ?? 0);
     expect(totalGrouped).toBe(2);
 
-    const grouped = await prisma.detection.findMany({ where: { tenantId: tenant.id } });
+    const grouped = await detectionsOf(tenant.id);
     expect(grouped.every((d) => d.caseId === cases[0].id)).toBe(true);
   });
 
@@ -323,7 +349,7 @@ describe("GET /api/cron/group-detections", () => {
     const body = await secondRun.json();
 
     expect(body.detectionsGrouped).toBe(0);
-    const cases = await prisma.case.findMany({ where: { tenantId: tenant.id } });
+    const cases = await casesOf(tenant.id);
     expect(cases).toHaveLength(1);
   });
 
@@ -336,34 +362,22 @@ describe("GET /api/cron/group-detections", () => {
     const agent = await createTestAgent(tenant.id);
     const total = GROUPING_BATCH_SIZE + 50;
     const t0 = new Date();
-    await prisma.detection.createMany({
-      data: Array.from({ length: total }, (_, i) => ({
-        tenantId: tenant.id,
-        agentId: agent.id,
-        technique: "T1059.001",
-        severity: "high",
-        timestamp: new Date(t0.getTime() + i * 1000),
-        event: { test: "data" },
-        meta: { test: "meta" },
-      })),
-    });
+    await insertDetections(tenant.id, agent.id, total, t0);
 
     const first = await (await GET(cronRequest())).json();
     expect(first.detectionsGrouped).toBe(GROUPING_BATCH_SIZE);
     expect(first.moreWorkLikely).toBe(true);
 
-    const stillUngrouped = await prisma.detection.count({
-      where: { tenantId: tenant.id, caseId: null },
-    });
+    const stillUngrouped = await ungroupedCount(tenant.id);
     expect(stillUngrouped).toBe(50);
 
     const second = await (await GET(cronRequest())).json();
     expect(second.detectionsGrouped).toBe(50);
     expect(second.moreWorkLikely).toBe(false);
 
-    const cases = await prisma.case.findMany({ where: { tenantId: tenant.id } });
+    const cases = await casesOf(tenant.id);
     expect(cases).toHaveLength(1);
-    const grouped = await prisma.detection.findMany({ where: { tenantId: tenant.id } });
+    const grouped = await detectionsOf(tenant.id);
     expect(grouped.every((d) => d.caseId === cases[0].id)).toBe(true);
   });
 
@@ -389,29 +403,15 @@ describe("GET /api/cron/group-detections", () => {
       [tenantA, agentA],
       [tenantB, agentB],
     ] as const) {
-      await prisma.detection.createMany({
-        data: Array.from({ length: total }, (_, i) => ({
-          tenantId: tenant.id,
-          agentId: agent.id,
-          technique: "T1059.001",
-          severity: "high",
-          timestamp: new Date(t0.getTime() + i * 1000),
-          event: { test: "data" },
-          meta: { test: "meta" },
-        })),
-      });
+      await insertDetections(tenant.id, agent.id, total, t0);
     }
 
     const first = await (await GET(cronRequest())).json();
     expect(first.detectionsGrouped).toBe(GROUPING_BATCH_SIZE * 2);
     expect(first.moreWorkLikely).toBe(true);
 
-    const ungroupedA = await prisma.detection.count({
-      where: { tenantId: tenantA.id, caseId: null },
-    });
-    const ungroupedB = await prisma.detection.count({
-      where: { tenantId: tenantB.id, caseId: null },
-    });
+    const ungroupedA = await ungroupedCount(tenantA.id);
+    const ungroupedB = await ungroupedCount(tenantB.id);
     expect(ungroupedA).toBe(50);
     expect(ungroupedB).toBe(50);
 
@@ -447,12 +447,8 @@ describe("GET /api/cron/group-detections", () => {
     expect(body.tenantsChecked).toBe(2);
     expect(body.tenantsFailed).toBe(1);
 
-    const groupedA = await prisma.detection.count({
-      where: { tenantId: tenantA.id, caseId: { not: null } },
-    });
-    const groupedB = await prisma.detection.count({
-      where: { tenantId: tenantB.id, caseId: { not: null } },
-    });
+    const groupedA = await groupedCount(tenantA.id);
+    const groupedB = await groupedCount(tenantB.id);
     // Exactly one tenant's detection got grouped: the other tenant's
     // transaction threw and was caught, but the loop still reached and
     // completed the remaining tenant instead of aborting the whole request.
@@ -479,9 +475,7 @@ describe("GET /api/cron/group-detections", () => {
     expect(body.tenantsFailed).toBe(1);
     expect(body.detectionsGrouped).toBe(0);
 
-    const grouped = await prisma.detection.count({
-      where: { tenantId: tenant.id, caseId: { not: null } },
-    });
+    const grouped = await groupedCount(tenant.id);
     expect(grouped).toBe(0);
   });
 

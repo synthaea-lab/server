@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestTenant, createTestAgent, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { agentHealth, agents } from "@/lib/db/schema";
+import { cleanDatabase, createTestTenant, createTestAgent } from "../helpers/db";
 import { createMtlsHeaders, createTenantHeaders } from "../helpers/http";
 import { POST as heartbeat } from "@/app/api/ingest/heartbeat/route";
 import { GET as fleet } from "@/app/api/ops/fleet/route";
@@ -70,7 +73,6 @@ describe("fleet health against a real database (issue #83)", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("keeps the latest beacon per agent, overwriting rather than accumulating", async () => {
@@ -81,7 +83,7 @@ describe("fleet health against a real database (issue #83)", () => {
     await beat("agent-h1", { agent_id: agent.id, beacon: beacon({ spool_dropped: 9 }) });
     await beat("agent-h1", { agent_id: agent.id, beacon: beacon({ spool_dropped: 4 }) });
 
-    expect(await prisma.agentHealth.count({ where: { agentId: agent.id } })).toBe(1);
+    expect(await db.$count(agentHealth, eq(agentHealth.agentId, agent.id))).toBe(1);
     const [row] = await getFleet(tenant.id);
     expect(row.health?.spoolDropped).toBe(4);
     expect(row.status).toBe("healthy");
@@ -171,10 +173,10 @@ describe("fleet health against a real database (issue #83)", () => {
       await beat("agent-l4", { beacon: at(30, { spool_dropped: 1 }) });
       expect((await getFleet(tenant.id))[0].status).toBe("degraded");
 
-      await prisma.agentHealth.update({
-        where: { agentId: agent.id },
-        data: { lossObservedAt: new Date(Date.now() - 11 * 60_000) },
-      });
+      await db
+        .update(agentHealth)
+        .set({ lossObservedAt: new Date(Date.now() - 11 * 60_000) })
+        .where(eq(agentHealth.agentId, agent.id));
 
       expect((await getFleet(tenant.id))[0].status).toBe("healthy");
     });
@@ -210,7 +212,8 @@ describe("fleet health against a real database (issue #83)", () => {
       await beat("agent-l6", { beacon: at(60, { spool_dropped: 50 }) });
       await beat("agent-l6", { beacon: at(0, { spool_dropped: 5 }) }); // delivered late
 
-      const row = await prisma.agentHealth.findUniqueOrThrow({ where: { agentId: agent.id } });
+      const [row] = await db.select().from(agentHealth).where(eq(agentHealth.agentId, agent.id));
+      expect(row).toBeDefined();
       expect(Number(row.spoolDropped)).toBe(50);
       await beat("agent-l6", { beacon: at(90, { spool_dropped: 50 }) });
       expect((await getFleet(tenant.id))[0].status).toBe("healthy"); // no false loss from the late one
@@ -351,9 +354,10 @@ describe("fleet health against a real database (issue #83)", () => {
     expect((await beat("agent-h3")).status).toBe(200);
     expect((await beat("agent-h3", { beacon: { timestamp_ns: "soon" } })).status).toBe(200);
 
-    const after = await prisma.agent.findUniqueOrThrow({ where: { id: agent.id } });
+    const [after] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(after).toBeDefined();
     expect(after.lastSeen.getTime()).toBeGreaterThan(old.getTime());
-    expect(await prisma.agentHealth.count()).toBe(0);
+    expect(await db.$count(agentHealth)).toBe(0);
     expect((await getFleet(tenant.id))[0].status).toBe("no_beacon");
   });
 
@@ -364,17 +368,17 @@ describe("fleet health against a real database (issue #83)", () => {
     await createTestAgent(mine.id, "agent-h5");
     await createTestAgent(other.id, "agent-h6");
 
-    const agents = await getFleet(mine.id);
-    expect(agents).toHaveLength(2);
-    expect(agents[0].id).toBe(silent.id);
-    expect(agents[0].status).toBe("silent");
+    const fleetRows = await getFleet(mine.id);
+    expect(fleetRows).toHaveLength(2);
+    expect(fleetRows[0].id).toBe(silent.id);
+    expect(fleetRows[0].status).toBe("silent");
   });
 
   it("removes an agent's health with the agent", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id, "agent-h7");
     await beat("agent-h7", { beacon: beacon() });
-    await prisma.agent.delete({ where: { id: agent.id } });
-    expect(await prisma.agentHealth.count()).toBe(0);
+    await db.delete(agents).where(eq(agents.id, agent.id));
+    expect(await db.$count(agentHealth)).toBe(0);
   });
 });

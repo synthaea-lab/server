@@ -3,7 +3,7 @@ import { asc, eq } from "drizzle-orm";
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { authAccount, authSession, authUser } from "@/lib/db/schema";
-import { cleanDatabase, createTestTenant, prisma } from "../helpers/db";
+import { cleanDatabase, createTestTenant } from "../helpers/db";
 
 // better-auth runs on the Drizzle adapter (lib/auth.ts). Each step here goes through
 // better-auth's own API against the real database, so a model or field better-auth asks for that
@@ -39,7 +39,6 @@ describe("better-auth on the Drizzle adapter (real database)", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("stores a sign-up as a user and a credential account in the auth tables", async () => {

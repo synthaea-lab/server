@@ -25,7 +25,7 @@ describe("instrumentation.ts", () => {
   });
 
   it("keeps the Node-only modules out of instrumentation.ts itself", () => {
-    expect(entry).not.toMatch(/@\/lib\/(decoy|prisma)|node:crypto/);
+    expect(entry).not.toMatch(/@\/lib\/(decoy|db)|node:crypto/);
   });
 });
 

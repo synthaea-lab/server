@@ -1,15 +1,18 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
 import { findActiveCasesNamingAgents, findActiveSilentCases, silentCaseDescription } from "@/lib/cases/silent-agent-case";
-import { cleanDatabase, createTestTenant, prisma } from "../helpers/db";
+import { cases } from "@/lib/db/schema";
+import { cleanDatabase, createTestTenant } from "../helpers/db";
 
 const lastSeen = new Date("2026-10-19T10:00:00Z");
 const description = (enrollmentId: string) => silentCaseDescription({ enrollmentId, lastSeen });
 
 async function caseOf(tenantId: string, title: string, enrollmentId: string | null, status = "open") {
-  return prisma.case.create({
-    data: { tenantId, title, description: enrollmentId === null ? null : description(enrollmentId), severity: "high", status },
-  });
+  const [created] = await db
+    .insert(cases)
+    .values({ tenantId, title, description: enrollmentId === null ? null : description(enrollmentId), severity: "high", status })
+    .returning();
+  return created;
 }
 
 describe("silent-agent case lookups", () => {
@@ -18,7 +21,6 @@ describe("silent-agent case lookups", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   describe("findActiveCasesNamingAgents (the cron)", () => {

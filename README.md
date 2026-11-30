@@ -93,7 +93,7 @@ in the documentation.
   releases, the security model, the data model, scheduled jobs, configuration, deployment,
   development and testing.
 - [CONTRIBUTING.md](CONTRIBUTING.md): building, testing and submitting changes.
-- Module notes, one per functional area. The code itself lives in `app/`, `lib/` and `prisma/`.
+- Module notes, one per functional area. The code itself lives in `app/`, `lib/` and `drizzle/`.
 
   | Area | Notes |
   | --- | --- |

@@ -14,7 +14,6 @@ databases, and Git. [README-SETUP.md](README-SETUP.md) runs the full stack.
 git clone https://github.com/synthaea-lab/server.git
 cd server
 npm ci
-npx prisma generate
 ```
 
 ## Repository layout
@@ -24,7 +23,7 @@ npx prisma generate
 | `app/` | Next.js App Router: API routes under `app/api/`, console pages under `app/console/` |
 | `lib/` | Server logic, one folder per area (`ingest/`, `cases/`, `hunt/`, `lake/`, …), most of it pure functions the routes call |
 | `components/` | React components of the console |
-| `prisma/schema.prisma` | The database schema |
+| `lib/db/schema.ts`, `drizzle/` | The database schema and its migrations |
 | `middleware.ts` | Session check and tenant context for protected routes |
 | `nginx.conf`, `docker-compose.yml`, `Dockerfile` | The development stack |
 | `tests/` | Unit and integration suites ([tests/README.md](tests/README.md)) |
@@ -62,7 +61,7 @@ repositories, and the helpers.
 - **Agent and console identities stay separate.** Agent routes authenticate with the mTLS
   certificate passed by the proxy (`lib/access/agent-auth.ts`); console routes with a better-auth
   session. The two never mix.
-- **Middleware runs on the Edge runtime.** `middleware.ts` cannot import Prisma or `lib/auth.ts`;
+- **Middleware runs on the Edge runtime.** `middleware.ts` cannot import `lib/db` or `lib/auth.ts`;
   it asks `/api/auth/get-session` over the loopback (`lib/access/session-lookup.ts`), which fails closed.
   Server components and route handlers run on Node and call `auth.api.getSession` with the request
   headers.

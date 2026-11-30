@@ -1,9 +1,12 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
+import { and, eq } from "drizzle-orm";
 import { createHash } from "crypto";
 import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
-import { cleanDatabase, createTestAgent, createTestMember, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
+import { auditLogs, authMember, binaryReleases } from "@/lib/db/schema";
+import { cleanDatabase, createTestAgent, createTestMember } from "../helpers/db";
 
 // Race injection: while `hideNewestRelease` is set, the next read of a ring's newest release finds
 // none, as a read made just before a concurrent publish landed would.
@@ -58,9 +61,10 @@ let sandbox: string;
 let caller: { tenantId: string; userId: string };
 
 /** A binary release row of the caller's tenant pointing at `manifest`. */
-function insertRelease(manifest: Buffer, overrides: Partial<{ tenantId: string; ring: string; releaseVersion: number; status: string }> = {}) {
-  return prisma.binaryRelease.create({
-    data: {
+async function insertRelease(manifest: Buffer, overrides: Partial<{ tenantId: string; ring: string; releaseVersion: number; status: string }> = {}) {
+  const [release] = await db
+    .insert(binaryReleases)
+    .values({
       tenantId: caller.tenantId,
       ring: "canary_0",
       releaseVersion: 2,
@@ -69,8 +73,9 @@ function insertRelease(manifest: Buffer, overrides: Partial<{ tenantId: string; 
       status: "active",
       releasedAt: new Date(),
       ...overrides,
-    },
-  });
+    })
+    .returning();
+  return release;
 }
 
 function store(manifest: Buffer, artifacts: Record<string, Buffer> = { agent: AGENT_BYTES, watchdog: WATCHDOG_BYTES }) {
@@ -82,7 +87,10 @@ function store(manifest: Buffer, artifacts: Record<string, Buffer> = { agent: AG
 
 /** Sets the caller's role in its own tenant. */
 async function callerRole(role: string) {
-  await prisma.member.updateMany({ where: { organizationId: caller.tenantId, userId: caller.userId }, data: { role } });
+  await db
+    .update(authMember)
+    .set({ role })
+    .where(and(eq(authMember.organizationId, caller.tenantId), eq(authMember.userId, caller.userId)));
 }
 
 beforeEach(async () => {
@@ -97,7 +105,7 @@ beforeEach(async () => {
   caller = await createTestMember("owner");
   await createTestAgent(caller.tenantId, ENROLLMENT, { ring: "canary_0" });
   // provisionTenant's own `tenant.create` row is not what these tests count.
-  await prisma.auditLog.deleteMany();
+  await db.delete(auditLogs);
   race.hideNewestRelease = false;
 });
 
@@ -108,7 +116,6 @@ afterEach(() => {
 
 afterAll(async () => {
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 function manifestRequest(headers: Record<string, string> = agentHeaders()) {
@@ -290,7 +297,7 @@ describe("POST /api/release (publish)", () => {
     };
   }
 
-  const releases = () => prisma.binaryRelease.findMany({ where: { tenantId: caller.tenantId } });
+  const releases = () => db.query.binaryReleases.findMany({ where: eq(binaryReleases.tenantId, caller.tenantId) });
 
   it("publishes a release whose manifest and artifacts are all in storage", async () => {
     const manifest = manifestJson();
@@ -298,7 +305,7 @@ describe("POST /api/release (publish)", () => {
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(200);
     expect(await releases()).toHaveLength(1);
-    expect(await prisma.auditLog.count()).toBe(1);
+    expect(await db.$count(auditLogs)).toBe(1);
   });
 
   it("creates the row and its audit entry from the request, and answers with the row", async () => {
@@ -317,7 +324,7 @@ describe("POST /api/release (publish)", () => {
     };
     const [created] = await releases();
     expect(created).toMatchObject(data);
-    const audit = await prisma.auditLog.findMany();
+    const audit = await db.query.auditLogs.findMany();
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({
       tenantId: caller.tenantId,
@@ -353,7 +360,7 @@ describe("POST /api/release (publish)", () => {
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ error: "A release with this version already exists for the ring" });
-    expect(await prisma.auditLog.count()).toBe(0);
+    expect(await db.$count(auditLogs)).toBe(0);
   });
 
   it("names the missing artifact when it refuses to publish", async () => {
@@ -410,7 +417,7 @@ describe("POST /api/release (publish)", () => {
   });
 
   it("refuses a caller with no membership row at all (#837)", async () => {
-    await prisma.member.deleteMany({ where: { organizationId: caller.tenantId } });
+    await db.delete(authMember).where(eq(authMember.organizationId, caller.tenantId));
     const manifest = manifestJson();
     store(manifest);
     expect((await publish(post(publishBody(manifest)))).status).toBe(403);

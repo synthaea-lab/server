@@ -3,7 +3,7 @@ import type { Tx } from "@/lib/db";
 
 /**
  * What a transaction needs that the query builder has no call for: an advisory lock and a time
- * limit. The `sql` fragments the move from Prisma allows outside a query, kept here so every
+ * limit. The only `sql` fragments outside a builder query, kept here so every
  * module takes them the same way.
  *
  * A lock is `(key, hashtext(name))`: `key` is a fixed number of the module that takes it, so two

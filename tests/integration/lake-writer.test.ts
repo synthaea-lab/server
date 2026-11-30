@@ -4,13 +4,15 @@ import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
 import { parquetReadObjects } from "hyparquet";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { createMtlsHeaders } from "../helpers/http";
 import { FsLakeStore } from "@/lib/lake/store";
 import { drainLakeQueue, enqueueLakeBatch } from "@/lib/lake/writer";
 import { POST as ingest } from "@/app/api/v1/ingest/events/route";
 import { GET as writeLake } from "@/app/api/cron/write-lake/route";
 import { db } from "@/lib/db";
+import { agents, lakeBatches, tenants } from "@/lib/db/schema";
 
 const SECRET = "test-proxy-secret";
 const AT = new Date(Date.UTC(2026, 9, 29, 10, 0, 0));
@@ -39,7 +41,6 @@ afterEach(async () => {
 
 afterAll(async () => {
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 async function filesUnder(root: string): Promise<string[]> {
@@ -69,12 +70,12 @@ describe("telemetry lake writer against Postgres", () => {
       })
     );
     expect(res.status).toBe(200);
-    expect(await prisma.lakeBatch.count()).toBe(1);
+    expect(await db.$count(lakeBatches)).toBe(1);
 
     const cron = await writeLake(new NextRequest("http://localhost/api/cron/write-lake", { headers: { Authorization: "Bearer test_cron_secret" } }));
     expect(cron.status).toBe(200);
     expect(await cron.json()).toMatchObject({ batches: 1, events: 3, files: 2, remaining: 0 });
-    expect(await prisma.lakeBatch.count()).toBe(0);
+    expect(await db.$count(lakeBatches)).toBe(0);
 
     const files = await filesUnder(dir);
     expect(files).toHaveLength(2);
@@ -101,11 +102,11 @@ describe("telemetry lake writer against Postgres", () => {
   it("writes nothing for a tenant that keeps nothing, and still empties its queue", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
-    await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 0 } });
+    await db.update(tenants).set({ lakeRetentionDays: 0 }).where(eq(tenants.id, tenant.id));
     await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [exec()], receivedAt: AT });
     expect(await drainLakeQueue(db, new FsLakeStore(dir), { now: AT })).toMatchObject({ events: 0, files: 0, droppedNoRetention: 1, remaining: 0 });
     expect(await filesUnder(dir)).toEqual([]);
-    expect(await prisma.lakeBatch.count()).toBe(0);
+    expect(await db.$count(lakeBatches)).toBe(0);
   });
 
   it("leaves the queue intact when the store fails, and a later drain writes it", async () => {
@@ -113,7 +114,7 @@ describe("telemetry lake writer against Postgres", () => {
     const agent = await createTestAgent(tenant.id);
     await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [exec()], receivedAt: AT });
     await expect(drainLakeQueue(db, { put: async () => { throw new Error("disk full"); } }, { now: AT })).rejects.toThrow("disk full");
-    expect(await prisma.lakeBatch.count()).toBe(1);
+    expect(await db.$count(lakeBatches)).toBe(1);
     expect(await drainLakeQueue(db, new FsLakeStore(dir), { now: AT })).toMatchObject({ batches: 1, files: 1, remaining: 0 });
   });
 
@@ -131,7 +132,7 @@ describe("telemetry lake writer against Postgres", () => {
     let puts = 0;
     const crashing = { put: async (key: string, body: Uint8Array) => (puts++ === 1 ? Promise.reject(new Error("crash")) : real.put(key, body)) };
     await expect(drainLakeQueue(db, crashing, { now: AT })).rejects.toThrow("crash");
-    expect(await prisma.lakeBatch.count()).toBe(2);
+    expect(await db.$count(lakeBatches)).toBe(2);
     expect(await filesUnder(dir)).toHaveLength(1);
 
     // A batch of the same type and day arrives before the retry, so the retry groups differently.
@@ -141,7 +142,7 @@ describe("telemetry lake writer against Postgres", () => {
     const seen: string[] = [];
     for (const file of await filesUnder(dir)) seen.push(...(await rowsOf(file)).map((r) => r.image_path as string));
     expect(seen.sort()).toEqual(["/e/1", "/e/2", "/e/3"]);
-    expect(await prisma.lakeBatch.count()).toBe(0);
+    expect(await db.$count(lakeBatches)).toBe(0);
   });
 
   it("takes at most maxBatches, oldest first, and reports what remains", async () => {
@@ -151,7 +152,7 @@ describe("telemetry lake writer against Postgres", () => {
       await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [exec({ image_path: `/b/${i}` })], receivedAt: new Date(AT.getTime() + i * 1000) });
     }
     expect(await drainLakeQueue(db, new FsLakeStore(dir), { maxBatches: 2, now: AT })).toMatchObject({ batches: 2, events: 2, remaining: 1 });
-    const left = await prisma.lakeBatch.findMany();
+    const left = await db.query.lakeBatches.findMany();
     expect(left).toHaveLength(1);
     expect((left[0].events as { image_path: string }[])[0].image_path).toBe("/b/2");
   });
@@ -168,17 +169,20 @@ describe("telemetry lake writer against Postgres", () => {
     const seen: string[] = [];
     for (const file of await filesUnder(dir)) seen.push(...(await rowsOf(file)).map((r) => r.image_path as string));
     expect(seen.sort()).toEqual(["/p/0", "/p/1", "/p/2", "/p/3", "/p/4", "/p/5"]);
-    expect(await prisma.lakeBatch.count()).toBe(0);
+    expect(await db.$count(lakeBatches)).toBe(0);
   });
 
   it("deletes a tenant's queue with the tenant", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
     await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [exec()], receivedAt: AT });
-    await prisma.tenant.delete({ where: { id: tenant.id } }).catch(async () => {
-      await prisma.agent.deleteMany({ where: { tenantId: tenant.id } });
-      await prisma.tenant.delete({ where: { id: tenant.id } });
-    });
-    expect(await prisma.lakeBatch.count()).toBe(0);
+    await db
+      .delete(tenants)
+      .where(eq(tenants.id, tenant.id))
+      .catch(async () => {
+        await db.delete(agents).where(eq(agents.tenantId, tenant.id));
+        await db.delete(tenants).where(eq(tenants.id, tenant.id));
+      });
+    expect(await db.$count(lakeBatches)).toBe(0);
   });
 });

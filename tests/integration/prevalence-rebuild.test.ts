@@ -2,14 +2,16 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
+import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { createMtlsHeaders } from "../helpers/http";
 import { FsLakeStore } from "@/lib/lake/store";
 import { dayOf, drainLakeQueue } from "@/lib/lake/writer";
 import { compareSightings, isIdentical, rebuildSightings, type AgentSighting } from "@/lib/prevalence/rebuild";
 import { POST } from "@/app/api/v1/ingest/events/route";
 import { db } from "@/lib/db";
+import { prevalenceSightings, tenants } from "@/lib/db/schema";
 
 const SECRET = "test-proxy-secret";
 const DAY = 86_400_000;
@@ -30,7 +32,6 @@ afterEach(async () => {
 });
 afterAll(async () => {
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 function upload(enrollmentId: string, events: unknown[]) {
@@ -54,14 +55,14 @@ const exec = (daysAgo: number, over: Record<string, unknown> = {}) => ({
 
 /** The counters ingest wrote for a tenant, in the shape the rebuild produces. */
 async function tableOf(tenantId: string): Promise<AgentSighting[]> {
-  const rows = await prisma.prevalenceSighting.findMany({ where: { tenantId } });
+  const rows = await db.query.prevalenceSightings.findMany({ where: eq(prevalenceSightings.tenantId, tenantId) });
   return rows.map((r) => ({ agentId: r.agentId, kind: r.kind as AgentSighting["kind"], key: r.key, firstSeen: r.firstSeen, lastSeen: r.lastSeen, count: r.count }));
 }
 const range = () => ({ from: dayOf(new Date(Date.now() - 20 * DAY)), to: dayOf(new Date(Date.now() + DAY)) });
 
 async function seed() {
   const tenant = await createTestTenant();
-  await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 365 } });
+  await db.update(tenants).set({ lakeRetentionDays: 365 }).where(eq(tenants.id, tenant.id));
   const [a, b] = [await createTestAgent(tenant.id), await createTestAgent(tenant.id)];
   // Three uploads from a, two from b, on different days, the same key on both hosts, a Windows path,
   // a domain, an event with no usable time (judged at the upload's own time) and one dated in the future.
@@ -90,7 +91,7 @@ describe("prevalence rebuilt from the lake (real database, real ingest route)", 
   it("keeps tenants apart: the other tenant's counters and lake are neither read nor matched", async () => {
     const { tenant } = await seed();
     const other = await createTestTenant();
-    await prisma.tenant.update({ where: { id: other.id }, data: { lakeRetentionDays: 365 } });
+    await db.update(tenants).set({ lakeRetentionDays: 365 }).where(eq(tenants.id, other.id));
     const o = await createTestAgent(other.id);
     await upload(o.enrollmentId, [exec(1, { image_path: "/tmp/other" })]);
     await drainLakeQueue(db, store);

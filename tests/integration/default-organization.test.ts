@@ -1,19 +1,22 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
-import { cleanDatabase, prisma } from "../helpers/db";
+import { cleanDatabase } from "../helpers/db";
 import { db } from "@/lib/db";
+import { authMember, authOrganization, authUser } from "@/lib/db/schema";
 import { defaultOrganizationId } from "@/lib/access/default-organization";
 
 async function user() {
-  return prisma.user.create({ data: { id: randomUUID(), name: "Ada", email: `${randomUUID()}@example.test` } });
+  const [created] = await db.insert(authUser).values({ id: randomUUID(), name: "Ada", email: `${randomUUID()}@example.test` }).returning();
+  return created;
 }
 
 async function organization(name: string) {
-  return prisma.organization.create({ data: { id: randomUUID(), name, slug: `${name}-${randomUUID()}` } });
+  const [created] = await db.insert(authOrganization).values({ id: randomUUID(), name, slug: `${name}-${randomUUID()}` }).returning();
+  return created;
 }
 
 async function member(userId: string, organizationId: string, createdAt: Date) {
-  return prisma.member.create({ data: { id: randomUUID(), userId, organizationId, role: "member", createdAt } });
+  await db.insert(authMember).values({ id: randomUUID(), userId, organizationId, role: "member", createdAt });
 }
 
 describe("defaultOrganizationId (the organization a new session starts in)", () => {
@@ -22,7 +25,6 @@ describe("defaultOrganizationId (the organization a new session starts in)", () 
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("is the user's first membership, so a sign-in does not land on 'No organization selected'", async () => {

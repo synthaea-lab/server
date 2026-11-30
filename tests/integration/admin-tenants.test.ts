@@ -1,8 +1,11 @@
 import { randomUUID } from "crypto";
 import { NextRequest } from "next/server";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { POST } from "@/app/api/admin/tenants/route";
-import { cleanDatabase, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
+import { auditLogs, authMember, authOrganization, authUser } from "@/lib/db/schema";
+import { cleanDatabase } from "../helpers/db";
 
 // #821: this is the route a human now calls instead of setting `active_organization_id`
 // by hand (`server/README.md`). `x-user-id` is set directly here, the same thing
@@ -37,14 +40,12 @@ describe("POST /api/admin/tenants (real database)", () => {
       process.env.PLATFORM_OPERATOR_USER_IDS = originalAllowList;
     }
   });
-  afterAll(async () => {
-    await prisma.$disconnect();
-  });
 
   it("creates a tenant and its paired organization, with the caller as owner", async () => {
-    const admin = await prisma.user.create({
-      data: { id: randomUUID(), email: "admin@example.com", name: "Admin" },
-    });
+    const [admin] = await db
+      .insert(authUser)
+      .values({ id: randomUUID(), email: "admin@example.com", name: "Admin" })
+      .returning();
     process.env.PLATFORM_OPERATOR_USER_IDS = admin.id;
 
     const res = await POST(request({ name: "Acme" }, admin.id));
@@ -52,22 +53,23 @@ describe("POST /api/admin/tenants (real database)", () => {
     const { tenant } = await res.json();
     expect(tenant.name).toBe("Acme");
 
-    const org = await prisma.organization.findUnique({ where: { id: tenant.id } });
-    expect(org).not.toBeNull();
-    const member = await prisma.member.findFirst({ where: { organizationId: tenant.id } });
+    const org = await db.query.authOrganization.findFirst({ where: eq(authOrganization.id, tenant.id) });
+    expect(org).toBeDefined();
+    const member = await db.query.authMember.findFirst({ where: eq(authMember.organizationId, tenant.id) });
     expect(member?.userId).toBe(admin.id);
   });
 
   it("writes an audit log entry for the new tenant (review of #829)", async () => {
-    const admin = await prisma.user.create({
-      data: { id: randomUUID(), email: "admin2@example.com", name: "Admin" },
-    });
+    const [admin] = await db
+      .insert(authUser)
+      .values({ id: randomUUID(), email: "admin2@example.com", name: "Admin" })
+      .returning();
     process.env.PLATFORM_OPERATOR_USER_IDS = admin.id;
 
     const res = await POST(request({ name: "Acme" }, admin.id));
     const { tenant } = await res.json();
 
-    const entry = await prisma.auditLog.findFirst({ where: { tenantId: tenant.id } });
+    const entry = await db.query.auditLogs.findFirst({ where: eq(auditLogs.tenantId, tenant.id) });
     expect(entry?.action).toBe("tenant.create");
     expect(entry?.userId).toBe(admin.id);
   });
@@ -95,16 +97,16 @@ describe("POST /api/admin/tenants (real database)", () => {
     // owner — self-service organization creation, which lib/auth.ts's
     // allowUserToCreateOrganization: false and the PR's own body both said was not
     // allowed, but this route never checked anything beyond "a session exists".
-    const stranger = await prisma.user.create({
-      data: { id: randomUUID(), email: "stranger@example.com", name: "Stranger" },
-    });
+    const [stranger] = await db
+      .insert(authUser)
+      .values({ id: randomUUID(), email: "stranger@example.com", name: "Stranger" })
+      .returning();
     process.env.PLATFORM_OPERATOR_USER_IDS = "some-other-operator-id";
 
     const res = await POST(request({ name: "Acme" }, stranger.id));
     expect(res.status).toBe(403);
 
-    const tenants = await prisma.tenant.findMany();
-    expect(tenants).toHaveLength(0);
+    expect(await db.query.tenants.findMany()).toHaveLength(0);
   });
 
   it("refuses everyone when the allow-list is unset, not left open (review of #829)", async () => {
@@ -114,9 +116,10 @@ describe("POST /api/admin/tenants (real database)", () => {
   });
 
   it("accepts any id on the comma-separated allow-list, not only the first", async () => {
-    const admin = await prisma.user.create({
-      data: { id: randomUUID(), email: "admin3@example.com", name: "Admin" },
-    });
+    const [admin] = await db
+      .insert(authUser)
+      .values({ id: randomUUID(), email: "admin3@example.com", name: "Admin" })
+      .returning();
     process.env.PLATFORM_OPERATOR_USER_IDS = ` other-id , ${admin.id} ,third-id`;
 
     const res = await POST(request({ name: "Acme" }, admin.id));

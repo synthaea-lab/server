@@ -1,6 +1,9 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { cases, detections } from "@/lib/db/schema";
+import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
 import { GET } from "@/app/api/console/pulse/route";
 
@@ -15,7 +18,6 @@ describe("GET /api/console/pulse (what the live pages poll)", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("stays the same while nothing changes, and moves when a detection arrives or a case changes", async () => {
@@ -28,8 +30,8 @@ describe("GET /api/console/pulse (what the live pages poll)", () => {
     const afterDetection = await pulse(tenant.id);
     expect(afterDetection).not.toBe(quiet);
 
-    const case_ = await prisma.case.create({ data: { tenantId: tenant.id, title: "x", severity: "high", status: "open" } });
-    await prisma.detection.update({ where: { id: detection.id }, data: { caseId: case_.id } });
+    const [case_] = await db.insert(cases).values({ tenantId: tenant.id, title: "x", severity: "high", status: "open" }).returning();
+    await db.update(detections).set({ caseId: case_.id }).where(eq(detections.id, detection.id));
     expect(await pulse(tenant.id)).not.toBe(afterDetection);
   });
 

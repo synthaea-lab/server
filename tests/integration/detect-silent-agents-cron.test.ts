@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestTenant, createTestAgent, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { agents, cases } from "@/lib/db/schema";
+import { cleanDatabase, createTestTenant, createTestAgent } from "../helpers/db";
 import { GET } from "@/app/api/cron/detect-silent-agents/route";
 
 function cronRequest() {
@@ -18,16 +21,13 @@ describe("GET /api/cron/detect-silent-agents", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("opens one case per silent agent, however many times it runs (#901)", async () => {
     const tenant = await createTestTenant();
     // `createTestAgent` gives every agent a host name, which the case title then carries.
     await createTestAgent(tenant.id, "enroll-named", { hostname: "web-01", lastSeen: HOUR_AGO() });
-    await prisma.agent.create({
-      data: { tenantId: tenant.id, enrollmentId: "enroll-unnamed", lastSeen: HOUR_AGO() },
-    });
+    await db.insert(agents).values({ tenantId: tenant.id, enrollmentId: "enroll-unnamed", lastSeen: HOUR_AGO() });
 
     const created: number[] = [];
     for (let run = 0; run < 3; run++) {
@@ -37,7 +37,7 @@ describe("GET /api/cron/detect-silent-agents", () => {
     }
 
     expect(created).toEqual([2, 0, 0]);
-    const titles = (await prisma.case.findMany({ where: { tenantId: tenant.id } }))
+    const titles = (await db.select().from(cases).where(eq(cases.tenantId, tenant.id)))
       .map((c) => c.title)
       .sort();
     expect(titles).toHaveLength(2);
@@ -52,7 +52,7 @@ describe("GET /api/cron/detect-silent-agents", () => {
     const res = await GET(cronRequest());
 
     expect(await res.json()).toMatchObject({ silentAgents: 1, casesCreated: 1 });
-    expect(await prisma.case.count({ where: { tenantId: tenant.id } })).toBe(1);
+    expect(await db.$count(cases, eq(cases.tenantId, tenant.id))).toBe(1);
   });
 
   it("opens a new case once the previous one is resolved", async () => {
@@ -60,11 +60,11 @@ describe("GET /api/cron/detect-silent-agents", () => {
     await createTestAgent(tenant.id, "enroll-named", { hostname: "web-01", lastSeen: HOUR_AGO() });
 
     await GET(cronRequest());
-    await prisma.case.updateMany({ where: { tenantId: tenant.id }, data: { status: "resolved" } });
+    await db.update(cases).set({ status: "resolved" }).where(eq(cases.tenantId, tenant.id));
     const res = await GET(cronRequest());
 
     expect((await res.json()).casesCreated).toBe(1);
-    expect(await prisma.case.count({ where: { tenantId: tenant.id } })).toBe(2);
+    expect(await db.$count(cases, eq(cases.tenantId, tenant.id))).toBe(2);
   });
 
   it("opens no new case while an analyst is investigating the previous one (#83)", async () => {
@@ -72,11 +72,11 @@ describe("GET /api/cron/detect-silent-agents", () => {
     await createTestAgent(tenant.id, "enroll-named", { hostname: "web-01", lastSeen: HOUR_AGO() });
 
     await GET(cronRequest());
-    await prisma.case.updateMany({ where: { tenantId: tenant.id }, data: { status: "investigating" } });
+    await db.update(cases).set({ status: "investigating" }).where(eq(cases.tenantId, tenant.id));
     for (let run = 0; run < 2; run++) {
       expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
     }
-    expect(await prisma.case.count({ where: { tenantId: tenant.id } })).toBe(1);
+    expect(await db.$count(cases, eq(cases.tenantId, tenant.id))).toBe(1);
   });
 
   it("opens a new case once the previous one is closed as a false positive", async () => {
@@ -84,7 +84,7 @@ describe("GET /api/cron/detect-silent-agents", () => {
     await createTestAgent(tenant.id, "enroll-named", { hostname: "web-01", lastSeen: HOUR_AGO() });
 
     await GET(cronRequest());
-    await prisma.case.updateMany({ where: { tenantId: tenant.id }, data: { status: "false_positive" } });
+    await db.update(cases).set({ status: "false_positive" }).where(eq(cases.tenantId, tenant.id));
 
     expect((await (await GET(cronRequest())).json()).casesCreated).toBe(1);
   });
@@ -97,16 +97,16 @@ describe("GET /api/cron/detect-silent-agents", () => {
 
     expect((await (await GET(cronRequest())).json()).casesCreated).toBe(2);
     expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
-    expect(await prisma.case.count({ where: { tenantId: a.id } })).toBe(1);
-    expect(await prisma.case.count({ where: { tenantId: b.id } })).toBe(1);
+    expect(await db.$count(cases, eq(cases.tenantId, a.id))).toBe(1);
+    expect(await db.$count(cases, eq(cases.tenantId, b.id))).toBe(1);
   });
 
   it("opens no case while any open case has the agent id in its title (current behavior)", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id, "enroll-named", { hostname: "web-01", lastSeen: HOUR_AGO() });
-    await prisma.case.create({
-      data: { tenantId: tenant.id, title: `Lateral movement from ${agent.id}`, severity: "low", status: "open" },
-    });
+    await db
+      .insert(cases)
+      .values({ tenantId: tenant.id, title: `Lateral movement from ${agent.id}`, severity: "low", status: "open" });
 
     expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
   });
@@ -117,7 +117,7 @@ describe("GET /api/cron/detect-silent-agents", () => {
     const enr1 = await createTestAgent(tenant.id, "enr-1", { hostname: "web-01", lastSeen: new Date() });
     expect((await (await GET(cronRequest())).json()).casesCreated).toBe(1); // enr-10's
 
-    await prisma.agent.update({ where: { id: enr1.id }, data: { lastSeen: HOUR_AGO() } });
+    await db.update(agents).set({ lastSeen: HOUR_AGO() }).where(eq(agents.id, enr1.id));
     expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
   });
 });

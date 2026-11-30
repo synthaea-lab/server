@@ -3,7 +3,10 @@ import { NextRequest } from "next/server";
 import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
-import { cleanDatabase, createTestMember, prisma } from "../helpers/db";
+import { and, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { auditLogs, authMember, contentReleases } from "@/lib/db/schema";
+import { cleanDatabase, createTestMember } from "../helpers/db";
 import { POST as stageRoute } from "@/app/api/content/ioc-feed/route";
 import { POST as publish } from "@/app/api/content/release/route";
 import { MAX_STAGE_BODY_BYTES } from "@/lib/ioc/stage";
@@ -35,7 +38,7 @@ describe("POST /api/content/ioc-feed, then POST /api/content/release", () => {
     process.chdir(sandbox);
     caller = await createTestMember("owner");
     // provisionTenant's own `tenant.create` row is not what these tests count.
-    await prisma.auditLog.deleteMany();
+    await db.delete(auditLogs);
   });
 
   afterEach(() => {
@@ -54,7 +57,7 @@ describe("POST /api/content/ioc-feed, then POST /api/content/release", () => {
     }
     expect(readFileSync(join(artifacts(), body.entries[0].sha256), "utf8")).toBe(FEED_TEXT);
     expect(readdirSync(artifacts()).filter((f) => f.endsWith(".tmp"))).toEqual([]);
-    const audit = await prisma.auditLog.findMany();
+    const audit = await db.select().from(auditLogs);
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({ tenantId: caller.tenantId, userId: caller.userId, action: "content.ioc_feed.stage" });
   });
@@ -106,7 +109,9 @@ describe("POST /api/content/ioc-feed, then POST /api/content/release", () => {
       })
     );
     expect(res.status).toBe(200);
-    expect(await prisma.contentRelease.count({ where: { tenantId: caller.tenantId, releaseVersion: 1 } })).toBe(1);
+    expect(
+      await db.$count(contentReleases, and(eq(contentReleases.tenantId, caller.tenantId), eq(contentReleases.releaseVersion, 1)))
+    ).toBe(1);
   });
 
   it("refuses a source with no indicator (422) and writes nothing", async () => {
@@ -114,7 +119,7 @@ describe("POST /api/content/ioc-feed, then POST /api/content/release", () => {
     expect(res.status).toBe(422);
     expect((await res.json()).error).toContain("No indicator survived");
     expect(existsSync(artifacts())).toBe(false);
-    expect(await prisma.auditLog.count()).toBe(0);
+    expect(await db.$count(auditLogs)).toBe(0);
   });
 
   it("refuses a body over the cap (413) before parsing it, and one that is not JSON (400)", async () => {
@@ -144,7 +149,10 @@ describe("POST /api/content/ioc-feed, then POST /api/content/release", () => {
   it("refuses a malformed request (400) and a plain member (403) before reading anything", async () => {
     expect((await stageRoute(stageReq({ feed: "lab" }))).status).toBe(400);
     expect((await stageRoute(stageReq({ feed: "lab", source: { format: "xml", text: "" } }))).status).toBe(400);
-    await prisma.member.updateMany({ where: { organizationId: caller.tenantId, userId: caller.userId }, data: { role: "member" } });
+    await db
+      .update(authMember)
+      .set({ role: "member" })
+      .where(and(eq(authMember.organizationId, caller.tenantId), eq(authMember.userId, caller.userId)));
     const res = await stageRoute(stageReq({ feed: "lab", source: { format: "plain", text: PLAIN } }));
     expect(res.status).toBe(403);
     expect(existsSync(artifacts())).toBe(false);
@@ -153,5 +161,4 @@ describe("POST /api/content/ioc-feed, then POST /api/content/release", () => {
 
 afterAll(async () => {
   await cleanDatabase();
-  await prisma.$disconnect();
 });

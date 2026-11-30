@@ -1,5 +1,5 @@
 /**
- * The database schema, for Drizzle (issue: replacing Prisma). Generated with `drizzle-kit pull` from
+ * The database schema. Generated with `drizzle-kit pull` from
  * the schema Prisma created, so every table, column, index and constraint name is the one already
  * in every database; then three things Prisma did in its client were made explicit here:
  *

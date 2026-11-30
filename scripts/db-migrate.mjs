@@ -35,7 +35,7 @@ async function adoptPrismaBuiltDatabase(pool, baseline) {
   }
   if (!current) {
     throw new Error(
-      "This database predates the baseline migration: bring it up to date once with `npx prisma db push`, then run db:migrate again."
+      "This database predates the baseline migration: bring it up to date once with `npx prisma db push` from server commit 9874096 (the last with a Prisma schema), then run db:migrate again."
     );
   }
   await pool.query("create schema if not exists drizzle");

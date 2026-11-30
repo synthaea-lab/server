@@ -1,24 +1,28 @@
-import { describe, it, expect, beforeEach, afterAll } from "vitest";
-import { PrismaClient } from "@prisma/client";
+import { describe, it, expect, beforeEach } from "vitest";
+import { and, asc, eq } from "drizzle-orm";
 import { cleanDatabase, createTestTenant, createTestAgent } from "../helpers/db";
 import { db } from "@/lib/db";
+import { agentHealth, agents, cases as casesTable, notificationStates, notifications } from "@/lib/db/schema";
 import { evaluateHostTransitions } from "@/lib/notify/host-transitions";
 import { deliverDue } from "@/lib/notify/outbox";
 import { GET as silentCron } from "@/app/api/cron/detect-silent-agents/route";
 import { NextRequest } from "next/server";
 import { makeChannel, NOTIFY_ENV } from "../helpers/notify";
 
-const prisma = new PrismaClient();
 const env = { ...NOTIFY_ENV, NOTIFY_CONSOLE_URL: "https://console.example.com/" };
 const T0 = new Date("2026-10-19T10:00:00Z");
 const at = (s: number) => new Date(T0.getTime() + s * 1000);
 const ok = async () => ({ ok: true, statusCode: 204 });
 
 const channel = (tenantId: string, events = ["host.degraded", "host.silent", "host.recovered"], over = {}) =>
-  makeChannel(prisma, tenantId, { events, ...over });
+  makeChannel(db, tenantId, { events, ...over });
 
 const stateOf = async (channelId: string, subject: string) =>
-  (await prisma.notificationState.findUnique({ where: { channelId_subject: { channelId, subject } } }))?.state ?? null;
+  (
+    await db.query.notificationStates.findFirst({
+      where: and(eq(notificationStates.channelId, channelId), eq(notificationStates.subject, subject)),
+    })
+  )?.state ?? null;
 
 async function setHealth(agentId: string, tenantId: string, over: { silentSensor?: boolean; lossObservedAt?: Date | null }) {
   const data = {
@@ -27,9 +31,9 @@ async function setHealth(agentId: string, tenantId: string, over: { silentSensor
     lossObservedAt: over.lossObservedAt ?? null,
     sensors: [{ name: "linux-ebpf", pulse_count: 3, silent: over.silentSensor ?? false }],
   };
-  await prisma.agentHealth.upsert({ where: { agentId }, create: { agentId, ...data }, update: data });
+  await db.insert(agentHealth).values({ agentId, ...data }).onConflictDoUpdate({ target: agentHealth.agentId, set: data });
 }
-const rows = () => prisma.notification.findMany({ orderBy: [{ subject: "asc" }, { seq: "asc" }] });
+const rows = () => db.query.notifications.findMany({ orderBy: [asc(notifications.subject), asc(notifications.seq)] });
 const evalAt = (s: number) => evaluateHostTransitions(db, at(s), env);
 
 describe("host transitions", () => {
@@ -41,11 +45,10 @@ describe("host transitions", () => {
     agentId = (await createTestAgent(tenantId, "enr-1", { hostname: "web-01", lastSeen: at(0) })).id;
     await setHealth(agentId, tenantId, {});
   });
-  afterAll(() => prisma.$disconnect());
 
   it("does nothing, and records nothing, while no channel subscribes", async () => {
     expect((await evalAt(1)).evaluated).toBe(0);
-    expect(await prisma.notificationState.count()).toBe(0);
+    expect(await db.$count(notificationStates)).toBe(0);
   });
 
   it("baselines on first sight: registering a channel does not announce a host already degraded", async () => {
@@ -87,7 +90,7 @@ describe("host transitions", () => {
     await channel(tenantId);
     await evalAt(0);
     await setHealth(agentId, tenantId, { lossObservedAt: at(1) });
-    await prisma.agent.update({ where: { id: agentId }, data: { lastSeen: at(700) } });
+    await db.update(agents).set({ lastSeen: at(700) }).where(eq(agents.id, agentId));
     await evalAt(2);
     expect((await rows()).map((r) => r.event)).toEqual(["host.degraded"]);
     await evalAt(700); // 10 min loss window over, host still beaconing
@@ -99,12 +102,12 @@ describe("host transitions", () => {
     await evalAt(0);
     // Another host's case must not be picked up, and the real cron titles a case by host name.
     const other = await createTestAgent(tenantId, "enr-2", { hostname: "db-02", lastSeen: at(0) });
-    await prisma.agent.update({ where: { id: agentId }, data: { lastSeen: new Date(Date.now() - 10 * 60_000) } });
-    await prisma.agent.update({ where: { id: other.id }, data: { lastSeen: new Date(Date.now() - 10 * 60_000) } });
+    await db.update(agents).set({ lastSeen: new Date(Date.now() - 10 * 60_000) }).where(eq(agents.id, agentId));
+    await db.update(agents).set({ lastSeen: new Date(Date.now() - 10 * 60_000) }).where(eq(agents.id, other.id));
     process.env.CRON_SECRET = "cron-test";
     const res = await silentCron(new NextRequest("http://localhost/api/cron/detect-silent-agents", { headers: { Authorization: "Bearer cron-test" } }));
     expect(res.status).toBe(200);
-    const cases = await prisma.case.findMany({ where: { tenantId } });
+    const cases = await db.query.cases.findMany({ where: eq(casesTable.tenantId, tenantId) });
     expect(cases.map((c) => c.title).sort()).toEqual(["Agent Silent: db-02", "Agent Silent: web-01"]);
     const mine = cases.find((c) => c.title === "Agent Silent: web-01")!;
 
@@ -115,7 +118,7 @@ describe("host transitions", () => {
     expect(ch.id).toBeTruthy();
 
     // And it comes back healthy once it heartbeats again.
-    await prisma.agent.update({ where: { id: agentId }, data: { lastSeen: new Date() } });
+    await db.update(agents).set({ lastSeen: new Date() }).where(eq(agents.id, agentId));
     await evaluateHostTransitions(db, new Date(), env);
     expect((await rows()).filter((x) => x.subject === agentId).map((x) => x.event)).toEqual(["host.silent", "host.recovered"]);
   });
@@ -141,7 +144,7 @@ describe("host transitions", () => {
     await evalAt(4); // degraded again, 3 s after the first was delivered: held
     expect((await rows()).map((x) => x.event)).toEqual(["host.degraded", "host.recovered"]);
     expect(await stateOf(ch.id, agentId)).toBe("healthy");
-    await prisma.agent.update({ where: { id: agentId }, data: { lastSeen: at(1890) } }); // still beaconing
+    await db.update(agents).set({ lastSeen: at(1890) }).where(eq(agents.id, agentId)); // still beaconing
     await evalAt(1900); // cooldown (30 min) over, still degraded: it goes
     expect((await rows()).map((x) => x.event)).toEqual(["host.degraded", "host.recovered", "host.degraded"]);
   });

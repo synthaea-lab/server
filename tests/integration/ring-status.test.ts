@@ -1,21 +1,21 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestTenant, createTestAgent, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
+import { contentReleases } from "@/lib/db/schema";
+import { cleanDatabase, createTestTenant, createTestAgent } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
 import { GET as rings } from "@/app/api/ops/rings/route";
 import { GET as ringHealth } from "@/app/api/rings/[ring]/health/route";
 
 async function release(tenantId: string, ring: string, version: number, status: string) {
-  await prisma.contentRelease.create({
-    data: {
-      tenantId,
-      ring,
-      releaseVersion: version,
-      manifestUrl: `storage://manifests/content-${ring}-v${version}.json`,
-      manifestSha256: "a".repeat(64),
-      status,
-      releasedAt: new Date(),
-    },
+  await db.insert(contentReleases).values({
+    tenantId,
+    ring,
+    releaseVersion: version,
+    manifestUrl: `storage://manifests/content-${ring}-v${version}.json`,
+    manifestSha256: "a".repeat(64),
+    status,
+    releasedAt: new Date(),
   });
 }
 
@@ -37,7 +37,6 @@ describe("ring status against a real database (issue #83)", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("stops serving a halted release and reports it in both ring status endpoints", async () => {

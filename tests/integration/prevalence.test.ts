@@ -1,5 +1,6 @@
-import { beforeEach, afterAll, describe, expect, it } from "vitest";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { beforeEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import {
   aggregateSightings,
   getPrevalence,
@@ -9,15 +10,13 @@ import {
   recordSightings,
 } from "@/lib/prevalence/prevalence";
 import { db } from "@/lib/db";
+import { prevalenceSightings } from "@/lib/db/schema";
 
 const OBS = [{ kind: "sha256" as const, key: "b".repeat(64) }];
 
 describe("prevalence counters (real database)", () => {
   beforeEach(async () => {
     await cleanDatabase();
-  });
-  afterAll(async () => {
-    await prisma.$disconnect();
   });
 
   it("counts distinct hosts, not events", async () => {
@@ -81,7 +80,7 @@ describe("prevalence counters (real database)", () => {
     }));
     await recordSightings(db, tenant.id, a.id, aggregateSightings([{ at, observations }]));
 
-    expect(await prisma.prevalenceSighting.count({ where: { tenantId: tenant.id } })).toBe(1500);
+    expect(await db.$count(prevalenceSightings, eq(prevalenceSightings.tenantId, tenant.id))).toBe(1500);
   });
 
   it("records nothing for an event with no observations", async () => {
@@ -89,7 +88,7 @@ describe("prevalence counters (real database)", () => {
     const a = await createTestAgent(tenant.id);
     await recordObservations(db, tenant.id, a.id, new Date(), []);
 
-    expect(await prisma.prevalenceSighting.count({ where: { tenantId: tenant.id } })).toBe(0);
+    expect(await db.$count(prevalenceSightings, eq(prevalenceSightings.tenantId, tenant.id))).toBe(0);
   });
 });
 
@@ -99,9 +98,7 @@ describe("getSightingsOf (real database)", () => {
 
   /** One sighting of SHA per host, the n-th host seen last at day(n). */
   async function sightedOn(tenantId: string, hosts: number) {
-    await prisma.prevalenceSighting.createMany({
-      data: Array.from({ length: hosts }, (_, n) => ({ tenantId, agentId: `agent-${n}`, kind: "sha256", key: SHA, firstSeen: day(0), lastSeen: day(n), count: 1 })),
-    });
+    await db.insert(prevalenceSightings).values(Array.from({ length: hosts }, (_, n) => ({ tenantId, agentId: `agent-${n}`, kind: "sha256", key: SHA, firstSeen: day(0), lastSeen: day(n), count: 1 })));
   }
 
   beforeEach(async () => {

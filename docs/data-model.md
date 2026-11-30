@@ -1,9 +1,11 @@
 # Data model
 
-The server's state is in PostgreSQL, defined by one Prisma schema,
-[`prisma/schema.prisma`](../prisma/schema.prisma). Model names in this page are the Prisma ones;
-table and column names are their `snake_case` mappings (`Agent` is `agents`, `lastSeen` is
-`last_seen`). The only state outside the database is the optional
+The server's state is in PostgreSQL, defined by one Drizzle schema,
+[`lib/db/schema.ts`](../lib/db/schema.ts), and applied by the migrations under
+[`drizzle/`](../drizzle). Record names in this page (`Agent`, `Tenant`) name the rows of a table;
+the table is their `snake_case` plural and a column the `snake_case` of its field (`Agent` rows
+are in `agents`, `lastSeen` is `last_seen`); the schema exports each table under its camelCase
+plural (`agents`, `fleetCases`). The only state outside the database is the optional
 [telemetry archive](../datalake/README.md) and the file-system
 [artifact store](content-and-releases.md#the-artifact-store).
 
@@ -98,49 +100,49 @@ a deployment before it starts the new version.
 - **The baseline.** `drizzle/0000_baseline.sql` is the schema as Prisma had built it, taken with
   `drizzle-kit pull`: applied to an empty database it gives the same schema, object for object.
   A database built before the migrations (by `prisma db push`) is adopted: its tables are kept and
-  the baseline recorded as applied. One older than the baseline is refused, with the one command
-  to bring it up to date first.
-- **During the move from Prisma.** The application code is all on Drizzle; the integration
-  tests' fixtures (`tests/helpers/db.ts`) still write through Prisma, so `prisma/schema.prisma`
-  must stay the same schema: no schema change lands until the tests have moved too.
+  the baseline recorded as applied. One older than the baseline is refused: it is brought up to
+  date once with `npx prisma db push` from server commit `9874096`, the last with a Prisma schema.
+## Writing queries
 
-## Moving a module from Prisma to Drizzle
+The server reads and writes through Drizzle (`db` from [`lib/db`](../lib/db/index.ts)), with its
+query builder: typed queries over the schema, never a query written as SQL text.
 
-The server moved from Prisma to Drizzle one area at a time; access and authentication, with
-better-auth's adapter, were the last, and no application code imports Prisma any more. The tests
-still do until they move as well. These rules kept every move alike, and hold for the tests'
-move:
+**Why it is built this way.** Until November 2026 the server used Prisma, with no migration files
+(`prisma db push`) and about forty raw SQL queries wherever Prisma had no call for what a query
+needed (window functions, upserts that fold counters, `FOR UPDATE SKIP LOCKED`, advisory locks).
+Those queries were untyped and invisible to a schema change. The owner chose Drizzle so that every
+query, those included, is typed against the schema, and so that the schema is versioned
+migrations every environment applies the same way. The move went one area at a time with both
+clients on the same database, the integration suite unchanged as the safety net; it surfaced and
+fixed bugs on the way (a server crash on a lost connection, a time limit that did not cover idle
+time, a feed page that could drop a detection).
 
-- **A module moves whole**, with every function that shares its transactions, and the callers in
-  other modules pass `db` (from [`lib/db`](../lib/db/index.ts)) instead of `prisma`. A transaction
-  never spans the two clients.
 - **Store functions take an `Executor`** (`Db | Tx`), so they run alone or inside the caller's
   `db.transaction(async (tx) => …)`. An audited change writes its row with
-  [`recordAudit(tx, …)`](../lib/audit.ts).
-- **The query builder, never raw SQL.** Each Prisma call has a builder form:
-  - `findMany` or `findFirst` with `include`: `db.query.<table>.findMany({ where, with, orderBy, limit })`.
-  - `select`: `db.select({ … }).from(…).where(and(eq(…), …))`.
-  - `groupBy` or `_count`: `select({ key, n: count() }) … .groupBy(key)`.
-  - `upsert`: `insert(…).values(…).onConflictDoUpdate({ target, set })`; a `set` that folds the
-    proposed row into the stored one reads it with [`excluded(column)`](../lib/db/upsert.ts).
-  - `contains` with `mode: "insensitive"`: `ilike(column, containsPattern(text))` ([`lib/db/errors.ts`](../lib/db/errors.ts)).
-  - `FOR UPDATE SKIP LOCKED`: `.for("update", { skipLocked: true })`.
-- **Expressions the builder has no call for go in `sql` fragments, never in a whole query.**
-  Examples are `row_number() over (…)`, `hashtext(…)` and a column-to-column comparison. Typed as
-  `sql<T>`, they sit inside a builder query. The pull request that adds one says why.
-- **Advisory locks and transaction time limits** use [`lib/db/locks.ts`](../lib/db/locks.ts)
-  (`tryTransactionLock`, `takeTransactionLock` to wait for it, `limitTransactionTime`, the
-  stand-in for Prisma's `timeout` option). A lock is `(key, hashtext(name))`, `key` a fixed number
-  of the module that takes it; moving a lock from Prisma's one-argument `hashtext(name)` form to it
-  changes its key, so every taker of a lock moves in the same change.
-- **Refusals read the SQLSTATE**: `isUniqueViolation` (P2002), `isForeignKeyViolation` (P2003)
-  and `isStatementTimeout` (a statement past `limitTransactionTime`; Drizzle's message is the failed
-  query, so a test on the message no longer finds "statement timeout"), in `lib/db/errors.ts`.
-- **Values keep their types.** Timestamps are `Date`, 64-bit counters `bigint` and `bytea` a
-  `Buffer`, as Prisma returned them. The schema sets uuid ids and `updated_at` the way Prisma did.
-- **The tests stay.** The integration suite is the safety net for each move, and its fixtures
-  (`tests/helpers/db.ts`) stay on Prisma until the last area. A test that needs changing to pass
-  is a behavior change: the pull request says so.
+  [`recordAudit(tx, …)`](../lib/audit.ts) in the same transaction.
+- **Each kind of query has a builder form:**
+  - a read with its related rows: `db.query.<table>.findMany({ where, with, orderBy, limit })`;
+  - a select: `db.select({ … }).from(…).where(and(eq(…), …))`, counts with `count()` or `db.$count`;
+  - an upsert: `insert(…).values(…).onConflictDoUpdate({ target, set })`; a `set` that folds the
+    proposed row into the stored one reads it with [`excluded(column)`](../lib/db/upsert.ts);
+  - a substring match: `ilike(column, containsPattern(text))` ([`lib/db/errors.ts`](../lib/db/errors.ts));
+  - a queue claim: `.for("update", { skipLocked: true })`.
+- **An expression the builder has no call for goes in a `sql` fragment, never a whole query.**
+  Examples are `row_number() over (…)`, `count(*) filter (…)` and `col + 1`. Typed as `sql<T>`,
+  it sits inside a builder query, and the pull request that adds one says why.
+- **Advisory locks and transaction time limits** use [`lib/db/locks.ts`](../lib/db/locks.ts):
+  `tryTransactionLock`, `takeTransactionLock` to wait for it, and `limitTransactionTime`, which
+  bounds both a statement and the idle time between two. A lock is `(key, hashtext(name))`, `key`
+  a fixed number of the module that takes it, so two modules never contend for one name.
+- **Refusals read the SQLSTATE** (`isUniqueViolation`, `isForeignKeyViolation`,
+  `isStatementTimeout`, `isUndefinedTable` in `lib/db/errors.ts`), never the message: Drizzle's
+  message is the failed query.
+- **An update or delete of a row that is gone does nothing.** Where that must be an error (a 404,
+  a conflict), the code checks what `.returning()` gave back.
+- **Values keep their types**: timestamps are `Date`, 64-bit counters `bigint`, `bytea` a
+  `Buffer`. The schema generates uuid ids and stamps `updated_at` on every write.
+- **Lost connections are logged, not fatal.** The pool listens for a connection the database ends
+  (a time limit, a restart); unheard, Node would take it for an uncaught exception and exit.
 
 At start-up the server checks that the `decoy_tokens` table exists and logs an error if it does
 not ([`checkDecoyTable`](../lib/ingest/decoy.ts)), since a missing table would otherwise only show when

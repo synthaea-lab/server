@@ -1,4 +1,5 @@
-import { beforeEach, afterAll, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
@@ -8,10 +9,10 @@ import {
   createTestCaseNarrative,
   createTestDetection,
   createTestTenant,
-  prisma,
 } from "../helpers/db";
 import { extractObservations, recordObservations } from "@/lib/prevalence/prevalence";
 import { db } from "@/lib/db";
+import { caseNarratives, cases, detections } from "@/lib/db/schema";
 
 // The page is a server component: it asks better-auth for the session and renders the case with
 // the fleet triage lines (issue #76). Only the session and the client-side button are replaced;
@@ -54,9 +55,6 @@ describe("case page, fleet triage lines (real database, server-rendered)", () =>
   beforeEach(async () => {
     await cleanDatabase();
   });
-  afterAll(async () => {
-    await prisma.$disconnect();
-  });
 
   it("shows how many hosts ran the transition and the first-seen date under the detection", async () => {
     const tenant = await createTestTenant();
@@ -69,20 +67,19 @@ describe("case page, fleet triage lines (real database, server-rendered)", () =>
       ...extractObservations(rare),
     ]);
     await recordObservations(db, tenant.id, b.id, day, extractObservations(shared));
-    const case_ = await prisma.case.create({
-      data: { tenantId: tenant.id, title: "T1059 activity", severity: "high", status: "open" },
-    });
-    await prisma.detection.create({
-      data: {
-        tenantId: tenant.id,
-        agentId: a.id,
-        caseId: case_.id,
-        timestamp: day,
-        technique: "T1059",
-        severity: "high",
-        event: rare,
-        meta: {},
-      },
+    const [case_] = await db
+      .insert(cases)
+      .values({ tenantId: tenant.id, title: "T1059 activity", severity: "high", status: "open" })
+      .returning();
+    await db.insert(detections).values({
+      tenantId: tenant.id,
+      agentId: a.id,
+      caseId: case_.id,
+      timestamp: day,
+      technique: "T1059",
+      severity: "high",
+      event: rare,
+      meta: {},
     });
     activeOrganizationId = tenant.id;
 
@@ -98,20 +95,19 @@ describe("case page, fleet triage lines (real database, server-rendered)", () =>
   it("renders no prevalence list for a detection that touched nothing countable", async () => {
     const tenant = await createTestTenant();
     const a = await createTestAgent(tenant.id);
-    const case_ = await prisma.case.create({
-      data: { tenantId: tenant.id, title: "T1070 activity", severity: "high", status: "open" },
-    });
-    await prisma.detection.create({
-      data: {
-        tenantId: tenant.id,
-        agentId: a.id,
-        caseId: case_.id,
-        timestamp: new Date(),
-        technique: "T1070",
-        severity: "high",
-        event: { type: "file_delete", path: "/var/log/x", meta: {} },
-        meta: {},
-      },
+    const [case_] = await db
+      .insert(cases)
+      .values({ tenantId: tenant.id, title: "T1070 activity", severity: "high", status: "open" })
+      .returning();
+    await db.insert(detections).values({
+      tenantId: tenant.id,
+      agentId: a.id,
+      caseId: case_.id,
+      timestamp: new Date(),
+      technique: "T1070",
+      severity: "high",
+      event: { type: "file_delete", path: "/var/log/x", meta: {} },
+      meta: {},
     });
     activeOrganizationId = tenant.id;
 
@@ -127,10 +123,10 @@ describe("case page, fleet triage lines (real database, server-rendered)", () =>
       generatedAt: new Date(Date.now() - 60_000),
     });
     const detection = await createTestDetection(tenant.id, a.id, { caseId: case_.id });
-    await prisma.caseNarrative.updateMany({
-      where: { caseId: case_.id },
-      data: { citations: [{ detectionId: detection.id, claim: "ran a payload" }] },
-    });
+    await db
+      .update(caseNarratives)
+      .set({ citations: [{ detectionId: detection.id, claim: "ran a payload" }] })
+      .where(eq(caseNarratives.caseId, case_.id));
     activeOrganizationId = tenant.id;
 
     const html = await renderCase(case_.id);
@@ -166,9 +162,10 @@ describe("case page, fleet triage lines (real database, server-rendered)", () =>
   it("does not render another tenant's case", async () => {
     const mine = await createTestTenant();
     const theirs = await createTestTenant();
-    const case_ = await prisma.case.create({
-      data: { tenantId: theirs.id, title: "secret", severity: "high", status: "open" },
-    });
+    const [case_] = await db
+      .insert(cases)
+      .values({ tenantId: theirs.id, title: "secret", severity: "high", status: "open" })
+      .returning();
     activeOrganizationId = mine.id;
 
     await expect(renderCase(case_.id)).rejects.toThrow("not found");

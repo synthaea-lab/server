@@ -1,38 +1,40 @@
 import { randomUUID } from "crypto";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { db } from "@/lib/db";
+import { authMember, authOrganization, authUser, tenants } from "@/lib/db/schema";
 import { provisionTenant } from "@/lib/access/tenant-provisioning";
-import { cleanDatabase, createTestTenant, prisma } from "../helpers/db";
+import { cleanDatabase, createTestTenant } from "../helpers/db";
 
 // #821: a Tenant with no matching Organization/Member is exactly the state "set
 // active_organization_id by hand" used to leave behind. These assert the pair (and the
 // owner) actually exists, against a real database — `console-auth.test.ts` separately
 // proves better-auth's own API accepts the result.
 
+const organization = (id: string) => db.query.authOrganization.findFirst({ where: eq(authOrganization.id, id) });
+
 describe("tenant provisioning (real database)", () => {
   beforeEach(async () => {
     await cleanDatabase();
-  });
-  afterAll(async () => {
-    await prisma.$disconnect();
   });
 
   it("creates a tenant and an organization sharing one id", async () => {
     const tenant = await provisionTenant(db, "Acme");
 
-    const org = await prisma.organization.findUnique({ where: { id: tenant.id } });
-    expect(org).not.toBeNull();
+    const org = await organization(tenant.id);
+    expect(org).toBeDefined();
     expect(org?.name).toBe("Acme");
   });
 
   it("adds the given owner as a member of the organization", async () => {
-    const user = await prisma.user.create({
-      data: { id: randomUUID(), email: "owner@example.com", name: "Owner", emailVerified: true },
-    });
+    const [user] = await db
+      .insert(authUser)
+      .values({ id: randomUUID(), email: "owner@example.com", name: "Owner", emailVerified: true })
+      .returning();
 
     const tenant = await provisionTenant(db, "Acme", { userId: user.id });
 
-    const member = await prisma.member.findFirst({ where: { organizationId: tenant.id } });
+    const member = await db.query.authMember.findFirst({ where: eq(authMember.organizationId, tenant.id) });
     expect(member?.userId).toBe(user.id);
     expect(member?.role).toBe("owner");
   });
@@ -40,7 +42,7 @@ describe("tenant provisioning (real database)", () => {
   it("creates no member when no owner is given", async () => {
     const tenant = await provisionTenant(db, "Acme");
 
-    const members = await prisma.member.findMany({ where: { organizationId: tenant.id } });
+    const members = await db.query.authMember.findMany({ where: eq(authMember.organizationId, tenant.id) });
     expect(members).toHaveLength(0);
   });
 
@@ -49,17 +51,18 @@ describe("tenant provisioning (real database)", () => {
     const second = await provisionTenant(db, "Acme");
 
     const [firstOrg, secondOrg] = await Promise.all([
-      prisma.organization.findUniqueOrThrow({ where: { id: first.id } }),
-      prisma.organization.findUniqueOrThrow({ where: { id: second.id } }),
+      organization(first.id),
+      organization(second.id),
     ]);
-    expect(firstOrg.slug).not.toBe(secondOrg.slug);
+    expect(firstOrg).toBeDefined();
+    expect(secondOrg).toBeDefined();
+    expect(firstOrg?.slug).not.toBe(secondOrg?.slug);
   });
 
   it("createTestTenant (the test helper) goes through the same pairing", async () => {
     const tenant = await createTestTenant("Helper Tenant");
 
-    const org = await prisma.organization.findUnique({ where: { id: tenant.id } });
-    expect(org).not.toBeNull();
+    expect(await organization(tenant.id)).toBeDefined();
   });
 
   it("rolls back the tenant and organization when the member write fails (review of #829)", async () => {
@@ -71,7 +74,7 @@ describe("tenant provisioning (real database)", () => {
       provisionTenant(db, "Acme", { userId: randomUUID() })
     ).rejects.toThrow();
 
-    expect(await prisma.tenant.count()).toBe(0);
-    expect(await prisma.organization.count()).toBe(0);
+    expect(await db.$count(tenants)).toBe(0);
+    expect(await db.$count(authOrganization)).toBe(0);
   });
 });

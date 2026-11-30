@@ -5,8 +5,8 @@ import * as relations from "@/lib/db/relations";
 
 /**
  * The server's database client, for Drizzle. Server only: the middleware runs on the Edge runtime
- * and never imports this. During the move from Prisma both clients run on the same database; a
- * module is moved whole, so that a transaction never spans the two.
+ * and never imports this. docs/data-model.md, "Writing queries", says
+ * how queries are written.
  *
  * One pool per process. Next's dev server re-evaluates modules on every change, so the pool is
  * kept on `globalThis` there instead of opening a new one each time.
