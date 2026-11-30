@@ -79,33 +79,39 @@ function HostHeader({ agent, now }: { agent: FleetAgent; now: Date }) {
   );
 }
 
+/** Whether a host's last beacon says how it is now: a silent host's says how it was. */
+function currentHealth(agent: FleetAgent): FleetAgent["health"] {
+  return agent.status === "silent" ? null : agent.health;
+}
+
+/** Why a host's sensors and telemetry are unknown: it stopped reporting, or it never sent a beacon. */
+function unknownBecause(agent: FleetAgent, now: Date): string {
+  return agent.status === "silent" ? `no heartbeat for ${formatAge(new Date(agent.lastSeen), now).replace(" ago", "")}` : "no beacon yet";
+}
+
 /**
- * The host at a glance. A silent host's last beacon says how it was, not how it is: its sensors and
- * its telemetry are unknown until it reports again, never "complete".
+ * The host at a glance. A silent host's sensors and telemetry are unknown until it reports again,
+ * never "complete".
  */
 function HostStats({ agent, activity, now }: { agent: FleetAgent; activity: HostActivity; now: Date }) {
-  const sensors = agent.health?.sensors ?? [];
-  const silentSensors = sensors.filter((sensor) => sensor.silent).length;
-  const reporting = agent.status === "silent" ? null : agent.health;
-  const unknown = agent.status === "silent" ? `no heartbeat for ${formatAge(new Date(agent.lastSeen), now).replace(" ago", "")}` : "no beacon yet";
+  const health = currentHealth(agent);
   return (
     <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
       <Stat label="Open cases" value={activity.openCases.length} tone={activity.openCases.length ? "danger" : "success"} />
       <Stat label="Detections, last 24 h" value={activity.recentDetections} />
-      <Stat
-        label="Sensors reporting"
-        value={reporting ? `${sensors.length - silentSensors} / ${sensors.length}` : "Unknown"}
-        tone={!reporting ? "neutral" : silentSensors ? "danger" : "success"}
-        detail={reporting ? undefined : unknown}
-      />
-      <Stat
-        label="Telemetry"
-        value={!reporting ? "Unknown" : reporting.recentLoss ? "Loss" : "Complete"}
-        tone={!reporting ? "neutral" : reporting.recentLoss ? "warning" : "success"}
-        detail={reporting ? "over the last 10 min" : unknown}
-      />
+      {health ? <SensorStat health={health} /> : <Stat label="Sensors reporting" value="Unknown" tone="neutral" detail={unknownBecause(agent, now)} />}
+      {health ? (
+        <Stat label="Telemetry" value={health.recentLoss ? "Loss" : "Complete"} tone={health.recentLoss ? "warning" : "success"} detail="over the last 10 min" />
+      ) : (
+        <Stat label="Telemetry" value="Unknown" tone="neutral" detail={unknownBecause(agent, now)} />
+      )}
     </div>
   );
+}
+
+function SensorStat({ health }: { health: NonNullable<FleetAgent["health"]> }) {
+  const silent = health.sensors.filter((sensor) => sensor.silent).length;
+  return <Stat label="Sensors reporting" value={`${health.sensors.length - silent} / ${health.sensors.length}`} tone={silent ? "danger" : "success"} />;
 }
 
 function OpenCases({ activity, now }: { activity: HostActivity; now: Date }) {

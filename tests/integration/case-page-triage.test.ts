@@ -28,6 +28,7 @@ vi.mock("@/lib/auth", () => ({
 vi.mock("@/components/GenerateNarrativeButton", () => ({ GenerateNarrativeButton: () => null }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers({ cookie: "a=b" }) }));
 vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: () => undefined, refresh: () => undefined }),
   redirect: (to: string) => {
     throw new Error(`redirect ${to}`);
   },

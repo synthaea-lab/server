@@ -23,6 +23,7 @@ vi.mock("@/lib/auth", () => ({
 }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers({ cookie: "a=b" }) }));
 vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: () => undefined, refresh: () => undefined }),
   redirect: (to: string) => {
     throw new Error(`redirect ${to}`);
   },
@@ -31,9 +32,10 @@ vi.mock("next/navigation", () => ({
   },
 }));
 
-async function render(page: string, props: unknown = {}): Promise<string> {
+/** A page as Next renders it: `searchParams` is always given, empty when the address has none. */
+async function render(page: string, props: Record<string, unknown> = {}): Promise<string> {
   const mod = await import(/* @vite-ignore */ `@/app/console/${page}`);
-  return renderToStaticMarkup(await mod.default(props));
+  return renderToStaticMarkup(await mod.default({ searchParams: {}, ...props }));
 }
 
 const SHA = "72c31946".padEnd(64, "0");
@@ -74,13 +76,15 @@ describe("fleet cases in the console and the API (#62)", () => {
     await prisma.$disconnect();
   });
 
-  describe("the list page", () => {
+  // Fleet cases are rows of the case queue (`/console/cases`); the old list redirects there.
+  describe("in the case queue", () => {
     it("says so when there are none, and tells a session with no organization to ask an administrator", async () => {
       const tenant = await createTestTenant();
       activeOrganizationId = tenant.id;
-      expect(await render("fleet-cases/page")).toContain("No fleet cases yet");
+      expect(await render("cases/page")).toContain("No open case");
       activeOrganizationId = null;
-      expect(await render("fleet-cases/page")).toContain("contact your administrator");
+      expect(await render("cases/page")).toContain("contact your administrator");
+      await expect(render("fleet-cases/page")).rejects.toThrow("redirect /console/cases");
     });
 
     it("lists a tenant's fleet cases with severity, status, hosts, entity and detections, and never another tenant's", async () => {
@@ -90,18 +94,21 @@ describe("fleet cases in the console and the API (#62)", () => {
       await fleetCase(other.id, { key: "ff".repeat(32), hostA: "foreign-host" });
       activeOrganizationId = mine.id;
 
-      const html = await render("fleet-cases/page");
+      const html = await render("cases/page");
 
-      expect(html).toContain(`href="/console/fleet-cases/${row.id}"`);
+      expect(html).toContain(`href="/console/cases?fleet=${row.id}"`);
       expect(html).toContain("high");
-      expect(html).toContain("open");
+      expect(html).toContain("Open");
       expect(html).toContain("file 72c319460000…");
-      expect(html).toMatch(/<td[^>]*>2<\/td>/); // hosts, and detections
+      // React separates text and values with comments in static markup; the reader sees the text.
+      const text = html.replace(/<!-- -->/g, "");
+      expect(text).toContain("2 hosts");
+      expect(text).toContain("2 detections");
       expect(html).not.toContain("foreign-host");
       expect(html).not.toContain("ffffffffffff");
     });
 
-    it("lists the newest-active case first", async () => {
+    it("lists the newest case first within a severity", async () => {
       const tenant = await createTestTenant();
       const older = await prisma.fleetCase.create({
         data: { tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-600), lastAt: at(-590) },
@@ -110,7 +117,7 @@ describe("fleet cases in the console and the API (#62)", () => {
         data: { tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-10), lastAt: at(-1) },
       });
       activeOrganizationId = tenant.id;
-      const html = await render("fleet-cases/page");
+      const html = await render("cases/page");
       expect(html.indexOf(newer.id)).toBeGreaterThan(-1);
       expect(html.indexOf(newer.id)).toBeLessThan(html.indexOf(older.id));
     });
@@ -123,9 +130,9 @@ describe("fleet cases in the console and the API (#62)", () => {
         })),
       });
       activeOrganizationId = tenant.id;
-      const html = await render("fleet-cases/page");
-      expect(html).toContain("Only the 200 most recent");
-      expect(html.match(/href="\/console\/fleet-cases\//g)).toHaveLength(200);
+      const html = await render("cases/page");
+      expect(html).toContain("Only the 200 newest cases of each kind");
+      expect(html.match(/href="\/console\/cases\?fleet=/g)).toHaveLength(200);
     });
   });
 

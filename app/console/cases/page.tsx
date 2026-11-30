@@ -7,7 +7,7 @@ import { loadQueue, QUEUE_LIMIT, queueHref, type Queue, type QueueItem } from "@
 import { severityTone } from "@/lib/ui/tone";
 import { formatAge, formatTime } from "@/lib/ui/time";
 import { NoOrganization } from "@/components/NoOrganization";
-import { CasePreview } from "@/components/cases/CasePreview";
+import { CasePreview, loadPreview } from "@/components/cases/CasePreview";
 import { CaseStatusBadge } from "@/components/StateBadges";
 import { Badge, Dot } from "@/components/ui/Badge";
 import { EmptyState, Footnote, PageHeader } from "@/components/ui/Page";
@@ -29,17 +29,18 @@ export default async function CasesPage({ searchParams }: { searchParams: Params
   const view = caseView(searchParams.view);
   const queue = await loadQueue(prisma, caller.tenantId, view);
   const selected = chosen(queue.items, searchParams) ?? queue.items[0] ?? null;
+  const preview = selected && (await loadPreview(prisma, caller.tenantId, selected));
 
   return (
     <div>
       <PageHeader title="Cases" description="A host's detections grouped into one incident, and detections of several hosts joined on a file or an account they share. Most severe first." />
       <ViewChips view={view} queue={queue} />
-      {queue.items.length === 0 || !selected ? (
+      {!selected || !preview ? (
         <EmptyState title={view.key === "open" ? "No open case" : "No case in this view"}>Cases appear here when the agents&apos; detections on a host are grouped.</EmptyState>
       ) : (
         <div className="grid gap-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
           <QueueList items={queue.items} view={view} selected={selected} now={new Date()} />
-          <CasePreview tenantId={caller.tenantId} item={selected} />
+          <CasePreview item={selected} data={preview} />
         </div>
       )}
       {queue.truncated && <Footnote>Only the {QUEUE_LIMIT} newest cases of each kind are read for this view.</Footnote>}

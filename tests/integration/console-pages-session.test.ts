@@ -33,9 +33,10 @@ vi.mock("next/navigation", () => ({
   },
 }));
 
-async function render(page: string, props: unknown = {}): Promise<string> {
+/** A page as Next renders it: `searchParams` is always given, empty when the address has none. */
+async function render(page: string, props: Record<string, unknown> = {}): Promise<string> {
   const mod = await import(/* @vite-ignore */ `@/app/console/${page}`);
-  return renderToStaticMarkup(await mod.default(props));
+  return renderToStaticMarkup(await mod.default({ searchParams: {}, ...props }));
 }
 
 describe("console pages read the session with the request's headers (real database)", () => {
@@ -54,11 +55,11 @@ describe("console pages read the session with the request's headers (real databa
     activeOrganizationId = tenant.id;
 
     expect(await render("cases/page")).toContain("T1059 activity");
-    expect(await render("ops/page")).toContain("No agents enrolled yet.");
+    expect(await render("hosts/page")).toContain("No agents enrolled yet");
     expect(await render("cases/[id]/page", { params: { id: case_.id } })).toContain("T1059 activity");
   });
 
-  it("shows a host that lost telemetry recently as degraded, with the reason, on the ops page (#83)", async () => {
+  it("shows a host that lost telemetry recently as degraded, with the reason, on the hosts page (#83)", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id, "agent-ops-loss", { hostname: "lossy-host", lastSeen: new Date() });
     await prisma.agentHealth.create({
@@ -77,14 +78,14 @@ describe("console pages read the session with the request's headers (real databa
     });
     activeOrganizationId = tenant.id;
 
-    const html = await render("ops/page");
+    const html = await render("hosts/page");
 
     expect(html).toContain("lossy-host");
     expect(html).toContain("Degraded");
     expect(html).toMatch(/lost telemetry in the last 10 min/i);
   });
 
-  it("shows the watchdog restarts, tamper events and parent-image evictions of a host on the ops page (#863)", async () => {
+  it("shows the watchdog restarts, tamper events and parent-image evictions of a host in the pipeline and sensor views (#863)", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id, "agent-ops-self", { hostname: "selfprotect-host", lastSeen: new Date() });
     await prisma.agentHealth.create({
@@ -106,18 +107,19 @@ describe("console pages read the session with the request's headers (real databa
     });
     activeOrganizationId = tenant.id;
 
-    const html = await render("ops/page");
+    const pipeline = await render("hosts/page", { searchParams: { view: "pipeline" } });
+    expect(pipeline).toContain("selfprotect-host");
+    expect(pipeline).toMatch(/Watchdog restarts/);
+    expect(pipeline).toMatch(/Tamper events/);
+    expect(pipeline).toMatch(/<td[^>]*>3<\/td>/);
+    expect(pipeline).toMatch(/<td[^>]*>5<\/td>/);
 
-    expect(html).toContain("selfprotect-host");
-    expect(html).toMatch(/Watchdog restarts/);
-    expect(html).toMatch(/Tamper events/);
-    expect(html).toMatch(/Parent images evicted/);
-    expect(html).toMatch(/<td[^>]*>3<\/td>/);
-    expect(html).toMatch(/<td[^>]*>5<\/td>/);
-    expect(html).toContain("13 live, 209000 exited");
+    const sensors = await render("hosts/page", { searchParams: { view: "sensors" } });
+    expect(sensors).toMatch(/Parent images evicted/);
+    expect(sensors).toContain("13 live, 209000 exited");
   });
 
-  it("shows the alerts a host could not write and what its ETW caches shed on the ops page (#91)", async () => {
+  it("shows the alerts a host could not write and what its ETW caches shed in the pipeline and sensor views (#91)", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id, "agent-ops-loss", { hostname: "windows-host", lastSeen: new Date() });
     await prisma.agentHealth.create({
@@ -138,15 +140,16 @@ describe("console pages read the session with the request's headers (real databa
     });
     activeOrganizationId = tenant.id;
 
-    const html = await render("ops/page");
+    const pipeline = await render("hosts/page", { searchParams: { view: "pipeline" } });
+    expect(pipeline).toMatch(/Alerts not written/);
+    expect(pipeline).toMatch(/<td[^>]*>8<\/td>/);
 
-    expect(html).toMatch(/Alerts not written/);
-    expect(html).toMatch(/ETW caches shed/);
-    expect(html).toMatch(/<td[^>]*>8<\/td>/);
-    expect(html).toContain("1 quarantine marks lost, 40 pid-cache evictions");
+    const sensors = await render("hosts/page", { searchParams: { view: "sensors" } });
+    expect(sensors).toMatch(/ETW caches shed/);
+    expect(sensors).toContain("1 quarantine marks lost, 40 pid-cache evictions");
   });
 
-  it("shows what a Linux host's eBPF rings lost on the ops page, process starts included (#95)", async () => {
+  it("shows what a Linux host's eBPF rings lost in the sensor view, process starts included (#95)", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id, "agent-ops-ring", { hostname: "linux-host", lastSeen: new Date() });
     await prisma.agentHealth.create({
@@ -166,7 +169,7 @@ describe("console pages read the session with the request's headers (real databa
     });
     activeOrganizationId = tenant.id;
 
-    const html = await render("ops/page");
+    const html = await render("hosts/page", { searchParams: { view: "sensors" } });
 
     expect(html).toMatch(/eBPF events lost/);
     expect(html).toContain("1000 (3 process starts)");
@@ -176,7 +179,11 @@ describe("console pages read the session with the request's headers (real databa
     activeOrganizationId = null;
     for (const [page, props] of [
       ["cases/page", {}],
-      ["ops/page", {}],
+      ["page", {}],
+      ["hosts/page", {}],
+      ["hosts/[id]/page", { params: { id: "x" } }],
+      ["detections/page", {}],
+      ["content/page", {}],
       ["hunts/page", {}],
       ["hunts/[id]/page", { params: { id: "x" } }],
       ["hunts/new/page", {}],
@@ -184,7 +191,6 @@ describe("console pages read the session with the request's headers (real databa
       ["hunts/[id]/matches/page", { params: { id: "x" }, searchParams: {} }],
       ["hunts/[id]/edit/page", { params: { id: "x" } }],
       ["cases/[id]/page", { params: { id: "x" } }],
-      ["fleet-cases/page", {}],
       ["fleet-cases/[id]/page", { params: { id: "x" } }],
       ["notifications/page", {}],
     ] as const) {

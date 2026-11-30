@@ -1,7 +1,7 @@
 import Link from "next/link";
-import { prisma } from "@/lib/prisma";
-import { loadCaseDetail } from "@/lib/cases/detail";
-import { loadFleetCase } from "@/lib/cases/fleet-case-load";
+import type { PrismaClient } from "@prisma/client";
+import { loadCaseDetail, type CaseDetail } from "@/lib/cases/detail";
+import { loadFleetCase, type FleetCaseDetail } from "@/lib/cases/fleet-case-load";
 import { describeEntity } from "@/lib/cases/fleet-case-view";
 import { queueItemHref, type QueueItem } from "@/lib/cases/queue";
 import { formatTime } from "@/lib/ui/time";
@@ -14,8 +14,17 @@ import { Badge } from "@/components/ui/Badge";
 /** How many detections the preview shows; the case's page has every one. */
 const PREVIEW_EVIDENCE = 3;
 
+/** What the preview shows of the chosen row, read by the page: the case's detail, or the fleet case's. */
+export type PreviewData = { kind: "case"; detail: CaseDetail | null } | { kind: "fleet_case"; fleetCase: FleetCaseDetail | null };
+
+export async function loadPreview(db: PrismaClient, tenantId: string, item: QueueItem): Promise<PreviewData> {
+  return item.kind === "case"
+    ? { kind: "case", detail: await loadCaseDetail(db, tenantId, item.id) }
+    : { kind: "fleet_case", fleetCase: await loadFleetCase(db, tenantId, item.id) };
+}
+
 /** The chosen queue row, read enough to decide on it: what happened, where, and the verdict buttons. */
-export async function CasePreview({ tenantId, item }: { tenantId: string; item: QueueItem }) {
+export function CasePreview({ item, data }: { item: QueueItem; data: PreviewData }) {
   return (
     <section aria-label="Case preview" className="self-start rounded-lg border border-line bg-surface shadow-panel lg:sticky lg:top-6">
       <header className="border-b border-line p-5">
@@ -33,14 +42,14 @@ export async function CasePreview({ tenantId, item }: { tenantId: string; item: 
           <CaseStatusActions kind={item.kind} id={item.id} status={item.status} />
         </div>
       </header>
-      <div className="p-5">{item.kind === "case" ? <HostCaseBody tenantId={tenantId} item={item} /> : <FleetCaseBody tenantId={tenantId} id={item.id} />}</div>
+      <div className="p-5">
+        {data.kind === "case" ? data.detail && <HostCaseBody detail={data.detail} item={item} /> : data.fleetCase && <FleetCaseBody fleetCase={data.fleetCase} />}
+      </div>
     </section>
   );
 }
 
-async function HostCaseBody({ tenantId, item }: { tenantId: string; item: QueueItem }) {
-  const detail = await loadCaseDetail(prisma, tenantId, item.id);
-  if (!detail) return null;
+function HostCaseBody({ detail, item }: { detail: CaseDetail; item: QueueItem }) {
   const host = item.hosts.first;
   return (
     <div className="space-y-5">
@@ -71,9 +80,7 @@ async function HostCaseBody({ tenantId, item }: { tenantId: string; item: QueueI
   );
 }
 
-async function FleetCaseBody({ tenantId, id }: { tenantId: string; id: string }) {
-  const fleetCase = await loadFleetCase(prisma, tenantId, id);
-  if (!fleetCase) return null;
+function FleetCaseBody({ fleetCase }: { fleetCase: FleetCaseDetail }) {
   return (
     <dl className="space-y-4 text-sm">
       <div>

@@ -3,7 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { prisma } from "@/lib/prisma";
 import { requireConsoleTenant } from "@/lib/access/console-session";
-import { FLEET_CASE_DETECTIONS_LIMIT, loadFleetCase } from "@/lib/cases/fleet-case-load";
+import { FLEET_CASE_DETECTIONS_LIMIT, loadFleetCase, type FleetCaseDetail } from "@/lib/cases/fleet-case-load";
 import { describeEntity } from "@/lib/cases/fleet-case-view";
 import { formatTime } from "@/lib/ui/time";
 import { NoOrganization } from "@/components/NoOrganization";
@@ -68,41 +68,48 @@ export default async function FleetCasePage({ params }: { params: { id: string }
         ]}
       />
 
-      <Section title="Detections" description="Oldest first: how it spread.">
-        <Table label="Detections">
-          <THead>
-            <Th>Time</Th>
-            <Th>Host</Th>
-            <Th>Technique</Th>
-            <Th>Severity</Th>
-            <Th>Host case</Th>
-          </THead>
-          <TBody>
-            {fleetCase.detections.map((d) => (
-              <Tr key={d.id}>
-                <Td className="whitespace-nowrap text-xs">{formatTime(d.timestamp)}</Td>
-                <Td>
-                  <HostLink id={d.agentId} hostname={hostname.get(d.agentId)} />
-                </Td>
-                <Td mono className="text-fg">{d.technique}</Td>
-                <Td>
-                  <SeverityBadge severity={d.severity} />
-                </Td>
-                <Td>
-                  {d.caseId ? (
-                    <Link href={`/console/cases/${d.caseId}`} className="text-accent hover:underline">
-                      Open case
-                    </Link>
-                  ) : (
-                    <span className="text-fg-subtle">none yet</span>
-                  )}
-                </Td>
-              </Tr>
-            ))}
-          </TBody>
-        </Table>
-        {fleetCase.detectionsTruncated && <Footnote>Only the first {FLEET_CASE_DETECTIONS_LIMIT} detections are listed.</Footnote>}
-      </Section>
+      <SpreadTable fleetCase={fleetCase} hostname={hostname} />
     </div>
+  );
+}
+
+/** The fleet case's detections, oldest first: how it spread from host to host. */
+function SpreadTable({ fleetCase, hostname }: { fleetCase: FleetCaseDetail; hostname: Map<string, string | null> }) {
+  return (
+    <Section title="Detections" description="Oldest first: how it spread.">
+      <Table label="Detections">
+        <THead>
+          <Th>Time</Th>
+          <Th>Host</Th>
+          <Th>Technique</Th>
+          <Th>Severity</Th>
+          <Th>Host case</Th>
+        </THead>
+        <TBody>
+          {fleetCase.detections.map((d) => (
+            <Tr key={d.id}>
+              <Td className="whitespace-nowrap text-xs">{formatTime(d.timestamp)}</Td>
+              <Td>
+                <HostLink id={d.agentId} hostname={hostname.get(d.agentId)} />
+              </Td>
+              <Td mono className="text-fg">{d.technique}</Td>
+              <Td>
+                <SeverityBadge severity={d.severity} />
+              </Td>
+              <Td>
+                {d.caseId ? (
+                  <Link href={`/console/cases/${d.caseId}`} className="text-accent hover:underline">
+                    Open case
+                  </Link>
+                ) : (
+                  <span className="text-fg-subtle">none yet</span>
+                )}
+              </Td>
+            </Tr>
+          ))}
+        </TBody>
+      </Table>
+      {fleetCase.detectionsTruncated && <Footnote>Only the first {FLEET_CASE_DETECTIONS_LIMIT} detections are listed.</Footnote>}
+    </Section>
   );
 }

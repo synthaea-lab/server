@@ -43,14 +43,9 @@ export function CommandBar() {
   );
 }
 
-function CommandDialog({ onClose }: { onClose: () => void }) {
-  const router = useRouter();
-  const [text, setText] = useState("");
+/** The hosts, cases and hunts the server finds for what was typed, asked once typing pauses. */
+function useJumpTargets(text: string): JumpTarget[] {
   const [found, setFound] = useState<JumpTarget[]>([]);
-  const [active, setActive] = useState(0);
-  const input = useRef<HTMLInputElement>(null);
-
-  useEffect(() => input.current?.focus(), []);
   useEffect(() => {
     if (!text.trim()) {
       setFound([]);
@@ -69,7 +64,17 @@ function CommandDialog({ onClose }: { onClose: () => void }) {
       controller.abort();
     };
   }, [text]);
+  return found;
+}
 
+function CommandDialog({ onClose }: { onClose: () => void }) {
+  const router = useRouter();
+  const [text, setText] = useState("");
+  const found = useJumpTargets(text);
+  const [active, setActive] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+
+  useEffect(() => input.current?.focus(), []);
   const items: Command[] = useMemo(
     () => [...PAGE_COMMANDS.filter((command) => commandMatches(command, text)), ...found.map((target) => ({ ...target, group: target.kind }))],
     [text, found]
@@ -112,23 +117,41 @@ function CommandDialog({ onClose }: { onClose: () => void }) {
           aria-label="Search"
           className="w-full border-b border-line bg-transparent px-4 py-3.5 text-sm text-fg placeholder:text-fg-subtle focus:outline-none"
         />
-        <ul role="listbox" aria-label="Results" className="max-h-[50vh] overflow-y-auto p-1.5">
-          {items.length === 0 && <li className="px-3 py-6 text-center text-sm text-fg-subtle">Nothing matches “{text}”.</li>}
-          {items.map((item, index) => (
-            <li
-              key={`${item.group}-${item.href}`}
-              role="option"
-              aria-selected={index === active}
-              onMouseEnter={() => setActive(index)}
-              onClick={() => go(item)}
-              className={`flex cursor-pointer items-center justify-between gap-3 rounded-md px-3 py-2 text-sm ${index === active ? "bg-raised text-fg" : "text-fg-muted"}`}
-            >
-              <span className="min-w-0 truncate">{item.label}</span>
-              <span className="shrink-0 text-2xs uppercase tracking-wider text-fg-subtle">{item.detail}</span>
-            </li>
-          ))}
-        </ul>
+        <ResultList items={items} active={active} text={text} onHover={setActive} onChoose={go} />
       </div>
     </div>
+  );
+}
+
+function ResultList({
+  items,
+  active,
+  text,
+  onHover,
+  onChoose,
+}: {
+  items: Command[];
+  active: number;
+  text: string;
+  onHover: (index: number) => void;
+  onChoose: (command: Command) => void;
+}) {
+  return (
+    <ul role="listbox" aria-label="Results" className="max-h-[50vh] overflow-y-auto p-1.5">
+      {items.length === 0 && <li className="px-3 py-6 text-center text-sm text-fg-subtle">Nothing matches “{text}”.</li>}
+      {items.map((item, index) => (
+        <li
+          key={`${item.group}-${item.href}`}
+          role="option"
+          aria-selected={index === active}
+          onMouseEnter={() => onHover(index)}
+          onClick={() => onChoose(item)}
+          className={`flex cursor-pointer items-center justify-between gap-3 rounded-md px-3 py-2 text-sm ${index === active ? "bg-raised text-fg" : "text-fg-muted"}`}
+        >
+          <span className="min-w-0 truncate">{item.label}</span>
+          <span className="shrink-0 text-2xs uppercase tracking-wider text-fg-subtle">{item.detail}</span>
+        </li>
+      ))}
+    </ul>
   );
 }

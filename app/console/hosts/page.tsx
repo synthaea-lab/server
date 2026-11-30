@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import { prisma } from "@/lib/prisma";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { loadFleet, type FleetAgent } from "@/lib/fleet/fleet";
-import { loadIngestHealth } from "@/lib/ingest/stats";
-import { loadHostCounts } from "@/lib/fleet/host-activity";
-import { loadLakeBacklog } from "@/lib/lake/backlog";
+import { loadIngestHealth, type AgentIngestHealth } from "@/lib/ingest/stats";
+import { loadHostCounts, type HostCounts } from "@/lib/fleet/host-activity";
+import { loadLakeBacklog, type LakeBacklog } from "@/lib/lake/backlog";
 import { lakeEnabled } from "@/lib/lake/store";
 import { countByStatus, FLEET_STATUS_LABEL, FLEET_STATUS_ORDER, FLEET_STATUS_TONE, FLEET_VIEWS, fleetView, fleetViewHref, type FleetView } from "@/lib/fleet/view";
 import { NoOrganization } from "@/components/NoOrganization";
@@ -24,21 +24,45 @@ const VIEW_DESCRIPTION: Record<FleetView, string> = {
   ingest: "What the server received from each agent, and the archive queue behind it.",
 };
 
-export default async function HostsPage({ searchParams = {} }: { searchParams?: { view?: string | string[] } }) {
+export default async function HostsPage({ searchParams }: { searchParams: { view?: string | string[] } }) {
   const caller = await requireConsoleTenant();
   if ("noOrganization" in caller) return <NoOrganization />;
   const view = fleetView(searchParams.view);
   const now = new Date();
   const agents = await loadFleet(prisma, caller.tenantId, now);
+  const data = agents.length === 0 ? null : await loadViewData(view, caller.tenantId, now);
 
   return (
     <div>
       <PageHeader title="Hosts" description={VIEW_DESCRIPTION[view]} />
       <StatusStats agents={agents} />
       <Tabs label="Host views" current={fleetViewHref(view)} tabs={FLEET_VIEWS.map((v) => ({ href: fleetViewHref(v.key), label: v.label }))} />
-      <ViewBody view={view} agents={agents} tenantId={caller.tenantId} now={now} />
+      {data === null ? (
+        <EmptyState title="No agents enrolled yet">An agent appears here after it enrolls and sends its first heartbeat.</EmptyState>
+      ) : (
+        <ViewBody data={data} agents={agents} now={now} />
+      )}
     </div>
   );
+}
+
+/** What a view reads beyond the agents themselves: each reads only what it shows. */
+type ViewData =
+  | { view: "hosts"; counts: Map<string, HostCounts> }
+  | { view: "pipeline" | "sensors" }
+  | { view: "ingest"; ingest: Map<string, AgentIngestHealth>; lakeBacklog: LakeBacklog | null };
+
+async function loadViewData(view: FleetView, tenantId: string, now: Date): Promise<ViewData> {
+  if (view === "pipeline" || view === "sensors") return { view };
+  if (view === "ingest") {
+    return {
+      view,
+      ingest: await loadIngestHealth(prisma, tenantId, now),
+      // Only when the archive is on: otherwise nothing is queued and the panel would say nothing true.
+      lakeBacklog: lakeEnabled() ? await loadLakeBacklog(prisma, tenantId, now) : null,
+    };
+  }
+  return { view: "hosts", counts: await loadHostCounts(prisma, tenantId, now) };
 }
 
 function StatusStats({ agents }: { agents: FleetAgent[] }) {
@@ -52,23 +76,17 @@ function StatusStats({ agents }: { agents: FleetAgent[] }) {
   );
 }
 
-/** One view's body; each reads only what it shows. */
-async function ViewBody({ view, agents, tenantId, now }: { view: FleetView; agents: FleetAgent[]; tenantId: string; now: Date }) {
-  if (agents.length === 0) {
-    return <EmptyState title="No agents enrolled yet">An agent appears here after it enrolls and sends its first heartbeat.</EmptyState>;
-  }
-  if (view === "pipeline") return <PipelineTable agents={agents} />;
-  if (view === "sensors") return <SensorsTable agents={agents} />;
-  if (view === "ingest") {
-    const ingest = await loadIngestHealth(prisma, tenantId, now);
-    // Only when the archive is on: otherwise nothing is queued and the panel would say nothing true.
-    const lakeBacklog = lakeEnabled() ? await loadLakeBacklog(prisma, tenantId, now) : null;
+function ViewBody({ data, agents, now }: { data: ViewData; agents: FleetAgent[]; now: Date }) {
+  if (data.view === "hosts") return <HostsTable agents={agents} counts={data.counts} now={now} />;
+  if (data.view === "pipeline") return <PipelineTable agents={agents} />;
+  if (data.view === "sensors") return <SensorsTable agents={agents} />;
+  if (data.view === "ingest") {
     return (
       <>
-        <IngestTable agents={agents} ingest={ingest} />
-        {lakeBacklog && <LakeBacklogPanel backlog={lakeBacklog} />}
+        <IngestTable agents={agents} ingest={data.ingest} />
+        {data.lakeBacklog && <LakeBacklogPanel backlog={data.lakeBacklog} />}
       </>
     );
   }
-  return <HostsTable agents={agents} counts={await loadHostCounts(prisma, tenantId, now)} now={now} />;
+  return null;
 }

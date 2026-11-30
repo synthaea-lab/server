@@ -110,8 +110,8 @@ export default async function HuntsPage() {
                     {withResult ? withResult.matchCount : "–"}
                     {stale && withResult && <span className="block text-2xs text-fg-subtle">from {formatTime(withResult.startedAt)}</span>}
                   </Td>
-                  <Td numeric>
-                    {withResult && withResult.newMatchCount > 0 ? <Badge tone="accent">{withResult.newMatchCount}</Badge> : withResult ? withResult.newMatchCount : "–"}
+                  <Td numeric className={withResult && withResult.newMatchCount > 0 ? "font-semibold text-accent" : ""}>
+                    {withResult ? withResult.newMatchCount : "–"}
                   </Td>
                   <Td className="text-right">
                     <DeleteHuntButton huntId={hunt.id} name={hunt.name} />

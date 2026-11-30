@@ -88,8 +88,8 @@ export function SearchResults({ page, olderHref }: { page: SearchPage; olderHref
   return (
     <div>
       {page.total !== null && (
-        <p className="mb-3 text-sm text-fg-muted">
-          <span className="font-medium tabular-nums text-fg">{page.total}</span> {noun}
+        <p className="mb-3 text-sm tabular-nums text-fg-muted">
+          {page.total} {noun}
           {page.total === 1 ? "" : "s"} match
           {page.total === 1 ? "es" : ""}.
         </p>

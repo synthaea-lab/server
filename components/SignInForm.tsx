@@ -44,33 +44,33 @@ export function SignInForm() {
           {error}
         </Callout>
       )}
-      <Field label="Email" htmlFor="email">
-        <input
-          id="email"
-          name="email"
-          type="email"
-          autoComplete="email"
-          required
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          className={INPUT_CLASS}
-        />
-      </Field>
-      <Field label="Password" htmlFor="password">
-        <input
-          id="password"
-          name="password"
-          type="password"
-          autoComplete="current-password"
-          required
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          className={INPUT_CLASS}
-        />
-      </Field>
+      <CredentialField id="email" label="Email" type="email" autoComplete="email" value={email} onChange={setEmail} />
+      <CredentialField id="password" label="Password" type="password" autoComplete="current-password" value={password} onChange={setPassword} />
       <Button type="submit" variant="primary" disabled={pending} className="h-9 w-full">
         {pending ? "Signing in…" : "Sign in"}
       </Button>
     </form>
+  );
+}
+
+function CredentialField({
+  id,
+  label,
+  type,
+  autoComplete,
+  value,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  type: "email" | "password";
+  autoComplete: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <Field label={label} htmlFor={id}>
+      <input id={id} name={id} type={type} autoComplete={autoComplete} required value={value} onChange={(e) => onChange(e.target.value)} className={INPUT_CLASS} />
+    </Field>
   );
 }

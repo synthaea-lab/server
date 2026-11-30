@@ -3,6 +3,7 @@ import { prismaAdapter } from "better-auth/adapters/prisma";
 import { organization } from "better-auth/plugins";
 import { prisma } from "@/lib/prisma";
 import { authTrustedOrigins } from "@/lib/env";
+import { defaultOrganizationId } from "@/lib/access/default-organization";
 
 export const auth = betterAuth({
   // The Prisma client the rest of the server uses; the auth tables are Prisma models
@@ -24,6 +25,17 @@ export const auth = betterAuth({
       disableOrganizationDeletion: true,
     }),
   ],
+  databaseHooks: {
+    session: {
+      create: {
+        // A session starts in the user's organization (see `defaultOrganizationId`); a session
+        // that already names one (a plugin set it) keeps it.
+        before: async (session) => ({
+          data: { ...session, activeOrganizationId: session.activeOrganizationId ?? (await defaultOrganizationId(prisma, session.userId)) },
+        }),
+      },
+    },
+  },
   // `AUTH_TRUSTED_ORIGINS` sets them; unset, the two localhost origins of a development console.
   trustedOrigins: authTrustedOrigins(process.env),
 });

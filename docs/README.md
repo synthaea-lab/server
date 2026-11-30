@@ -33,6 +33,8 @@ Start with the architecture, then the page for the area you are working on.
   schema is applied, and what grows and how it is bounded.
 - [scheduled-jobs.md](scheduled-jobs.md): the `/api/cron/*` routes, what each does, how they
   authenticate and how overlapping runs are kept apart.
+- [console.md](console.md): the analyst console: its pages by job, the triage queue, host pages,
+  the design system, and why it is built this way.
 - [configuration.md](configuration.md): every environment variable the server reads.
 - [deployment.md](deployment.md): the Docker images, the Compose stack, the nginx proxy,
   certificates, persistent state and the exposure checklist.
