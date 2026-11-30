@@ -27,6 +27,8 @@ export async function makeChannel(
       secretKeyId: sealedSecret.keyId,
       secretSealed: sealedSecret.sealed,
       events: ["host.degraded", "host.silent", "host.recovered", "hunt.new_matches"],
+      // Prisma wrote an empty list for a list column a create left out; the column has no default.
+      huntIds: [],
       createdBy: "u",
       ...rest,
     })
