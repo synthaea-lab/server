@@ -1,6 +1,8 @@
-import { beforeEach, afterAll, describe, expect, it } from "vitest";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { beforeEach, describe, expect, it } from "vitest";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
+import { asc } from "drizzle-orm";
 import { db } from "@/lib/db";
+import { ingestStats } from "@/lib/db/schema";
 import {
   acceptedOutcome,
   loadIngestHealth,
@@ -17,9 +19,6 @@ describe("ingest stats (real database)", () => {
   beforeEach(async () => {
     await cleanDatabase();
   });
-  afterAll(async () => {
-    await prisma.$disconnect();
-  });
 
   it("accumulates one row per agent, kind and hour", async () => {
     const t = await createTestTenant();
@@ -29,10 +28,10 @@ describe("ingest stats (real database)", () => {
     await recordIngest(db, t.id, a.id, "events", refusedOutcome(413, 2000), at(12, 50));
     await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, lag(100, 1)), at(13, 1));
 
-    const rows = await prisma.ingestStat.findMany({ orderBy: { bucket: "asc" } });
+    const rows = await db.query.ingestStats.findMany({ orderBy: asc(ingestStats.bucket) });
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({
-      received: 2015, accepted: 13, skipped: 2, refused4xx: 1, refused5xx: 0,
+      received: 2015, accepted: 13, skipped: 2, refused4Xx: 1, refused5Xx: 0,
       lagSumMs: BigInt(14000), lagCount: 3, lagMaxMs: BigInt(8000), lastAcceptedAt: at(12, 40),
     });
     expect(rows[1]).toMatchObject({ received: 1, accepted: 1, lagMaxMs: BigInt(100) });
@@ -44,8 +43,8 @@ describe("ingest stats (real database)", () => {
     await recordIngest(db, t.id, a.id, "events", refusedOutcome(400), at(12, 10));
     await recordIngest(db, t.id, a.id, "detection", refusedOutcome(503), at(12, 10));
 
-    const rows = await prisma.ingestStat.findMany({ orderBy: { kind: "asc" } });
-    expect(rows.map((row) => [row.kind, row.refused4xx, row.refused5xx, row.lastAcceptedAt, row.lagMaxMs])).toEqual([
+    const rows = await db.query.ingestStats.findMany({ orderBy: asc(ingestStats.kind) });
+    expect(rows.map((row) => [row.kind, row.refused4Xx, row.refused5Xx, row.lastAcceptedAt, row.lagMaxMs])).toEqual([
       ["detection", 0, 1, null, null],
       ["events", 1, 0, null, null],
     ]);
@@ -56,7 +55,7 @@ describe("ingest stats (real database)", () => {
     const a = await createTestAgent(t.id);
     await recordIngest(db, t.id, a.id, "detection", acceptedOutcome(1, 0, null), at(12, 50));
     await recordIngest(db, t.id, a.id, "detection", acceptedOutcome(1, 0, null), at(12, 10));
-    expect((await prisma.ingestStat.findFirstOrThrow()).lastAcceptedAt).toEqual(at(12, 50));
+    expect((await db.query.ingestStats.findFirst())?.lastAcceptedAt).toEqual(at(12, 50));
   });
 
   it("shows a refused batch and skipped entries for that agent, not for its neighbour", async () => {
@@ -118,7 +117,7 @@ describe("ingest stats (real database)", () => {
     await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, lag(0, 1)), new Date(Date.UTC(2026, 8, 1, 12)));
     await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, lag(0, 1)), at(12));
     expect(await pruneIngestStats(db, at(12), 14)).toBe(1);
-    expect(await prisma.ingestStat.count()).toBe(1);
+    expect(await db.$count(ingestStats)).toBe(1);
   });
 
   it("keeps the bucket that starts exactly at the retention cut-off", async () => {
@@ -128,6 +127,6 @@ describe("ingest stats (real database)", () => {
     await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, null), cutOff);
     await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, null), new Date(cutOff.getTime() - 60 * 60 * 1000));
     expect(await pruneIngestStats(db, at(12), 14)).toBe(1);
-    expect((await prisma.ingestStat.findFirstOrThrow()).bucket).toEqual(cutOff);
+    expect((await db.query.ingestStats.findFirst())?.bucket).toEqual(cutOff);
   });
 });

@@ -3,8 +3,11 @@ import { NextRequest } from "next/server";
 import { createHash } from "crypto";
 import { mkdirSync, writeFileSync, rmSync } from "fs";
 import { join } from "path";
-import { cleanDatabase, createTestTenant, createTestAgent, prisma } from "../helpers/db";
+import { cleanDatabase, createTestTenant, createTestAgent } from "../helpers/db";
 import { createMtlsHeaders } from "../helpers/http";
+import { db } from "@/lib/db";
+import { binaryReleases } from "@/lib/db/schema";
+import { isUniqueViolation } from "@/lib/db/errors";
 import { GET as getManifest } from "@/app/api/release/manifest/route";
 import { GET as getArtifact } from "@/app/api/release/artifact/route";
 
@@ -50,7 +53,6 @@ describe("binary release routes against a real database", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   async function publish(tenantId: string, ring: string, version: number, status = "active") {
@@ -58,16 +60,14 @@ describe("binary release routes against a real database", () => {
     writeFileSync(join(sandbox, "storage", "manifests", `release-${ring}-v${version}.json`), bytes);
     mkdirSync(join(sandbox, "storage", "releases", `v${version}`), { recursive: true });
     writeFileSync(join(sandbox, "storage", "releases", `v${version}`, "agent"), AGENT_BYTES);
-    return prisma.binaryRelease.create({
-      data: {
-        tenantId,
-        ring,
-        releaseVersion: version,
-        manifestUrl: `storage://manifests/release-${ring}-v${version}.json`,
-        manifestSha256: sha(bytes),
-        status,
-        releasedAt: new Date(),
-      },
+    await db.insert(binaryReleases).values({
+      tenantId,
+      ring,
+      releaseVersion: version,
+      manifestUrl: `storage://manifests/release-${ring}-v${version}.json`,
+      manifestSha256: sha(bytes),
+      status,
+      releasedAt: new Date(),
     });
   }
 
@@ -135,6 +135,6 @@ describe("binary release routes against a real database", () => {
   it("enforces one release per tenant, ring and version", async () => {
     const tenant = await createTestTenant();
     await publish(tenant.id, "canary_0", 1);
-    await expect(publish(tenant.id, "canary_0", 1)).rejects.toMatchObject({ code: "P2002" });
+    await expect(publish(tenant.id, "canary_0", 1)).rejects.toSatisfy(isUniqueViolation);
   });
 });

@@ -1,8 +1,9 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { parquetReadObjects } from "hyparquet";
-import type { Prisma } from "@prisma/client";
-import { cleanDatabase, createTestTenant, prisma } from "../helpers/db";
+import { asc, eq } from "drizzle-orm";
+import { cleanDatabase, createTestTenant } from "../helpers/db";
 import { db } from "@/lib/db";
+import { lakeBatches, tenants } from "@/lib/db/schema";
 import type { LakeStore } from "@/lib/lake/store";
 import { drainLakeQueue, enqueueLakeBatch } from "@/lib/lake/writer";
 
@@ -44,7 +45,7 @@ class MemoryStore implements Pick<LakeStore, "put" | "list"> {
 
 async function tenantKeeping(lakeRetentionDays: number): Promise<string> {
   const tenant = await createTestTenant();
-  await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays } });
+  await db.update(tenants).set({ lakeRetentionDays }).where(eq(tenants.id, tenant.id));
   return tenant.id;
 }
 
@@ -52,25 +53,22 @@ type QueuedBatch = { agentId?: string; receivedAt?: Date; flushId?: string; arch
 
 /** Queues a batch as a row, so a test can give it the flush and stamp an earlier drain left. */
 async function queue(tenantId: string, events: unknown[], batch: QueuedBatch = {}): Promise<void> {
-  await prisma.lakeBatch.create({
-    data: {
-      tenantId,
-      agentId: batch.agentId ?? "a1",
-      receivedAt: batch.receivedAt ?? RECEIVED,
-      events: events as Prisma.InputJsonValue,
-      eventCount: events.length,
-      flushId: batch.flushId ?? null,
-      archivedAt: batch.archivedAt ?? null,
-    },
+  await db.insert(lakeBatches).values({
+    tenantId,
+    agentId: batch.agentId ?? "a1",
+    receivedAt: batch.receivedAt ?? RECEIVED,
+    events,
+    eventCount: events.length,
+    flushId: batch.flushId ?? null,
+    archivedAt: batch.archivedAt ?? null,
   });
 }
 
-const queued = () => prisma.lakeBatch.findMany({ orderBy: [{ receivedAt: "asc" }, { id: "asc" }] });
+const queued = () => db.query.lakeBatches.findMany({ orderBy: [asc(lakeBatches.receivedAt), asc(lakeBatches.id)] });
 
 beforeEach(cleanDatabase);
 afterAll(async () => {
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 describe("enqueueLakeBatch", () => {

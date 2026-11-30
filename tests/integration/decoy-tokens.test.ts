@@ -1,8 +1,10 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { db } from "@/lib/db";
+import { agents, decoyTokens, detections } from "@/lib/db/schema";
+import { isForeignKeyViolation } from "@/lib/db/errors";
 import { decoyTableExists, findDecoyHolders } from "@/lib/ingest/decoy-store";
 import { createMtlsHeaders } from "../helpers/http";
 import { POST as register } from "@/app/api/ingest/decoy/route";
@@ -53,7 +55,7 @@ async function present(header: string, extra: Record<string, string> = {}) {
 }
 
 const alarms = (agentId: string) =>
-  prisma.detection.findMany({ where: { agentId, technique: "T1552.001" } });
+  db.query.detections.findMany({ where: and(eq(detections.agentId, agentId), eq(detections.technique, "T1552.001")) });
 
 describe("decoy tokens (real database)", () => {
   beforeEach(async () => {
@@ -62,7 +64,6 @@ describe("decoy tokens (real database)", () => {
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("registers hashes idempotently and stores no token", async () => {
@@ -78,7 +79,7 @@ describe("decoy tokens (real database)", () => {
     const again = await register(registration(agent.enrollmentId, [hash, hash]));
     expect(await again.json()).toMatchObject({ registered: 1 });
 
-    const rows = await prisma.decoyToken.findMany({ where: { agentId: agent.id } });
+    const rows = await db.query.decoyTokens.findMany({ where: eq(decoyTokens.agentId, agent.id) });
     expect(rows).toHaveLength(1);
     expect(JSON.stringify(rows)).not.toContain(TOKEN);
   });
@@ -99,7 +100,7 @@ describe("decoy tokens (real database)", () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
     expect((await register(registration(agent.enrollmentId, [TOKEN]))).status).toBe(400);
-    expect(await prisma.decoyToken.count()).toBe(0);
+    expect(await db.$count(decoyTokens)).toBe(0);
   });
 
   it("lets two agents hold the same hash, so a squatter cannot hide the owner's alarm", async () => {
@@ -115,7 +116,7 @@ describe("decoy tokens (real database)", () => {
     expect(first).toMatchObject({ registered: 1 });
     expect(second).toMatchObject({ registered: 1 });
     expect(second).not.toHaveProperty("conflicts");
-    expect(await prisma.decoyToken.count({ where: { tokenSha256: hash } })).toBe(2);
+    expect(await db.$count(decoyTokens, eq(decoyTokens.tokenSha256, hash))).toBe(2);
 
     await present(`Bearer ${TOKEN}`);
     const hosts = async (agentId: string) =>
@@ -168,10 +169,10 @@ describe("decoy tokens (real database)", () => {
     expect(await alarms(agent.id)).toHaveLength(1);
 
     // Past the cooldown it alarms again.
-    await prisma.detection.updateMany({
-      where: { agentId: agent.id },
-      data: { timestamp: new Date(Date.now() - DECOY_ALARM_COOLDOWN_MS - 1_000) },
-    });
+    await db
+      .update(detections)
+      .set({ timestamp: new Date(Date.now() - DECOY_ALARM_COOLDOWN_MS - 1_000) })
+      .where(eq(detections.agentId, agent.id));
     await present(`Bearer ${TOKEN}`);
     expect(await alarms(agent.id)).toHaveLength(2);
   });
@@ -252,7 +253,7 @@ describe("decoy tokens (real database)", () => {
       register(registration(agent.enrollmentId, hashes(1_000, 200))),
     ]);
     expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-    expect(await prisma.decoyToken.count({ where: { agentId: agent.id } })).toBeLessThanOrEqual(
+    expect(await db.$count(decoyTokens, eq(decoyTokens.agentId, agent.id))).toBeLessThanOrEqual(
       MAX_DECOY_TOKENS_PER_AGENT
     );
   });
@@ -268,7 +269,7 @@ describe("decoy tokens (real database)", () => {
     ]);
     expect(a).toMatchObject({ registered: 1 });
     expect(b).toMatchObject({ registered: 1 });
-    expect(await prisma.decoyToken.count({ where: { tokenSha256: hash } })).toBe(2);
+    expect(await db.$count(decoyTokens, eq(decoyTokens.tokenSha256, hash))).toBe(2);
   });
 
   it("finds its table", async () => {
@@ -301,8 +302,8 @@ describe("decoy tokens (real database)", () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
     await register(registration(agent.enrollmentId, [hashToken(TOKEN)]));
-    await expect(prisma.agent.delete({ where: { id: agent.id } })).rejects.toThrow();
-    expect(await prisma.decoyToken.count({ where: { agentId: agent.id } })).toBe(1);
+    await expect(db.delete(agents).where(eq(agents.id, agent.id))).rejects.toSatisfy(isForeignKeyViolation);
+    expect(await db.$count(decoyTokens, eq(decoyTokens.agentId, agent.id))).toBe(1);
   });
 
   it("takes the address from X-Real-IP, never from the first X-Forwarded-For hop", async () => {

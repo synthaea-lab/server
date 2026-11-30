@@ -1,10 +1,12 @@
-import { beforeEach, afterAll, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { createMtlsHeaders } from "../helpers/http";
 import { getPrevalence } from "@/lib/prevalence/prevalence";
 import { POST } from "@/app/api/v1/ingest/events/route";
 import { db } from "@/lib/db";
+import { agents } from "@/lib/db/schema";
 
 const SECRET = "test-proxy-secret";
 const SHA = "d".repeat(64);
@@ -33,9 +35,6 @@ describe("event ingest (real database)", () => {
     process.env.NGINX_PROXY_SECRET = SECRET;
     await cleanDatabase();
   });
-  afterAll(async () => {
-    await prisma.$disconnect();
-  });
 
   it("turns a batch from two hosts into fleet prevalence, at the versioned path", async () => {
     const tenant = await createTestTenant();
@@ -63,12 +62,12 @@ describe("event ingest (real database)", () => {
     const t2 = await createTestTenant();
     const a = await createTestAgent(t1.id);
     const before = new Date(Date.now() - 60_000);
-    await prisma.agent.update({ where: { id: a.id }, data: { lastSeen: before } });
+    await db.update(agents).set({ lastSeen: before }).where(eq(agents.id, a.id));
 
     await upload(a.enrollmentId, [exec()]);
 
     expect(await getPrevalence(db, t2.id, "sha256", SHA)).toBeNull();
-    const after = await prisma.agent.findUnique({ where: { id: a.id } });
+    const after = await db.query.agents.findFirst({ where: eq(agents.id, a.id) });
     expect(after!.lastSeen.getTime()).toBeGreaterThan(before.getTime());
   });
 });

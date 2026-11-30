@@ -5,10 +5,10 @@ import {
   createTestAgent,
   createTestDetection,
   createTestTenant,
-  prisma,
 } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
 import { db } from "@/lib/db";
+import { huntRuns, hunts } from "@/lib/db/schema";
 import { GET as listHunts, POST as createHunt } from "@/app/api/hunts/route";
 import { DELETE as deleteHunt, GET as getHunt, PATCH as patchHunt } from "@/app/api/hunts/[id]/route";
 import { POST as runHuntRoute } from "@/app/api/hunts/[id]/run/route";
@@ -21,7 +21,7 @@ import {
 } from "@/lib/hunt/hunt";
 import { dueHunts, pruneHuntRuns, runHunt } from "@/lib/hunt/runner";
 import { recordObservations } from "@/lib/prevalence/prevalence";
-import { sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 
 const HOUR = 3_600_000;
 const query = { version: 1, lastHours: 24, techniques: ["T1059"] };
@@ -41,19 +41,29 @@ async function create(tenantId: string, extra: Record<string, unknown> = {}) {
   return (await res.json()).hunt as { id: string; version: number };
 }
 
+async function insertHunt(values: typeof hunts.$inferInsert) {
+  const [hunt] = await db.insert(hunts).values(values).returning();
+  return hunt;
+}
+
+async function storedHunt(id: string) {
+  const hunt = await db.query.hunts.findFirst({ where: eq(hunts.id, id) });
+  if (!hunt) throw new Error(`no hunt ${id}`);
+  return hunt;
+}
+
 describe("saved hunts (real database)", () => {
   beforeEach(async () => {
     await cleanDatabase();
   });
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("creates a hunt owned by the session user, and lists it with its latest run", async () => {
     const tenant = await createTestTenant();
     const hunt = await create(tenant.id, { scheduleMinutes: 60 });
-    const row = await prisma.hunt.findUniqueOrThrow({ where: { id: hunt.id } });
+    const row = await storedHunt(hunt.id);
     expect(row).toMatchObject({ ownerId: "analyst-1", version: 1, scheduleMinutes: 60, active: true });
 
     await runHuntRoute(req(`/api/hunts/${hunt.id}/run`, tenant.id, "POST"), ctx(hunt.id));
@@ -72,7 +82,7 @@ describe("saved hunts (real database)", () => {
     for (const body of bad) {
       expect((await createHunt(req("/api/hunts", tenant.id, "POST", body))).status).toBe(400);
     }
-    expect(await prisma.hunt.count()).toBe(0);
+    expect(await db.$count(hunts)).toBe(0);
   });
 
   it("counts matches in the window, by technique, severity, host and text", async () => {
@@ -86,7 +96,7 @@ describe("saved hunts (real database)", () => {
     await createTestDetection(tenant.id, a.id, { technique: "T1059.001", severity: "high", timestamp: new Date(now - 48 * HOUR) }); // outside the window
 
     const run = async (q: object) => {
-      const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "h", query: { version: 1, lastHours: 24, ...q } } });
+      const hunt = await insertHunt({ tenantId: tenant.id, ownerId: "u", name: "h", query: { version: 1, lastHours: 24, ...q } });
       return runHunt(db, hunt, "manual");
     };
     expect((await run({ techniques: ["T1059"] })).matchCount).toBe(2);
@@ -103,7 +113,7 @@ describe("saved hunts (real database)", () => {
     const a = await createTestAgent(tenant.id);
     await createTestDetection(tenant.id, a.id, { event: { cmdline: "echo 100%_done" } });
     await createTestDetection(tenant.id, a.id, { event: { cmdline: "echo 1000 done" } });
-    const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "h", query: { version: 1, lastHours: 24, text: "100%_done" } } });
+    const hunt = await insertHunt({ tenantId: tenant.id, ownerId: "u", name: "h", query: { version: 1, lastHours: 24, text: "100%_done" } });
     expect((await runHunt(db, hunt, "manual")).matchCount).toBe(1);
   });
 
@@ -117,7 +127,7 @@ describe("saved hunts (real database)", () => {
     expect(run.matchCount).toBe(0);
     // Naming the other tenant's agent in the query does not help either.
     const spy = await createTestAgent(theirs.id);
-    const sneaky = await prisma.hunt.create({ data: { tenantId: mine.id, ownerId: "u", name: "h", query: { version: 1, lastHours: 24, agentIds: [spy.id] } } });
+    const sneaky = await insertHunt({ tenantId: mine.id, ownerId: "u", name: "h", query: { version: 1, lastHours: 24, agentIds: [spy.id] } });
     expect((await runHunt(db, sneaky, "manual")).matchCount).toBe(0);
   });
 
@@ -129,14 +139,14 @@ describe("saved hunts (real database)", () => {
     expect((await patchHunt(req(`/api/hunts/${hunt.id}`, mine.id, "PATCH", { active: false }), ctx(hunt.id))).status).toBe(404);
     expect((await runHuntRoute(req(`/api/hunts/${hunt.id}/run`, mine.id, "POST"), ctx(hunt.id))).status).toBe(404);
     expect((await deleteHunt(req(`/api/hunts/${hunt.id}`, mine.id, "DELETE"), ctx(hunt.id))).status).toBe(404);
-    expect(await prisma.hunt.count({ where: { id: hunt.id } })).toBe(1);
+    expect(await db.$count(hunts, eq(hunts.id, hunt.id))).toBe(1);
   });
 
   it("counts a match as new only if it was ingested since the previous run started", async () => {
     const tenant = await createTestTenant();
     const a = await createTestAgent(tenant.id);
     await createTestDetection(tenant.id, a.id, { technique: "T1059.001" });
-    const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "h", query } });
+    const hunt = await insertHunt({ tenantId: tenant.id, ownerId: "u", name: "h", query });
     const pause = () => new Promise((r) => setTimeout(r, 25));
 
     await pause();
@@ -168,7 +178,7 @@ describe("saved hunts (real database)", () => {
 
   it("records a hunt whose stored query no longer parses as a failed run, and the cron carries on", async () => {
     const tenant = await createTestTenant();
-    const broken = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "broken", query: { version: 1, lastHours: 0 }, scheduleMinutes: 60 } });
+    const broken = await insertHunt({ tenantId: tenant.id, ownerId: "u", name: "broken", query: { version: 1, lastHours: 0 }, scheduleMinutes: 60 });
     const fine = await create(tenant.id, { scheduleMinutes: 60 });
 
     const run = await runHunt(db, broken, "manual");
@@ -177,7 +187,7 @@ describe("saved hunts (real database)", () => {
 
     const res = await runHuntsCron(new NextRequest("http://localhost/api/cron/run-hunts", { headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` } }));
     expect(await res.json()).toMatchObject({ ran: 1, failed: 0 });
-    expect(await prisma.huntRun.count({ where: { huntId: fine.id, error: null } })).toBe(1);
+    expect(await db.$count(huntRuns, and(eq(huntRuns.huntId, fine.id), isNull(huntRuns.error)))).toBe(1);
   });
 
   it("lets Postgres cancel a search at its statement timeout, however long past 5 s it is", async () => {
@@ -186,7 +196,7 @@ describe("saved hunts (real database)", () => {
     // timeout is what bounds a search. A 6 s statement timeout and an 8 s sleep show it wins.
     expect(HUNT_TRANSACTION_TIMEOUT_MS).toBeGreaterThan(10_000);
     const tenant = await createTestTenant();
-    const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "slow", query } });
+    const hunt = await insertHunt({ tenantId: tenant.id, ownerId: "u", name: "slow", query });
     const run = await runHunt(db, hunt, "manual", new Date(), {
       statementTimeoutMs: 6_000,
       beforeQuery: (tx) => tx.execute(sql`SELECT pg_sleep(8)`),
@@ -197,7 +207,7 @@ describe("saved hunts (real database)", () => {
 
   it("never stores or returns driver internals for a run that fails", async () => {
     const tenant = await createTestTenant();
-    const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "h", query } });
+    const hunt = await insertHunt({ tenantId: tenant.id, ownerId: "u", name: "h", query });
     const run = await runHunt(db, hunt, "manual", new Date(), {
       beforeQuery: (tx) => tx.execute(sql`SELECT * FROM table_that_is_not_there`),
     });
@@ -207,7 +217,7 @@ describe("saved hunts (real database)", () => {
 
   it("repairs a hunt whose stored query no longer parses with a PATCH carrying a valid one", async () => {
     const tenant = await createTestTenant();
-    const broken = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "old", query: { version: 0, whatever: true } } });
+    const broken = await insertHunt({ tenantId: tenant.id, ownerId: "u", name: "old", query: { version: 0, whatever: true } });
 
     const res = await patchHunt(req(`/api/hunts/${broken.id}`, tenant.id, "PATCH", { query }), ctx(broken.id));
 
@@ -221,7 +231,7 @@ describe("saved hunts (real database)", () => {
 
   it("still rejects an invalid new query in a PATCH, whatever is stored", async () => {
     const tenant = await createTestTenant();
-    const broken = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "old", query: { version: 0 } } });
+    const broken = await insertHunt({ tenantId: tenant.id, ownerId: "u", name: "old", query: { version: 0 } });
     const res = await patchHunt(req(`/api/hunts/${broken.id}`, tenant.id, "PATCH", { query: { version: 1, lastHours: 0 } }), ctx(broken.id));
     expect(res.status).toBe(400);
   });
@@ -231,11 +241,11 @@ describe("saved hunts (real database)", () => {
     const other = await createTestTenant();
     const hunt = await create(mine.id);
     const theirs = await create(other.id);
-    await prisma.huntRun.createMany({
-      data: Array.from({ length: MAX_RUNS_PER_TENANT_PER_MINUTE }, () => ({
+    await db.insert(huntRuns).values(
+      Array.from({ length: MAX_RUNS_PER_TENANT_PER_MINUTE }, () => ({
         huntId: hunt.id, tenantId: mine.id, queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual",
-      })),
-    });
+      }))
+    );
 
     const blocked = await runHuntRoute(req(`/api/hunts/${hunt.id}/run`, mine.id, "POST"), ctx(hunt.id));
     expect(blocked.status).toBe(429);
@@ -259,18 +269,18 @@ describe("saved hunts (real database)", () => {
 
     expect(statuses.filter((s) => s === 200)).toHaveLength(MAX_RUNS_PER_TENANT_PER_MINUTE);
     expect(statuses.filter((s) => s === 429)).toHaveLength(10);
-    expect(await prisma.huntRun.count({ where: { tenantId: tenant.id } })).toBe(MAX_RUNS_PER_TENANT_PER_MINUTE);
+    expect(await db.$count(huntRuns, eq(huntRuns.tenantId, tenant.id))).toBe(MAX_RUNS_PER_TENANT_PER_MINUTE);
   }, 30_000);
 
   it("writes a run's row when it starts, so a run in flight is counted and visible, and finishes it afterwards", async () => {
     const tenant = await createTestTenant();
-    const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "slow", query } });
+    const hunt = await insertHunt({ tenantId: tenant.id, ownerId: "u", name: "slow", query });
 
     const running = runHunt(db, hunt, "manual", new Date(), {
       beforeQuery: (tx) => tx.execute(sql`SELECT pg_sleep(1)`),
     });
     await new Promise((r) => setTimeout(r, 400));
-    const inFlight = await prisma.huntRun.findMany({ where: { huntId: hunt.id } });
+    const inFlight = await db.query.huntRuns.findMany({ where: eq(huntRuns.huntId, hunt.id) });
     expect(inFlight).toHaveLength(1);
     expect(inFlight[0].finishedAt).toBeNull();
     expect(inFlight[0].error).toBeNull();
@@ -278,13 +288,13 @@ describe("saved hunts (real database)", () => {
     const done = await running;
     expect(done.id).toBe(inFlight[0].id);
     expect(done.finishedAt).not.toBeNull();
-    expect(await prisma.huntRun.count({ where: { huntId: hunt.id } })).toBe(1);
+    expect(await db.$count(huntRuns, eq(huntRuns.huntId, hunt.id))).toBe(1);
   }, 15_000);
 
   it("does not take a run that never finished (the server died mid-run) for the previous run", async () => {
     const tenant = await createTestTenant();
     const a = await createTestAgent(tenant.id);
-    const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "h", query } });
+    const hunt = await insertHunt({ tenantId: tenant.id, ownerId: "u", name: "h", query });
     const pause = () => new Promise((r) => setTimeout(r, 25));
 
     await createTestDetection(tenant.id, a.id, { technique: "T1059.001" });
@@ -294,9 +304,9 @@ describe("saved hunts (real database)", () => {
     await createTestDetection(tenant.id, a.id, { technique: "T1059.004" });
     await pause();
     // A run that started after that detection and was killed before it stored anything.
-    await prisma.huntRun.create({
-      data: { huntId: hunt.id, tenantId: tenant.id, queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual" },
-    });
+    await db
+      .insert(huntRuns)
+      .values({ huntId: hunt.id, tenantId: tenant.id, queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual" });
     await pause();
 
     // The baseline is the last run that produced a result, so the second detection is new.
@@ -311,16 +321,16 @@ describe("saved hunts (real database)", () => {
     await create(tenant.id); // manual only
     const paused = await create(tenant.id, { scheduleMinutes: 5, active: false });
     const now = Date.now();
-    await prisma.huntRun.create({ data: { huntId: fresh.id, tenantId: tenant.id, startedAt: new Date(now - 10 * 60_000), queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual" } });
-    await prisma.huntRun.create({ data: { huntId: stale.id, tenantId: tenant.id, startedAt: new Date(now - 2 * HOUR), queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual" } });
+    await db.insert(huntRuns).values({ huntId: fresh.id, tenantId: tenant.id, startedAt: new Date(now - 10 * 60_000), queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual" });
+    await db.insert(huntRuns).values({ huntId: stale.id, tenantId: tenant.id, startedAt: new Date(now - 2 * HOUR), queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual" });
 
     expect((await dueHunts(db)).map((h) => h.id).sort()).toEqual([never.id, stale.id].sort());
 
     const res = await runHuntsCron(new NextRequest("http://localhost/api/cron/run-hunts", { headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` } }));
     expect(await res.json()).toMatchObject({ due: 2, ran: 2, failed: 0 });
-    expect(await prisma.huntRun.count({ where: { huntId: never.id, trigger: "schedule" } })).toBe(1);
-    expect(await prisma.huntRun.count({ where: { huntId: paused.id } })).toBe(0);
-    expect(await prisma.huntRun.count({ where: { huntId: fresh.id } })).toBe(1);
+    expect(await db.$count(huntRuns, and(eq(huntRuns.huntId, never.id), eq(huntRuns.trigger, "schedule")))).toBe(1);
+    expect(await db.$count(huntRuns, eq(huntRuns.huntId, paused.id))).toBe(0);
+    expect(await db.$count(huntRuns, eq(huntRuns.huntId, fresh.id))).toBe(1);
 
     const again = await runHuntsCron(new NextRequest("http://localhost/api/cron/run-hunts", { headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` } }));
     expect(await again.json()).toMatchObject({ due: 0, ran: 0 });
@@ -336,14 +346,14 @@ describe("saved hunts (real database)", () => {
     const hunt = await create(tenant.id);
     const other = await create(tenant.id);
     const data = (huntId: string, i: number) => ({ huntId, tenantId: tenant.id, startedAt: new Date(Date.UTC(2026, 0, 1) + i * 1000), queryVersion: 1, query, sampleDetectionIds: [], trigger: "schedule" });
-    await prisma.huntRun.createMany({ data: Array.from({ length: HUNT_RUNS_KEPT + 5 }, (_, i) => data(hunt.id, i)) });
-    await prisma.huntRun.createMany({ data: [data(other.id, 0)] });
+    await db.insert(huntRuns).values(Array.from({ length: HUNT_RUNS_KEPT + 5 }, (_, i) => data(hunt.id, i)));
+    await db.insert(huntRuns).values([data(other.id, 0)]);
 
     expect(await pruneHuntRuns(db)).toBe(5);
-    expect(await prisma.huntRun.count({ where: { huntId: hunt.id } })).toBe(HUNT_RUNS_KEPT);
-    const oldest = await prisma.huntRun.findFirstOrThrow({ where: { huntId: hunt.id }, orderBy: { startedAt: "asc" } });
-    expect(oldest.startedAt).toEqual(new Date(Date.UTC(2026, 0, 1) + 5 * 1000));
-    expect(await prisma.huntRun.count({ where: { huntId: other.id } })).toBe(1);
+    expect(await db.$count(huntRuns, eq(huntRuns.huntId, hunt.id))).toBe(HUNT_RUNS_KEPT);
+    const oldest = await db.query.huntRuns.findFirst({ where: eq(huntRuns.huntId, hunt.id), orderBy: asc(huntRuns.startedAt) });
+    expect(oldest?.startedAt).toEqual(new Date(Date.UTC(2026, 0, 1) + 5 * 1000));
+    expect(await db.$count(huntRuns, eq(huntRuns.huntId, other.id))).toBe(1);
   });
 
   it("deleting a hunt deletes its history", async () => {
@@ -351,7 +361,7 @@ describe("saved hunts (real database)", () => {
     const hunt = await create(tenant.id);
     await runHuntRoute(req(`/api/hunts/${hunt.id}/run`, tenant.id, "POST"), ctx(hunt.id));
     expect((await deleteHunt(req(`/api/hunts/${hunt.id}`, tenant.id, "DELETE"), ctx(hunt.id))).status).toBe(204);
-    expect(await prisma.huntRun.count()).toBe(0);
+    expect(await db.$count(huntRuns)).toBe(0);
   });
 
 describe("POST /api/hunts/[id]/graduate (#618)", () => {
@@ -441,7 +451,7 @@ describe("POST /api/hunts/[id]/graduate (#618)", () => {
     const tenant = await createTestTenant();
     const hunt = await huntWithRun(tenant.id);
     await runHuntRoute(req(`/api/hunts/${hunt.id}/run`, tenant.id, "POST"), ctx(hunt.id));
-    await prisma.hunt.update({ where: { id: hunt.id }, data: { query: { version: 99 } } });
+    await db.update(hunts).set({ query: { version: 99 } }).where(eq(hunts.id, hunt.id));
 
     const res = await graduate(hunt.id, tenant.id, { platform: "linux" });
     expect(res.status).toBe(422);

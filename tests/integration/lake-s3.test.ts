@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { CreateBucketCommand, DeleteBucketCommand, DeleteObjectsCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
 import { parquetReadObjects } from "hyparquet";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { lakeStoreFromEnv } from "@/lib/lake/env";
 import type { LakeStore } from "@/lib/lake/store";
 import { drainLakeQueue, enqueueLakeBatch } from "@/lib/lake/writer";
@@ -11,6 +12,7 @@ import { compactLake } from "@/lib/lake/compaction";
 import { lakeCompactionIoFromEnv } from "@/lib/lake/env";
 import { queryLake } from "@/lib/lake/query";
 import { db } from "@/lib/db";
+import { lakeCompactions, lakeDeletions, tenants } from "@/lib/db/schema";
 
 /**
  * Against a real S3-compatible server. Skipped unless LAKE_S3_TEST_ENDPOINT is set (for example
@@ -58,15 +60,14 @@ describe.skipIf(!ENDPOINT)("the lake on an S3-compatible server", () => {
   beforeEach(async () => {
     await emptyBucket();
     await cleanDatabase();
-    await prisma.lakeDeletion.deleteMany();
-    await prisma.lakeCompaction.deleteMany();
+    await db.delete(lakeDeletions);
+    await db.delete(lakeCompactions);
   });
   afterAll(async () => {
     await emptyBucket();
     await admin!.send(new DeleteBucketCommand({ Bucket: BUCKET })).catch(() => {});
-    await prisma.lakeDeletion.deleteMany();
+    await db.delete(lakeDeletions);
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("round-trips put, list and delete, and a missing key deletes quietly", async () => {
@@ -105,7 +106,7 @@ describe.skipIf(!ENDPOINT)("the lake on an S3-compatible server", () => {
     const store = storeFor("lake");
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
-    await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 30 } });
+    await db.update(tenants).set({ lakeRetentionDays: 30 }).where(eq(tenants.id, tenant.id));
     const old = new Date(NOW.getTime() - 60 * DAY);
     const fresh = new Date(NOW.getTime() - 1 * DAY);
     const ev = (at: Date, image: string) => ({ type: "exec", meta: { comm: "bash", timestamp_ns: at.getTime() * 1_000_000 }, image_path: image });
@@ -128,7 +129,7 @@ describe.skipIf(!ENDPOINT)("the lake on an S3-compatible server", () => {
     const result = await pruneLake(db, store, NOW);
     expect(result).toMatchObject({ partitionsDeleted: 1, filesDeleted: 1, notEmpty: 0 });
     expect((await store.list(`tenant=${tenant.id}/`)).map((f) => f.key)).toEqual([freshFile.key]);
-    const record = await prisma.lakeDeletion.findFirstOrThrow();
+    const record = await db.query.lakeDeletions.findFirst();
     expect(record).toMatchObject({ tenantId: tenant.id, date: "2026-08-30", objectCount: 1, verifiedEmpty: true });
   });
 
