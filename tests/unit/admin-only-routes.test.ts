@@ -4,13 +4,17 @@ import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 
 // Route logic runs against a mocked Prisma client, so these need no database.
-const db = vi.hoisted(() => ({
-  agent: { findFirst: vi.fn(), update: vi.fn() },
-  corpusVersion: { findUnique: vi.fn(), findUniqueOrThrow: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
-  corpusSample: { findMany: vi.fn() },
-  auditLog: { create: vi.fn() },
-  member: { findFirst: vi.fn() },
-}));
+const db = vi.hoisted(() => {
+  const client = {
+    agent: { findFirst: vi.fn(), update: vi.fn() },
+    corpusVersion: { findUnique: vi.fn(), findUniqueOrThrow: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+    corpusSample: { findMany: vi.fn() },
+    auditLog: { create: vi.fn() },
+    member: { findFirst: vi.fn() },
+  };
+  // An interactive transaction runs its callback on the same mocked client.
+  return { ...client, $transaction: async <T>(fn: (tx: typeof client) => Promise<T>) => fn(client) };
+});
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
 import { POST as assignRing } from "@/app/api/agents/[agentId]/ring/route";
@@ -101,7 +105,7 @@ describe("agents/[agentId]/ring and corpus/finalize require the admin role (#837
     );
   });
 
-  it("reopens the version when the export fails, and does not when the audit log fails", async () => {
+  it("reopens the version when the export fails, and when the audit row fails with the finalize", async () => {
     // A regular file where the export directory must go makes `mkdir` throw.
     mkdirSync(join(sandbox, "storage"), { recursive: true });
     writeFileSync(join(sandbox, "storage", "corpus"), "not a directory");
@@ -116,8 +120,10 @@ describe("agents/[agentId]/ring and corpus/finalize require the admin role (#837
     db.corpusVersion.updateMany.mockClear();
     db.auditLog.create.mockRejectedValue(new Error("audit down"));
     expect((await finalizeCorpus(finalizeReq())).status).toBe(500);
-    // claim + finalized write, no reopen: the version is already finalized.
-    expect(db.corpusVersion.updateMany).toHaveBeenCalledTimes(2);
+    // The audit row is written in the finalize's transaction, which a failed insert rolls back:
+    // claim, finalized write, then the reopen of the claim.
+    expect(db.corpusVersion.updateMany).toHaveBeenCalledTimes(3);
+    expect(db.corpusVersion.updateMany.mock.calls[2][0].data).toMatchObject({ status: "collecting" });
   });
 
   it("answers 409 when the claim was taken over during the export, and leaves the new owner's claim alone", async () => {

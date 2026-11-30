@@ -217,6 +217,24 @@ describe("GET /api/release/artifact", () => {
     expect(res.status).toBe(502);
   });
 
+  it("sends the bytes as an octet stream with their length", async () => {
+    const res = await serve("release_version=2&path=watchdog");
+    expect(res.headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(res.headers.get("Content-Length")).toBe(String(WATCHDOG_BYTES.length));
+  });
+
+  it("names the parameter it refuses", async () => {
+    expect(await (await serve("release_version=1.5&path=agent")).json()).toEqual({
+      error: "Missing or invalid 'release_version' query parameter",
+    });
+    expect(await (await serve("release_version=2")).json()).toEqual({ error: "Missing 'path' query parameter" });
+  });
+
+  it("names both hashes on a mismatch", async () => {
+    const res = await serve(`release_version=2&path=agent&sha256=${"b".repeat(64)}`);
+    expect(await res.json()).toEqual({ error: "Hash mismatch", expected: "b".repeat(64), actual: sha(AGENT_BYTES) });
+  });
+
   it("is 404 when the manifest lists a file that is missing from storage", async () => {
     const manifest = manifestJson();
     store(manifest, { watchdog: WATCHDOG_BYTES });

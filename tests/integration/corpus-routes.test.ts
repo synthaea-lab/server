@@ -321,6 +321,22 @@ describe("POST /api/corpus/finalize", () => {
     expect(body.details[0].path).toEqual(["version"]);
   });
 
+  it("answers a malformed JSON body with 500 (current behavior, see SV-005)", async () => {
+    const { tenantId, userId } = await tenantWithMember("admin");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const res = await finalize(
+      new NextRequest("http://localhost/api/corpus/finalize", {
+        method: "POST",
+        headers: createTenantHeaders(tenantId, userId),
+        body: "{not json",
+      })
+    );
+
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "Internal server error" });
+  });
+
   it("answers 404 for a version the tenant does not have, including another tenant's", async () => {
     const { tenantId, userId } = await tenantWithMember("admin");
     const other = await createTestTenant();

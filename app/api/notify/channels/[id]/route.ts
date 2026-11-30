@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
+import type { NotificationChannel, Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { requireTenantAdmin } from "@/lib/access/admin-auth";
-import { EVENTS, CRON_PERIOD_SECONDS } from "@/lib/notify/outbox";
-import { sealSecret, currentKey } from "@/lib/notify/secret";
-import { resendFailed } from "@/lib/notify/outbox";
+import { recordAudit } from "@/lib/audit";
+import { invalidRequest } from "@/lib/http/handler";
+import { EVENTS, CRON_PERIOD_SECONDS, resendFailed } from "@/lib/notify/outbox";
+import { sealSecret } from "@/lib/notify/secret";
 import { channelView, newSigningSecret } from "@/lib/notify/channels";
+import { ownsEveryHunt } from "@/lib/notify/channel-store";
+import { DISABLED_CHANNEL, enabledChannel, rotatedSecret, updatedSubscription } from "@/lib/notify/channel-changes";
 
 const PatchSchema = z
   .object({
@@ -15,6 +19,18 @@ const PatchSchema = z
     cooldownSeconds: z.number().int().min(CRON_PERIOD_SECONDS).max(86_400).optional(),
   })
   .strict();
+
+type PatchRequest = z.infer<typeof PatchSchema>;
+
+/**
+ * What an action changes on the row, and what its answer adds to the channel: the new secret
+ * once (`rotate_secret`), or how many rows went back in the queue (`resend_failed`).
+ */
+type ChannelChange = {
+  data: Prisma.NotificationChannelUpdateInput;
+  rotation?: { secret: string; previousSecretValidUntil: Date };
+  resent?: number;
+};
 
 type Ctx = { params: { id: string } };
 
@@ -31,71 +47,25 @@ export async function PATCH(req: NextRequest, { params }: Ctx) {
     const { tenantId, userId } = authed;
 
     const parsed = PatchSchema.safeParse(await req.json().catch(() => null));
-    if (!parsed.success) {
-      return NextResponse.json({ error: "Invalid request", details: parsed.error.errors }, { status: 400 });
-    }
-    const { action, events, huntIds, cooldownSeconds } = parsed.data;
+    if (!parsed.success) return invalidRequest(parsed.error);
+    const { action } = parsed.data;
 
     const channel = await prisma.notificationChannel.findFirst({ where: { id: params.id, tenantId } });
     if (!channel) return NextResponse.json({ error: "Channel not found" }, { status: 404 });
 
-    let data: Record<string, unknown> = {};
-    let secret: string | undefined;
-    let resent: number | undefined;
-    if (action === "resend_failed") {
-      // The console's "send again". A failed row that a later row of the same
-      // subject has superseded stays as it is: a receiver would discard it by `seq` anyway.
-      resent = await resendFailed(prisma, channel.id, new Date());
-    } else if (action === "enable") data = { status: "active", pauseCountFrom: new Date() };
-    else if (action === "disable") data = { status: "disabled" };
-    else if (action === "rotate_secret") {
-      if (!currentKey()) {
-        return NextResponse.json({ error: "Notifications are not configured on this server" }, { status: 503 });
-      }
-      secret = newSigningSecret();
-      const sealed = sealSecret(secret, channel.id)!;
-      // For 24 hours both secrets sign, so a receiver that has not switched yet keeps working
-      // (the header carries `v1=<new>,v1=<old>`); the delivery cron forgets the old one after.
-      data = {
-        secretKeyId: sealed.keyId,
-        secretSealed: sealed.sealed,
-        prevSecretKeyId: channel.secretKeyId,
-        prevSecretSealed: channel.secretSealed,
-        prevSecretUntil: new Date(Date.now() + 24 * 3_600_000),
-      };
-    } else {
-      if (huntIds && huntIds.length > 0) {
-        const own = await prisma.hunt.count({ where: { tenantId, id: { in: huntIds } } });
-        if (own !== new Set(huntIds).size) return NextResponse.json({ error: "Unknown hunt" }, { status: 400 });
-      }
-      data = {
-        ...(events ? { events } : {}),
-        ...(huntIds ? { huntIds } : {}),
-        ...(cooldownSeconds ? { cooldownSeconds } : {}),
-      };
-    }
+    const change = await channelChange(channel, parsed.data, tenantId);
+    if (change instanceof NextResponse) return change;
 
-    const updated = await prisma.notificationChannel.update({ where: { id: channel.id }, data });
-    await prisma.auditLog.create({
-      data: {
-        tenantId,
-        userId,
-        action: `notify.channel.${action}`,
-        resource: `notification_channels/${channel.id}`,
-        // Never the secret or the URL path.
-        details: {
-          events: updated.events,
-          huntIds: updated.huntIds,
-          status: updated.status,
-          ...(resent !== undefined ? { resent } : {}),
-        },
-      },
+    const updated = await prisma.notificationChannel.update({ where: { id: channel.id }, data: change.data });
+    await recordAudit(prisma, {
+      tenantId,
+      userId,
+      action: `notify.channel.${action}`,
+      resource: `notification_channels/${channel.id}`,
+      // Never the secret or the URL path.
+      details: { events: updated.events, huntIds: updated.huntIds, status: updated.status, ...resentCount(change) },
     });
-    return NextResponse.json({
-      channel: channelView(updated),
-      ...(secret ? { secret, previousSecretValidUntil: data.prevSecretUntil } : {}),
-      ...(resent !== undefined ? { resent } : {}),
-    });
+    return NextResponse.json({ channel: channelView(updated), ...change.rotation, ...resentCount(change) });
   } catch (error) {
     console.error("Update notification channel error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
@@ -113,18 +83,57 @@ export async function DELETE(req: NextRequest, { params }: Ctx) {
     if (!channel) return NextResponse.json({ error: "Channel not found" }, { status: 404 });
 
     await prisma.notificationChannel.delete({ where: { id: channel.id } });
-    await prisma.auditLog.create({
-      data: {
-        tenantId,
-        userId,
-        action: "notify.channel.delete",
-        resource: `notification_channels/${channel.id}`,
-        details: { host: channel.host },
-      },
+    await recordAudit(prisma, {
+      tenantId,
+      userId,
+      action: "notify.channel.delete",
+      resource: `notification_channels/${channel.id}`,
+      details: { host: channel.host },
     });
     return NextResponse.json({ status: "deleted" });
   } catch (error) {
     console.error("Delete notification channel error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
+}
+
+/** The change `request.action` makes to `channel`, or the refusal to make it. */
+async function channelChange(
+  channel: NotificationChannel,
+  request: PatchRequest,
+  tenantId: string
+): Promise<ChannelChange | NextResponse> {
+  const now = new Date();
+  switch (request.action) {
+    case "resend_failed":
+      // The console's "send again". A failed row that a later row of the same
+      // subject has superseded stays as it is: a receiver would discard it by `seq` anyway.
+      return { data: {}, resent: await resendFailed(prisma, channel.id, now) };
+    case "enable":
+      return { data: enabledChannel(now) };
+    case "disable":
+      return { data: DISABLED_CHANNEL };
+    case "rotate_secret":
+      return secretRotation(channel, now);
+    case "update":
+      if (!(await ownsEveryHunt(prisma, tenantId, request.huntIds ?? []))) {
+        return NextResponse.json({ error: "Unknown hunt" }, { status: 400 });
+      }
+      return { data: updatedSubscription(request) };
+  }
+}
+
+/** A new signing secret for `channel`, sealed; refused while no sealing key is configured. */
+function secretRotation(channel: NotificationChannel, now: Date): ChannelChange | NextResponse {
+  const secret = newSigningSecret();
+  const sealed = sealSecret(secret, channel.id);
+  if (!sealed) {
+    return NextResponse.json({ error: "Notifications are not configured on this server" }, { status: 503 });
+  }
+  const data = rotatedSecret(channel, sealed, now);
+  return { data, rotation: { secret, previousSecretValidUntil: data.prevSecretUntil } };
+}
+
+function resentCount({ resent }: ChannelChange): { resent?: number } {
+  return resent === undefined ? {} : { resent };
 }

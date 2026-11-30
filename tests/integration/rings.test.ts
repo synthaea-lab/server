@@ -55,6 +55,35 @@ describe("Canary rings (real database)", () => {
       ).toBe(1);
     });
 
+    it("answers with the moved agent and audits who moved it from where to where", async () => {
+      const admin = await createTestMember();
+      const agent = await createTestAgent(admin.tenantId, "agent-1");
+
+      const body = await (await assign(admin, agent.id, "canary_1")).json();
+
+      expect(body.agent).toMatchObject({ id: agent.id, ring: "canary_1" });
+      const audit = await prisma.auditLog.findFirstOrThrow({ where: { action: "agent.ring.assignment" } });
+      expect(audit).toMatchObject({ tenantId: admin.tenantId, userId: admin.userId, resource: `agents/${agent.id}` });
+      expect(audit.details).toEqual({
+        agentId: agent.id,
+        enrollmentId: "agent-1",
+        hostname: agent.hostname,
+        previousRing: "prod",
+        newRing: "canary_1",
+      });
+    });
+
+    it("refuses a ring outside the domain with 400 and moves nothing", async () => {
+      const admin = await createTestMember();
+      const agent = await createTestAgent(admin.tenantId, "agent-1");
+
+      const res = await assign(admin, agent.id, "canary_9");
+
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe("Invalid request");
+      expect((await prisma.agent.findUniqueOrThrow({ where: { id: agent.id } })).ring).toBe("prod");
+    });
+
     it("answers 404 for another tenant's agent and leaves it in its ring", async () => {
       const admin = await createTestMember();
       const other = await createTestTenant();

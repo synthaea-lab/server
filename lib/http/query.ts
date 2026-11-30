@@ -7,6 +7,17 @@ export type LimitBounds = {
 };
 
 const WHOLE_NUMBER = /^-?\d+$/;
+const DIGITS = /^\d+$/;
+
+/**
+ * A query parameter that must be a count from 1 up: digits only (no sign, point or exponent),
+ * within the safe integers. `undefined` when it is absent or anything else.
+ */
+export function parsePositiveInteger(raw: string | null): number | undefined {
+  if (raw === null || !DIGITS.test(raw)) return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+}
 
 /**
  * The `limit` query parameter as a row count for `take`: `fallback` when it is absent or not a

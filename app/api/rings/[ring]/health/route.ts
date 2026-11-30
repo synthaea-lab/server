@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { analystMarkedFalsePositive } from "@/lib/cases/detection-verdict";
 import { prisma } from "@/lib/prisma";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { RINGS, isRing } from "@/lib/content/rings";
-
-const SILENCE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+import { latestContentRelease, loadRingActivity, ringHealthSummary } from "@/lib/fleet/ring-health";
 
 /**
  * GET /api/rings/{ring}/health
@@ -19,7 +17,8 @@ const SILENCE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
  *   silentRate: number,
  *   contentRelease: { releaseVersion, status, releasedAt } for the latest release,
  *   recentDetections: number,
- *   falsePositives: number
+ *   falsePositives: number,
+ *   healthStatus: "healthy" | "degraded" | "unhealthy"
  * }
  */
 export async function GET(
@@ -32,7 +31,6 @@ export async function GET(
     const { tenantId } = authed;
     const { ring } = params;
 
-    // Validate ring parameter
     if (!isRing(ring)) {
       return NextResponse.json(
         { error: "Invalid ring", validRings: RINGS },
@@ -40,83 +38,19 @@ export async function GET(
       );
     }
 
-    // Count agents in ring
-    const totalAgents = await prisma.agent.count({
-      where: { tenantId, ring },
-    });
-
-    // Count healthy agents (heartbeat within last 5 minutes)
-    const healthyThreshold = new Date(Date.now() - SILENCE_THRESHOLD_MS);
-    const healthyAgents = await prisma.agent.count({
-      where: {
-        tenantId,
-        ring,
-        lastSeen: { gte: healthyThreshold },
-      },
-    });
-
-    const silentAgents = totalAgents - healthyAgents;
-    const silentRate = totalAgents > 0 ? silentAgents / totalAgents : 0;
-
-    // Report the latest release, including halted and rolled-back releases, so
-    // this endpoint does not hide a halt by showing the previous active row.
-    const contentRelease = await prisma.contentRelease.findFirst({
-      where: {
-        tenantId,
-        ring,
-      },
-      orderBy: { releaseVersion: "desc" },
-      select: {
-        releaseVersion: true,
-        status: true,
-        releasedAt: true,
-      },
-    });
-
-    // Get agents in this ring
-    const agents = await prisma.agent.findMany({
-      where: { tenantId, ring },
-      select: { id: true },
-    });
-    const agentIds = agents.map((a) => a.id);
-
-    // Count recent detections from agents in this ring (last 24 hours)
-    const recentDetections = await prisma.detection.count({
-      where: {
-        tenantId,
-        agentId: { in: agentIds },
-        timestamp: {
-          gte: new Date(Date.now() - 24 * 60 * 60 * 1000),
-        },
-      },
-    });
-
-    const falsePositives = await prisma.detection.count({
-      where: {
-        tenantId,
-        agentId: { in: agentIds },
-        timestamp: {
-          gte: new Date(Date.now() - 24 * 60 * 60 * 1000),
-        },
-        ...analystMarkedFalsePositive,
-      },
-    });
-
+    const activity = await loadRingActivity(prisma, tenantId, ring, new Date());
+    const contentRelease = await latestContentRelease(prisma, tenantId, ring);
+    const { silentAgents, silentRate, healthStatus } = ringHealthSummary(activity);
     return NextResponse.json({
       ring,
-      totalAgents,
-      healthyAgents,
+      totalAgents: activity.totalAgents,
+      healthyAgents: activity.healthyAgents,
       silentAgents,
-      silentRate: Math.round(silentRate * 100) / 100,
+      silentRate,
       contentRelease,
-      recentDetections,
-      falsePositives,
-      healthStatus:
-        silentRate > 0.05
-          ? "unhealthy"
-          : silentRate > 0.02
-          ? "degraded"
-          : "healthy",
+      recentDetections: activity.recentDetections,
+      falsePositives: activity.falsePositives,
+      healthStatus,
     });
   } catch (error) {
     console.error("Ring health query error:", error);

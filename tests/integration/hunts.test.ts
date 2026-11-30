@@ -436,6 +436,19 @@ describe("POST /api/hunts/[id]/graduate (#618)", () => {
     expect(text).toContain(`hosts, first ${at.toISOString().slice(0, 10)}\ndomain:c2.evil.example`);
   });
 
+  it("is a 422 with the reason when the hunt's stored query no longer parses", async () => {
+    const tenant = await createTestTenant();
+    const hunt = await huntWithRun(tenant.id);
+    await runHuntRoute(req(`/api/hunts/${hunt.id}/run`, tenant.id, "POST"), ctx(hunt.id));
+    await prisma.hunt.update({ where: { id: hunt.id }, data: { query: { version: 99 } } });
+
+    const res = await graduate(hunt.id, tenant.id, { platform: "linux" });
+    expect(res.status).toBe(422);
+    const body = await res.json();
+    expect(body.error).toBe("The hunt's stored query no longer parses; edit the hunt first");
+    expect(body.problems).toHaveLength(1);
+  });
+
   it("is a 400 for a bad body and a 404 for another tenant's hunt", async () => {
     const tenant = await createTestTenant();
     const other = await createTestTenant();

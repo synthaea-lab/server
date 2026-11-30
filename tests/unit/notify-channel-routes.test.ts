@@ -177,6 +177,44 @@ describe("notification channel routes", () => {
     expect(db.auditLog.count.mock.calls[0][0].where).toMatchObject({ tenantId: "t1", action: "notify.channel.test" });
   });
 
+  it("update changes only the fields it is given and refuses another tenant's hunt", async () => {
+    const huntId = "0b7f3a52-1b0e-4a53-9f65-2f4d3c1e9a10";
+    db.hunt.count.mockResolvedValue(0);
+    const refused = await PATCH(r("PATCH", { action: "update", huntIds: [huntId] }), ctx);
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({ error: "Unknown hunt" });
+    expect(db.notificationChannel.update).not.toHaveBeenCalled();
+
+    db.hunt.count.mockResolvedValue(1);
+    const res = await PATCH(r("PATCH", { action: "update", huntIds: [huntId], cooldownSeconds: 3600 }), ctx);
+    expect(res.status).toBe(200);
+    expect(db.notificationChannel.update.mock.calls[0][0]).toEqual({ where: { id: "c1" }, data: { huntIds: [huntId], cooldownSeconds: 3600 } });
+    expect(Object.keys(await res.json())).toEqual(["channel"]);
+    expect(db.auditLog.create.mock.calls[0][0].data).toEqual({
+      tenantId: "t1",
+      userId: "u1",
+      action: "notify.channel.update",
+      resource: "notification_channels/c1",
+      details: { events: ["host.degraded"], huntIds: [huntId], status: "active" },
+    });
+  });
+
+  it("rotate answers when the previous secret stops signing, and is refused without a key", async () => {
+    const body = await (await PATCH(r("PATCH", { action: "rotate_secret" }), ctx)).json();
+    expect(Object.keys(body)).toEqual(["channel", "secret", "previousSecretValidUntil"]);
+    expect(new Date(body.previousSecretValidUntil).getTime()).toBeGreaterThan(Date.now());
+    delete process.env.NOTIFY_SECRET_KEY;
+    const refused = await PATCH(r("PATCH", { action: "rotate_secret" }), ctx);
+    expect(refused.status).toBe(503);
+    expect(await refused.json()).toEqual({ error: "Notifications are not configured on this server" });
+  });
+
+  it("refuses an unknown action or field with 400 before looking the channel up", async () => {
+    expect((await PATCH(r("PATCH", { action: "explode" }), ctx)).status).toBe(400);
+    expect((await PATCH(r("PATCH", { action: "update", url: "https://x.example/" }), ctx)).status).toBe(400);
+    expect(db.notificationChannel.findFirst).not.toHaveBeenCalled();
+  });
+
   it("looks a channel up inside the caller's tenant only", async () => {
     db.notificationChannel.findFirst.mockResolvedValue(null);
     expect((await PATCH(r("PATCH", { action: "disable" }), ctx)).status).toBe(404);

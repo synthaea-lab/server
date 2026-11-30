@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type LimitBounds, parseLimit } from "@/lib/http/query";
+import { type LimitBounds, parseLimit, parsePositiveInteger } from "@/lib/http/query";
 
 const BOUNDS: LimitBounds = { fallback: 50, max: 1000 };
 
@@ -26,5 +26,16 @@ describe("parseLimit", () => {
     expect(limitOf("limit=0")).toBe(1);
     expect(limitOf("limit=-3")).toBe(1);
     expect(limitOf("limit=-3", { ...BOUNDS, min: 5 })).toBe(5);
+  });
+});
+
+describe("parsePositiveInteger", () => {
+  it("reads a count from 1 up", () => {
+    expect(parsePositiveInteger("1")).toBe(1);
+    expect(parsePositiveInteger("42")).toBe(42);
+  });
+
+  it.each([null, "", "0", "-1", "+1", "1.5", "1e3", " 7", "abc", "9007199254740992"])("refuses %j", (raw) => {
+    expect(parsePositiveInteger(raw)).toBeUndefined();
   });
 });

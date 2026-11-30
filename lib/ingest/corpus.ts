@@ -1,8 +1,9 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import fs from "fs/promises";
 import path from "path";
-import crypto from "crypto";
+import { recordAudit } from "@/lib/audit";
 import { corpusExportDir } from "@/lib/content/storage-paths";
+import { exportCorpus } from "@/lib/ingest/corpus-export";
 
 /** Lifecycle of a corpus version: `collecting` to `finalizing` to `finalized` (`archived` is set elsewhere). */
 export const CORPUS_VERSION_STATUSES = ["collecting", "finalizing", "finalized", "archived"] as const;
@@ -115,7 +116,7 @@ export type ClaimForFinalizeResult =
   | { outcome: "notCollecting"; status: string };
 
 /** Thrown when this finalize no longer owns the claim (another finalize took it over). */
-export class FinalizeClaimLostError extends Error {}
+class FinalizeClaimLostError extends Error {}
 
 /**
  * Claims a tenant's version for finalize: `collecting` to `finalizing`, stamping
@@ -170,51 +171,89 @@ export interface ExportedCorpusVersion {
   exportSha256: string;
 }
 
+export type FinalizeCorpusOutcome =
+  | { outcome: "finalized"; exported: ExportedCorpusVersion }
+  | { outcome: "notFound" }
+  | { outcome: "notCollecting"; status: string }
+  | { outcome: "claimLost" };
+
+type FinalizeRequest = { tenantId: string; userId: string; versionNumber: number };
+type HeldClaim = FinalizeRequest & { versionId: string; claimedAt: Date };
+
+/**
+ * Finalizes a tenant's corpus version: claims it, exports its samples to JSONL and marks it
+ * `finalized` with its audit row. `claimLost` when another finalize took the claim over
+ * mid-export. On any other failure the version is reopened, so submits and a retry work again,
+ * and the error is rethrown.
+ */
+export async function finalizeCorpus(db: PrismaClient, request: FinalizeRequest): Promise<FinalizeCorpusOutcome> {
+  // Claimed before the export (see `claimForFinalize`): the export then reads every sample that
+  // `sampleCount` counts. A claim left by a process that died is taken over.
+  const claim = await claimForFinalize(db, request.tenantId, request.versionNumber);
+  if (claim.outcome !== "claimed") return claim;
+  const held = { ...request, versionId: claim.versionId, claimedAt: claim.claimedAt };
+  try {
+    return { outcome: "finalized", exported: await exportCorpusVersion(db, held) };
+  } catch (error) {
+    if (error instanceof FinalizeClaimLostError) return { outcome: "claimLost" };
+    await reopenAfterFailedFinalize(db, held.versionId, held.claimedAt);
+    throw error;
+  }
+}
+
 /**
  * Exports a claimed version to JSONL under `storage/corpus/<tenantId>`, then marks it
  * `finalized`. The caller holds the claim, so no sample is added meanwhile. Throws
  * `FinalizeClaimLostError` if the claim was taken over, before it writes the `finalized` state.
  */
-export async function exportCorpusVersion(
-  db: PrismaClient,
-  claim: { tenantId: string; versionId: string; versionNumber: number; claimedAt: Date }
-): Promise<ExportedCorpusVersion> {
-  const { tenantId, versionId, versionNumber, claimedAt } = claim;
+async function exportCorpusVersion(db: PrismaClient, claim: HeldClaim): Promise<ExportedCorpusVersion> {
   const samples = await db.corpusSample.findMany({
-    where: { corpusVersionId: versionId },
+    where: { corpusVersionId: claim.versionId },
     orderBy: { timestamp: "asc" },
     select: { timestamp: true, eventType: true, event: true, agentId: true },
   });
+  const exported = exportCorpus(samples);
+  const exportUrl = await writeCorpusExport(claim.tenantId, claim.versionNumber, exported.bytes);
+  return db.$transaction((tx) => markFinalized(tx, claim, { exportUrl, exportSha256: exported.sha256 }));
+}
 
+/** Writes a version's export file and answers the URL it is served at. */
+async function writeCorpusExport(tenantId: string, versionNumber: number, bytes: Buffer): Promise<string> {
   const exportDir = corpusExportDir(tenantId);
   await fs.mkdir(exportDir, { recursive: true });
   const exportFilename = `corpus-v${versionNumber}.jsonl`;
-  const exportPath = path.join(exportDir, exportFilename);
+  await fs.writeFile(path.join(exportDir, exportFilename), bytes);
+  return `/storage/corpus/${tenantId}/${exportFilename}`;
+}
 
-  // One JSON object per line.
-  const jsonlLines = samples.map((sample) =>
-    JSON.stringify({
-      timestamp: sample.timestamp.toISOString(),
-      event_type: sample.eventType,
-      event: sample.event,
-      agent_id: sample.agentId,
-    })
-  );
-  await fs.writeFile(exportPath, jsonlLines.join("\n") + "\n", "utf-8");
-
-  const fileBuffer = await fs.readFile(exportPath);
-  const exportSha256 = crypto.createHash("sha256").update(fileBuffer).digest("hex");
-  const exportUrl = `/storage/corpus/${tenantId}/${exportFilename}`;
-
-  const finalized = await db.corpusVersion.updateMany({
-    where: { id: versionId, status: "finalizing", finalizingSince: claimedAt },
-    data: { status: "finalized", collectionEnd: new Date(), exportUrl, exportSha256, finalizingSince: null },
+/**
+ * Moves a version this finalize still holds to `finalized` and writes its audit row, in `tx`:
+ * a finalize never lands without its audit row, and a failed audit leaves the claim for the
+ * caller to reopen.
+ */
+async function markFinalized(
+  tx: Prisma.TransactionClient,
+  claim: HeldClaim,
+  file: { exportUrl: string; exportSha256: string }
+): Promise<ExportedCorpusVersion> {
+  const finalized = await tx.corpusVersion.updateMany({
+    where: { id: claim.versionId, status: "finalizing", finalizingSince: claim.claimedAt },
+    data: { status: "finalized", collectionEnd: new Date(), ...file, finalizingSince: null },
   });
   if (finalized.count === 0) throw new FinalizeClaimLostError();
 
-  const stored = await db.corpusVersion.findUniqueOrThrow({
-    where: { id: versionId },
+  const stored = await tx.corpusVersion.findUniqueOrThrow({
+    where: { id: claim.versionId },
     select: { sampleCount: true },
   });
-  return { sampleCount: stored.sampleCount, exportUrl, exportSha256 };
+  const exported = { sampleCount: stored.sampleCount, ...file };
+  await recordAudit(tx, {
+    tenantId: claim.tenantId,
+    userId: claim.userId,
+    action: "corpus.version.finalize",
+    resource: `corpus_versions/${claim.versionId}`,
+    details: { version: claim.versionNumber, ...exported },
+  });
+  return exported;
 }
+
