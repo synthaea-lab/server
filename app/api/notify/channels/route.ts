@@ -102,28 +102,32 @@ async function createChannel(
   if (!sealedSecret || !sealedUrl) return notConfigured();
   const host = new URL(url).host;
 
-  const created = await createChannelUnderCap(prisma, {
-    id,
-    tenantId: caller.tenantId,
-    host,
-    urlKeyId: sealedUrl.keyId,
-    urlSealed: sealedUrl.sealed,
-    secretKeyId: sealedSecret.keyId,
-    secretSealed: sealedSecret.sealed,
-    events,
-    huntIds,
-    ...(cooldownSeconds ? { cooldownSeconds } : {}),
-    createdBy: caller.userId,
+  const created = await prisma.$transaction(async (tx) => {
+    const creation = await createChannelUnderCap(tx, {
+      id,
+      tenantId: caller.tenantId,
+      host,
+      urlKeyId: sealedUrl.keyId,
+      urlSealed: sealedUrl.sealed,
+      secretKeyId: sealedSecret.keyId,
+      secretSealed: sealedSecret.sealed,
+      events,
+      huntIds,
+      ...(cooldownSeconds ? { cooldownSeconds } : {}),
+      createdBy: caller.userId,
+    });
+    if (creation.outcome === "created") {
+      await recordAudit(tx, {
+        ...caller,
+        action: "notify.channel.create",
+        resource: `notification_channels/${id}`,
+        details: { host, events, huntIds },
+      });
+    }
+    return creation;
   });
   if (created.outcome === "capReached") {
     return NextResponse.json({ error: `At most ${CHANNELS_PER_TENANT} channels per tenant` }, { status: 409 });
   }
-
-  await recordAudit(prisma, {
-    ...caller,
-    action: "notify.channel.create",
-    resource: `notification_channels/${id}`,
-    details: { host, events, huntIds },
-  });
   return NextResponse.json({ channel: channelView(created.channel), secret }, { status: 201 });
 }

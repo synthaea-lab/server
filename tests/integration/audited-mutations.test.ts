@@ -30,11 +30,25 @@ vi.mock("@/lib/content/release-manifest", () => ({
   loadReleaseArtifact: async () => ({ ok: true }),
 }));
 
+// Channel creation resolves the target URL; a fixed public address keeps these tests off DNS.
+vi.mock("@/lib/notify/guard", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/notify/guard")>();
+  return {
+    ...real,
+    resolvePublicTarget: (url: string, options?: object) =>
+      real.resolvePublicTarget(url, { ...options, resolve: async () => ["93.184.216.34"] }),
+  };
+});
+
 import { POST as halt } from "@/app/api/content/halt/route";
 import { POST as rollback } from "@/app/api/content/rollback/route";
 import { POST as publishContent } from "@/app/api/content/release/route";
 import { POST as publishBinary } from "@/app/api/release/route";
 import { POST as finalizeCorpus } from "@/app/api/corpus/finalize/route";
+import { POST as assignRing } from "@/app/api/agents/[agentId]/ring/route";
+import { POST as createChannel } from "@/app/api/notify/channels/route";
+import { PATCH as changeChannel, DELETE as deleteChannel } from "@/app/api/notify/channels/[id]/route";
+import { makeChannel, NOTIFY_KEY } from "../helpers/notify";
 
 async function admin() {
   const user = await prisma.user.create({
@@ -63,12 +77,26 @@ const release = (tenantId: string, ring: string, releaseVersion: number, status:
     },
   });
 
-const post = (url: string, a: { tenantId: string; userId: string }, body: unknown) =>
+const send = (method: string, url: string, a: { tenantId: string; userId: string }, body?: unknown) =>
   new NextRequest(`http://localhost${url}`, {
-    method: "POST",
+    method,
     headers: { "x-tenant-id": a.tenantId, "x-user-id": a.userId, "content-type": "application/json" },
-    body: JSON.stringify(body),
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
+
+const post = (url: string, a: { tenantId: string; userId: string }, body: unknown) => send("POST", url, a, body);
+
+/** Runs `call` with every audit insert failing, and the route's error log silenced. */
+async function withFailingAudit(call: () => Promise<Response>): Promise<Response> {
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  fault.failAudit = true;
+  try {
+    return await call();
+  } finally {
+    fault.failAudit = false;
+    errors.mockRestore();
+  }
+}
 
 const statuses = async (tenantId: string) =>
   Object.fromEntries(
@@ -169,6 +197,62 @@ describe("audited control-plane mutations commit with their audit row or not at 
     expect((await publishBinary(post("/api/release", a, body))).status).toBe(200);
     expect(await prisma.binaryRelease.count()).toBe(1);
     expect(await prisma.auditLog.count({ where: { action: "release.create" } })).toBe(1);
+  });
+
+  it("a ring assignment whose audit insert fails leaves the agent in its ring", async () => {
+    const a = await admin();
+    const agent = await prisma.agent.create({
+      data: { tenantId: a.tenantId, enrollmentId: randomUUID(), hostname: "h1", ring: "canary_0", lastSeen: new Date() },
+    });
+    const res = await withFailingAudit(() =>
+      assignRing(post(`/api/agents/${agent.id}/ring`, a, { ring: "prod" }), { params: { agentId: agent.id } })
+    );
+    expect(res.status).toBe(500);
+    expect((await prisma.agent.findUniqueOrThrow({ where: { id: agent.id } })).ring).toBe("canary_0");
+    expect(await prisma.auditLog.count()).toBe(0);
+  });
+
+  describe("notification channels", () => {
+    beforeEach(() => {
+      process.env.NOTIFY_SECRET_KEY = NOTIFY_KEY;
+    });
+    afterAll(() => {
+      delete process.env.NOTIFY_SECRET_KEY;
+    });
+
+    it("a channel whose creation audit fails is not created", async () => {
+      const a = await admin();
+      const body = { url: "https://hooks.example.com/x", events: ["host.silent"] };
+      const res = await withFailingAudit(() => createChannel(post("/api/notify/channels", a, body)));
+      expect(res.status).toBe(500);
+      expect(await prisma.notificationChannel.count()).toBe(0);
+      expect(await prisma.auditLog.count()).toBe(0);
+    });
+
+    it("a channel change whose audit fails leaves the channel as it was", async () => {
+      const a = await admin();
+      const channel = await makeChannel(prisma, a.tenantId);
+      const res = await withFailingAudit(() =>
+        changeChannel(send("PATCH", `/api/notify/channels/${channel.id}`, a, { action: "disable" }), {
+          params: { id: channel.id },
+        })
+      );
+      expect(res.status).toBe(500);
+      const kept = await prisma.notificationChannel.findUniqueOrThrow({ where: { id: channel.id } });
+      expect(kept.status).toBe(channel.status);
+      expect(await prisma.auditLog.count()).toBe(0);
+    });
+
+    it("a channel deletion whose audit fails keeps the channel", async () => {
+      const a = await admin();
+      const channel = await makeChannel(prisma, a.tenantId);
+      const res = await withFailingAudit(() =>
+        deleteChannel(send("DELETE", `/api/notify/channels/${channel.id}`, a), { params: { id: channel.id } })
+      );
+      expect(res.status).toBe(500);
+      expect(await prisma.notificationChannel.count({ where: { id: channel.id } })).toBe(1);
+      expect(await prisma.auditLog.count()).toBe(0);
+    });
   });
 
   it("a corpus finalize whose audit insert fails leaves the version collecting, and a retry finalizes it", async () => {

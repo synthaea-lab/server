@@ -199,7 +199,11 @@ Every administrative change writes an `audit_logs` row with the tenant, user, ac
 details: enrollment, ring assignment, content and binary releases, halt, rollback, auto-halt,
 IOC staging, corpus finalization, notification channel changes, narrative generation, a case's
 status (with the status it replaced) and tenant creation ([`AuditAction`](../lib/audit.ts)). Changes that go through
-[`recordAudit`](../lib/audit.ts) write the row in the same transaction as the change.
+[`recordAudit`](../lib/audit.ts) write the row in the same transaction as the change, so a failed
+audit insert rolls the change back: ring assignment, content and binary releases, halt, rollback,
+corpus finalization, and creating, changing or deleting a notification channel
+([audited-mutations.test.ts](../tests/integration/audited-mutations.test.ts) forces the insert to
+fail for each).
 
 ### Errors
 

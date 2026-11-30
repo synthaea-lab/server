@@ -53,19 +53,22 @@ export async function PATCH(req: NextRequest, { params }: Ctx) {
     const channel = await prisma.notificationChannel.findFirst({ where: { id: params.id, tenantId } });
     if (!channel) return NextResponse.json({ error: "Channel not found" }, { status: 404 });
 
-    const change = await channelChange(channel, parsed.data, tenantId);
-    if (change instanceof NextResponse) return change;
+    // The change (including a resend's requeue) and its audit row commit together or not at all.
+    return await prisma.$transaction(async (tx) => {
+      const change = await channelChange(tx, channel, parsed.data, tenantId);
+      if (change instanceof NextResponse) return change;
 
-    const updated = await prisma.notificationChannel.update({ where: { id: channel.id }, data: change.data });
-    await recordAudit(prisma, {
-      tenantId,
-      userId,
-      action: `notify.channel.${action}`,
-      resource: `notification_channels/${channel.id}`,
-      // Never the secret or the URL path.
-      details: { events: updated.events, huntIds: updated.huntIds, status: updated.status, ...resentCount(change) },
+      const updated = await tx.notificationChannel.update({ where: { id: channel.id }, data: change.data });
+      await recordAudit(tx, {
+        tenantId,
+        userId,
+        action: `notify.channel.${action}`,
+        resource: `notification_channels/${channel.id}`,
+        // Never the secret or the URL path.
+        details: { events: updated.events, huntIds: updated.huntIds, status: updated.status, ...resentCount(change) },
+      });
+      return NextResponse.json({ channel: channelView(updated), ...change.rotation, ...resentCount(change) });
     });
-    return NextResponse.json({ channel: channelView(updated), ...change.rotation, ...resentCount(change) });
   } catch (error) {
     console.error("Update notification channel error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
@@ -82,13 +85,15 @@ export async function DELETE(req: NextRequest, { params }: Ctx) {
     const channel = await prisma.notificationChannel.findFirst({ where: { id: params.id, tenantId } });
     if (!channel) return NextResponse.json({ error: "Channel not found" }, { status: 404 });
 
-    await prisma.notificationChannel.delete({ where: { id: channel.id } });
-    await recordAudit(prisma, {
-      tenantId,
-      userId,
-      action: "notify.channel.delete",
-      resource: `notification_channels/${channel.id}`,
-      details: { host: channel.host },
+    await prisma.$transaction(async (tx) => {
+      await tx.notificationChannel.delete({ where: { id: channel.id } });
+      await recordAudit(tx, {
+        tenantId,
+        userId,
+        action: "notify.channel.delete",
+        resource: `notification_channels/${channel.id}`,
+        details: { host: channel.host },
+      });
     });
     return NextResponse.json({ status: "deleted" });
   } catch (error) {
@@ -99,6 +104,7 @@ export async function DELETE(req: NextRequest, { params }: Ctx) {
 
 /** The change `request.action` makes to `channel`, or the refusal to make it. */
 async function channelChange(
+  tx: Prisma.TransactionClient,
   channel: NotificationChannel,
   request: PatchRequest,
   tenantId: string
@@ -108,7 +114,7 @@ async function channelChange(
     case "resend_failed":
       // The console's "send again". A failed row that a later row of the same
       // subject has superseded stays as it is: a receiver would discard it by `seq` anyway.
-      return { data: {}, resent: await resendFailed(prisma, channel.id, now) };
+      return { data: {}, resent: await resendFailed(tx, channel.id, now) };
     case "enable":
       return { data: enabledChannel(now) };
     case "disable":
@@ -116,7 +122,7 @@ async function channelChange(
     case "rotate_secret":
       return secretRotation(channel, now);
     case "update":
-      if (!(await ownsEveryHunt(prisma, tenantId, request.huntIds ?? []))) {
+      if (!(await ownsEveryHunt(tx, tenantId, request.huntIds ?? []))) {
         return NextResponse.json({ error: "Unknown hunt" }, { status: 400 });
       }
       return { data: updatedSubscription(request) };
