@@ -1,7 +1,8 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant, prisma } from "../helpers/db";
+import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant } from "../helpers/db";
+import { eq } from "drizzle-orm";
 import { db } from "@/lib/db";
-import { notificationChannels } from "@/lib/db/schema";
+import { huntRuns, hunts, notificationChannels, notifications } from "@/lib/db/schema";
 import { runHunt } from "@/lib/hunt/runner";
 import { makeChannel } from "../helpers/notify";
 
@@ -9,9 +10,14 @@ const HOUR = 3_600_000;
 process.env.NOTIFY_CONSOLE_URL = "https://console.example.com";
 
 const channel = (tenantId: string, huntIds: string[], events = ["hunt.new_matches"]) =>
-  makeChannel(prisma, tenantId, { events, huntIds });
-const mkHunt = (tenantId: string, name = "Encoded PowerShell") =>
-  prisma.hunt.create({ data: { tenantId, ownerId: "u", name, query: { version: 1, lastHours: 24, techniques: ["T1059"] } } });
+  makeChannel(db, tenantId, { events, huntIds });
+async function mkHunt(tenantId: string, name = "Encoded PowerShell") {
+  const [hunt] = await db
+    .insert(hunts)
+    .values({ tenantId, ownerId: "u", name, query: { version: 1, lastHours: 24, techniques: ["T1059"] } })
+    .returning();
+  return hunt;
+}
 
 /** Makes every read of `notification_channels` through `db` fail, as a database that is down would. */
 function failChannelReads() {
@@ -32,7 +38,6 @@ describe("hunt.new_matches", () => {
   beforeEach(cleanDatabase);
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("a run with new matches queues one message for a channel that lists the hunt, as a pointer", async () => {
@@ -44,7 +49,7 @@ describe("hunt.new_matches", () => {
     const run = await runHunt(db, hunt, "schedule");
     expect(run.newMatchCount).toBe(1);
 
-    const rows = await prisma.notification.findMany();
+    const rows = await db.query.notifications.findMany();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ channelId: ch.id, event: "hunt.new_matches", subject: hunt.id, seq: 1 });
     const p = rows[0].payload as { subject: { name: string; console_url: string | null }; change: { new_match_count: number; run_id: string } };
@@ -60,7 +65,7 @@ describe("hunt.new_matches", () => {
     const hunt = await mkHunt(tenant.id);
     await channel(tenant.id, [hunt.id]);
     expect((await runHunt(db, hunt, "schedule")).newMatchCount).toBe(0);
-    expect(await prisma.notification.count()).toBe(0);
+    expect(await db.$count(notifications)).toBe(0);
   });
 
   it("queues nothing when the channel does not list the hunt, or for another tenant", async () => {
@@ -74,7 +79,7 @@ describe("hunt.new_matches", () => {
     await runHunt(db, hunt, "manual"); // no detections: nothing new
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: new Date(Date.now() - HOUR) });
     await runHunt(db, hunt, "manual"); // a new match, but nobody subscribed
-    expect(await prisma.notification.count()).toBe(0);
+    expect(await db.$count(notifications)).toBe(0);
   });
 
   it("a second run inside the cooldown does not queue a second message", async () => {
@@ -86,7 +91,7 @@ describe("hunt.new_matches", () => {
     await runHunt(db, hunt, "schedule");
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: new Date() });
     await runHunt(db, hunt, "schedule");
-    expect(await prisma.notification.count()).toBe(1);
+    expect(await db.$count(notifications)).toBe(1);
   });
 
   it("a broken outbox never fails or duplicates the run", async () => {
@@ -102,7 +107,7 @@ describe("hunt.new_matches", () => {
     log.mockRestore();
     expect(run.error).toBeNull();
     expect(run.newMatchCount).toBe(1);
-    expect(await prisma.huntRun.count({ where: { huntId: hunt.id } })).toBe(1);
-    expect(await prisma.notification.count()).toBe(0);
+    expect(await db.$count(huntRuns, eq(huntRuns.huntId, hunt.id))).toBe(1);
+    expect(await db.$count(notifications)).toBe(0);
   });
 });
