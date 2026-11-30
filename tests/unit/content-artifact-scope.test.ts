@@ -107,4 +107,40 @@ describe("GET /api/content/artifact is scoped to the agent's own manifest (issue
   it("answers a missing path parameter with 400", async () => {
     expect((await call("")).status).toBe(400);
   });
+
+  it("sends the bytes with their type, length and verified hash", async () => {
+    const res = await call("path=rules/beacon.sigma");
+    expect(res.headers.get("Content-Type")).toBe("application/x-yaml");
+    expect(res.headers.get("Content-Length")).toBe(String(RULE.length));
+    expect(res.headers.get("X-Content-SHA256")).toBe(sha(RULE));
+  });
+
+  it.each([
+    ["rules/beacon.yml", "application/x-yaml"],
+    ["rules/beacon.yaml", "application/x-yaml"],
+    ["policies/default.json", "application/json"],
+    ["models/t1.onnx", "application/octet-stream"],
+  ])("types %s as %s", async (path, contentType) => {
+    active.loadActiveManifest.mockResolvedValue(manifestWith([{ path, sha256: sha(RULE) }]));
+    expect((await call(`path=${path}`)).headers.get("Content-Type")).toBe(contentType);
+  });
+
+  it("names both hashes when the requested one is not the manifest's", async () => {
+    const res = await call(`path=rules/beacon.sigma&sha256=${"0".repeat(64)}`);
+    expect(await res.json()).toEqual({ error: "Hash mismatch", expected: "0".repeat(64), actual: sha(RULE) });
+  });
+
+  it("answers 404 for a listed file that is missing from storage", async () => {
+    active.loadActiveManifest.mockResolvedValue(manifestWith([{ path: "rules/gone.sigma", sha256: "e".repeat(64) }]));
+    const res = await call("path=rules/gone.sigma");
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "Artifact not found" });
+  });
+
+  it("answers the manifest loader's own refusal", async () => {
+    active.loadActiveManifest.mockResolvedValue({ ok: false, status: 503, error: "Manifest unreadable" });
+    const res = await call("path=rules/beacon.sigma");
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "Manifest unreadable" });
+  });
 });
