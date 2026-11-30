@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { parquetMetadata, parquetReadObjects } from "hyparquet";
 import type { PrismaClient } from "@prisma/client";
+import { arrayBufferOf } from "@/lib/lake/bytes";
 import type { LakeReader, LakeStore } from "@/lib/lake/store";
 import { dayOf, encodeParquet, isPastRetention, type LakeRow } from "@/lib/lake/writer";
 
@@ -88,8 +89,7 @@ function toRow(r: Record<string, unknown>): LakeRow {
 }
 
 async function readRows(reader: LakeReader, key: string): Promise<LakeRow[]> {
-  const bytes = await reader.get(key);
-  const file = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  const file = arrayBufferOf(await reader.get(key));
   return ((await parquetReadObjects({ file })) as Record<string, unknown>[]).map(toRow);
 }
 
@@ -100,117 +100,176 @@ export function isCompactable(day: string, retentionDays: number, now: Date): bo
   return !isPastRetention(day, retentionDays, new Date(now.getTime() + DAY_MS));
 }
 
+export type CompactionOptions = { minFiles?: number; smallBytes?: number; maxInputBytes?: number; maxPartitions?: number; lockBudgetMs?: number };
+
+type CompactionLimits = Required<CompactionOptions>;
+
+function compactionLimits(opts: CompactionOptions): CompactionLimits {
+  return {
+    minFiles: opts.minFiles ?? MIN_FILES,
+    smallBytes: opts.smallBytes ?? SMALL_FILE_BYTES,
+    maxInputBytes: opts.maxInputBytes ?? MAX_INPUT_BYTES,
+    maxPartitions: opts.maxPartitions ?? MAX_PARTITIONS,
+    lockBudgetMs: opts.lockBudgetMs ?? LOCK_BUDGET_MS,
+  };
+}
+
+/** One run's totals and its failures. */
+class CompactionRun {
+  readonly result: CompactionResult;
+
+  constructor(runId: string) {
+    this.result = {
+      runId,
+      partitionsCompacted: 0,
+      filesMerged: 0,
+      bytesBefore: 0,
+      bytesAfter: 0,
+      finished: 0,
+      abandoned: 0,
+      failedPartitions: 0,
+      errors: [],
+    };
+  }
+
+  fail(where: string, e: unknown): void {
+    this.result.failedPartitions += 1;
+    if (this.result.errors.length < MAX_ERRORS) this.result.errors.push(`${where}: ${message(e)}`);
+    console.error(`Lake compaction: ${where}:`, e);
+  }
+
+  countSettled(how: "compacted" | "abandoned"): void {
+    if (how === "compacted") this.result.finished += 1;
+    else this.result.abandoned += 1;
+  }
+
+  countMerge(inputs: Listed[], bytesBefore: number, bytesAfter: number): void {
+    this.result.partitionsCompacted += 1;
+    this.result.filesMerged += inputs.length;
+    this.result.bytesBefore += bytesBefore;
+    this.result.bytesAfter += bytesAfter;
+  }
+}
+
+/** One compaction run: where it records and moves files, its limits, its totals, and the instant days are judged at. */
+type CompactionContext = {
+  prisma: PrismaClient;
+  store: LakeStore;
+  reader: LakeReader;
+  now: Date;
+  limits: CompactionLimits;
+  run: CompactionRun;
+};
+
+/** A (tenant, day, type) partition and the files a listing found in it. */
+type PartitionFiles = { tenantId: string; day: string; type: string; files: Listed[] };
+
+function partitionPath(p: { tenantId: string; day: string; type: string }): string {
+  return `tenant=${p.tenantId}/date=${p.day}/type=${p.type}`;
+}
+
 export async function compactLake(
   prisma: PrismaClient,
   io: { store: LakeStore; reader: LakeReader },
   now: Date = new Date(),
-  opts: { minFiles?: number; smallBytes?: number; maxInputBytes?: number; maxPartitions?: number; lockBudgetMs?: number } = {}
+  opts: CompactionOptions = {}
 ): Promise<CompactionResult> {
-  const store = io.store;
-  const reader = io.reader;
-  const minFiles = opts.minFiles ?? MIN_FILES;
-  const smallBytes = opts.smallBytes ?? SMALL_FILE_BYTES;
-  const maxInputBytes = opts.maxInputBytes ?? MAX_INPUT_BYTES;
-  const maxPartitions = opts.maxPartitions ?? MAX_PARTITIONS;
-  const lockBudgetMs = opts.lockBudgetMs ?? LOCK_BUDGET_MS;
-  const result: CompactionResult = {
-    runId: randomUUID(),
-    partitionsCompacted: 0,
-    filesMerged: 0,
-    bytesBefore: 0,
-    bytesAfter: 0,
-    finished: 0,
-    abandoned: 0,
-    failedPartitions: 0,
-    errors: [],
-  };
-  const fail = (where: string, e: unknown) => {
-    result.failedPartitions += 1;
-    if (result.errors.length < MAX_ERRORS) result.errors.push(`${where}: ${message(e)}`);
-    console.error(`Lake compaction: ${where}:`, e);
-  };
-
+  const context: CompactionContext = { prisma, store: io.store, reader: io.reader, now, limits: compactionLimits(opts), run: new CompactionRun(randomUUID()) };
   const tenants = await prisma.tenant.findMany({ select: { id: true, lakeRetentionDays: true } });
   // Interrupted merges first, wherever they are: they hold files that a reader sees twice.
   const pending = await prisma.lakeCompaction.findMany({ where: { completedAt: null }, orderBy: { startedAt: "asc" } });
   const retention = new Map(tenants.map((t) => [t.id, t.lakeRetentionDays]));
 
-  for (const row of pending) {
-    const where = `tenant=${row.tenantId}/date=${row.date}/type=${row.type}`;
-    try {
-      await withPartitionLock(
-        prisma,
-        where,
-        async (lock) => {
-          const how = await settle(prisma, store, row, lock);
-          if (how === "compacted") result.finished += 1;
-          else result.abandoned += 1;
-        },
-        lockBudgetMs
-      );
-    } catch (e) {
-      fail(where, e);
-    }
-  }
-
-  let done = 0;
+  for (const row of pending) await finishInterrupted(context, row);
   for (const tenant of tenants) {
-    if (done >= maxPartitions) break;
-    let listed: Listed[];
+    if (isRunFull(context)) break;
+    await compactTenant(context, tenant.id, retention.get(tenant.id) ?? 0);
+  }
+  return context.run.result;
+}
+
+function isRunFull({ run, limits }: CompactionContext): boolean {
+  return run.result.partitionsCompacted >= limits.maxPartitions;
+}
+
+/** Settles a merge an earlier run left open, under its partition's lock. */
+async function finishInterrupted(context: CompactionContext, row: SettledRow): Promise<void> {
+  const { prisma, store, run, limits } = context;
+  const where = `tenant=${row.tenantId}/date=${row.date}/type=${row.type}`;
+  try {
+    await withPartitionLock(prisma, where, async (lock) => run.countSettled(await settle(prisma, store, row, lock)), limits.lockBudgetMs);
+  } catch (e) {
+    run.fail(where, e);
+  }
+}
+
+/** Merges the candidate partitions of one tenant, until the run has merged as many as it may. */
+async function compactTenant(context: CompactionContext, tenantId: string, retentionDays: number): Promise<void> {
+  const { prisma, store, now, limits, run } = context;
+  let listed: Listed[];
+  try {
+    listed = await store.list(`tenant=${tenantId}/`);
+  } catch (e) {
+    run.fail(`tenant=${tenantId}`, e);
+    return;
+  }
+  for (const partition of partitionsOf(listed, tenantId)) {
+    if (isRunFull(context)) break;
+    if (!isCompactable(partition.day, retentionDays, now)) continue;
+    if (partition.files.filter((f) => f.size < limits.smallBytes).length < limits.minFiles) continue;
+    const where = partitionPath(partition);
     try {
-      listed = await store.list(`tenant=${tenant.id}/`);
+      await withPartitionLock(prisma, where, (lock) => compactPartition(context, partition, lock), limits.lockBudgetMs);
     } catch (e) {
-      fail(`tenant=${tenant.id}`, e);
-      continue;
-    }
-    const partitions = new Map<string, { day: string; type: string; files: Listed[] }>();
-    for (const f of listed) {
-      const m = PARTITION_KEY.exec(f.key);
-      if (!m || m[1] !== tenant.id) continue;
-      const pk = `${m[2]}/${m[3]}`;
-      const p = partitions.get(pk) ?? { day: m[2], type: m[3], files: [] };
-      p.files.push(f);
-      partitions.set(pk, p);
-    }
-    for (const p of Array.from(partitions.values())) {
-      if (done >= maxPartitions) break;
-      if (!isCompactable(p.day, retention.get(tenant.id) ?? 0, now)) continue;
-      if (p.files.filter((f) => f.size < smallBytes).length < minFiles) continue;
-      const where = `tenant=${tenant.id}/date=${p.day}/type=${p.type}`;
-      try {
-        await withPartitionLock(prisma, where, async (lock) => {
-          // The retention read at the start of the run may be stale: a tenant whose retention was lowered
-          // meanwhile could have this day recorded as deleted, and a merge would refill the prefix.
-          const current = await prisma.tenant.findUnique({ where: { id: tenant.id }, select: { lakeRetentionDays: true } });
-          if (current === null || !isCompactable(p.day, current.lakeRetentionDays, now)) return;
-          // Re-listed under the lock: another run may have merged this partition since the first listing.
-          const fresh = (await store.list(`${where}/`)).filter((f) => PARTITION_KEY.test(f.key));
-          // A file whose flush still has batches is not final: the writer deletes the batches only after its
-          // puts, so a crashed drain that is retried writes the same names again and replaces them. Merged
-          // away, those rows would be in the merged file and in the rewritten ones for good.
-          const open = await openFlushes(prisma, tenant.id);
-          const small = fresh.filter((f) => f.size < smallBytes && !open.has(flushOf(f.key)));
-          if (small.length < minFiles) return;
-          let total = 0;
-          const inputs: Listed[] = [];
-          for (const f of small) {
-            if (inputs.length > 0 && total + f.size > maxInputBytes) break;
-            inputs.push(f);
-            total += f.size;
-          }
-          const out = await mergePartition(prisma, store, reader, tenant.id, p.day, p.type, inputs, result.runId, now, lock);
-          result.partitionsCompacted += 1;
-          result.filesMerged += inputs.length;
-          result.bytesBefore += total;
-          result.bytesAfter += out;
-          done += 1;
-        }, lockBudgetMs);
-      } catch (e) {
-        fail(where, e);
-      }
+      run.fail(where, e);
     }
   }
-  return result;
+}
+
+/** A tenant's listing by (day, type) partition, in the order the listing first met each. */
+function partitionsOf(listed: Listed[], tenantId: string): PartitionFiles[] {
+  const partitions = new Map<string, PartitionFiles>();
+  for (const f of listed) {
+    const m = PARTITION_KEY.exec(f.key);
+    if (!m || m[1] !== tenantId) continue;
+    const partitionKey = `${m[2]}/${m[3]}`;
+    const p = partitions.get(partitionKey) ?? { tenantId, day: m[2], type: m[3], files: [] };
+    p.files.push(f);
+    partitions.set(partitionKey, p);
+  }
+  return Array.from(partitions.values());
+}
+
+/** Under the partition's lock: checks again what the first listing decided, then merges. */
+async function compactPartition(context: CompactionContext, partition: PartitionFiles, lock: PartitionLock): Promise<void> {
+  const { prisma, store, now, limits, run } = context;
+  // The retention read at the start of the run may be stale: a tenant whose retention was lowered
+  // meanwhile could have this day recorded as deleted, and a merge would refill the prefix.
+  const current = await prisma.tenant.findUnique({ where: { id: partition.tenantId }, select: { lakeRetentionDays: true } });
+  if (current === null || !isCompactable(partition.day, current.lakeRetentionDays, now)) return;
+  // Re-listed under the lock: another run may have merged this partition since the first listing.
+  const fresh = (await store.list(`${partitionPath(partition)}/`)).filter((f) => PARTITION_KEY.test(f.key));
+  // A file whose flush still has batches is not final: the writer deletes the batches only after its
+  // puts, so a crashed drain that is retried writes the same names again and replaces them. Merged
+  // away, those rows would be in the merged file and in the rewritten ones for good.
+  const open = await openFlushes(prisma, partition.tenantId);
+  const small = fresh.filter((f) => f.size < limits.smallBytes && !open.has(flushOf(f.key)));
+  if (small.length < limits.minFiles) return;
+  const { inputs, total } = takeInputs(small, limits.maxInputBytes);
+  const out = await mergePartition(context, partition, inputs, lock);
+  run.countMerge(inputs, total, out);
+}
+
+/** The first files that fit in `maxInputBytes`, and their total size; always at least one. */
+function takeInputs(small: Listed[], maxInputBytes: number): { inputs: Listed[]; total: number } {
+  let total = 0;
+  const inputs: Listed[] = [];
+  for (const f of small) {
+    if (inputs.length > 0 && total + f.size > maxInputBytes) break;
+    inputs.push(f);
+    total += f.size;
+  }
+  return { inputs, total };
 }
 
 /** The lock's transaction is rolled back, and the lock released, after this long. */
@@ -256,28 +315,19 @@ async function openFlushes(prisma: PrismaClient, tenantId: string): Promise<Set<
   return new Set(rows.flatMap((r) => (r.flushId === null ? [] : [r.flushId.replace(/-/g, "")])));
 }
 
-/** Returns the merged file's size. */
-async function mergePartition(
-  prisma: PrismaClient,
-  store: LakeStore,
-  reader: LakeReader,
-  tenantId: string,
-  day: string,
-  type: string,
-  inputs: Listed[],
-  runId: string,
-  now: Date,
-  lock: PartitionLock
-): Promise<number> {
+/** Merges `inputs` into one file of the partition; returns the merged file's size. */
+async function mergePartition(context: CompactionContext, partition: PartitionFiles, inputs: Listed[], lock: PartitionLock): Promise<number> {
+  const { prisma, store, reader, now, run } = context;
   const rows: LakeRow[] = [];
   for (const f of inputs) rows.push(...(await readRows(reader, f.key)));
   // Oldest first, then input order (a stable sort): what a reader gets from the files one after the other.
   rows.sort((a, b) => a.at.getTime() - b.at.getTime());
   const bytes = encodeParquet(rows);
-  const encoded = Number(parquetMetadata(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer).num_rows);
+  const encoded = Number(parquetMetadata(arrayBufferOf(bytes)).num_rows);
   if (encoded !== rows.length) throw new Error(`merged file holds ${encoded} rows, expected ${rows.length}: nothing deleted`);
 
   const inputKeys = inputs.map((f) => f.key);
+  const { tenantId, day, type } = partition;
   const outputKey = compactedKey(tenantId, day, type, inputKeys);
   lock.assertHeld();
   // Intent first. If this cannot be written nothing has moved.
@@ -286,7 +336,7 @@ async function mergePartition(
       tenantId,
       date: day,
       type,
-      runId,
+      runId: run.result.runId,
       outputKey,
       inputKeys,
       rowCount: rows.length,
@@ -301,6 +351,9 @@ async function mergePartition(
   return bytes.byteLength;
 }
 
+/** A compaction row as {@link settle} reads it. */
+type SettledRow = { id: string; tenantId: string; date: string; type: string; outputKey: string; inputKeys: unknown; bytesOut: bigint };
+
 /**
  * Finishes a compaction row. If its output is in the store at the size it was written, the inputs
  * still there are deleted and the row is "compacted"; if not, the merge is given up ("abandoned") and
@@ -309,7 +362,7 @@ async function mergePartition(
 async function settle(
   prisma: PrismaClient,
   store: LakeStore,
-  row: { id: string; tenantId: string; date: string; type: string; outputKey: string; inputKeys: unknown; bytesOut: bigint },
+  row: SettledRow,
   lock: PartitionLock
 ): Promise<"compacted" | "abandoned"> {
   const where = `tenant=${row.tenantId}/date=${row.date}/type=${row.type}`;
