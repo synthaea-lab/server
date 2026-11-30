@@ -1,7 +1,8 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
-import { cleanDatabase, createTestTenant, prisma } from "../helpers/db";
+import { cleanDatabase, createTestTenant } from "../helpers/db";
 import { db } from "@/lib/db";
+import { agentHealth, agents, contentReleases } from "@/lib/db/schema";
 import { loadRings } from "@/lib/content/rings";
 import { FLEET_PAGE_SIZE, loadFleet } from "@/lib/fleet/fleet";
 
@@ -21,9 +22,9 @@ type AgentSeed = {
 
 async function seedAgents(tenantId: string, seeds: AgentSeed[]): Promise<string[]> {
   const ids = seeds.map(() => randomUUID());
-  await prisma.agent.createMany({
-    data: seeds.map((seed, i) => ({ id: ids[i], tenantId, ring: seed.ring, enrollmentId: `e-${ids[i]}`, hostname: `h${i}`, lastSeen: seed.lastSeen })),
-  });
+  await db
+    .insert(agents)
+    .values(seeds.map((seed, i) => ({ id: ids[i], tenantId, ring: seed.ring, enrollmentId: `e-${ids[i]}`, hostname: `h${i}`, lastSeen: seed.lastSeen })));
   const beacons = seeds.flatMap((seed, i) =>
     seed.sensors
       ? [
@@ -43,13 +44,14 @@ async function seedAgents(tenantId: string, seeds: AgentSeed[]): Promise<string[
         ]
       : []
   );
-  await prisma.agentHealth.createMany({ data: beacons });
+  // An insert of no rows is refused, where Prisma's createMany wrote nothing.
+  if (beacons.length > 0) await db.insert(agentHealth).values(beacons);
   return ids;
 }
 
 async function seedReleases(tenantId: string, releases: Record<string, Array<[version: number, status: string]>>) {
-  await prisma.contentRelease.createMany({
-    data: Object.entries(releases).flatMap(([ring, rows]) =>
+  await db.insert(contentReleases).values(
+    Object.entries(releases).flatMap(([ring, rows]) =>
       rows.map(([releaseVersion, status]) => ({
         tenantId,
         ring,
@@ -59,8 +61,8 @@ async function seedReleases(tenantId: string, releases: Record<string, Array<[ve
         status,
         releasedAt: new Date("2026-09-30T00:00:00Z"),
       }))
-    ),
-  });
+    )
+  );
 }
 
 let tenantId: string;
@@ -72,7 +74,6 @@ beforeEach(async () => {
 
 afterAll(async () => {
   await cleanDatabase();
-  await prisma.$disconnect();
 });
 
 describe("loadRings (issue #83)", () => {

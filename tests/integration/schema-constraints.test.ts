@@ -1,15 +1,18 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
+import { eq } from "drizzle-orm";
 import {
   cleanDatabase,
   createTestAgent,
   createTestCase,
   createTestDetection,
   createTestTenant,
-  prisma,
 } from "../helpers/db";
+import { db } from "@/lib/db";
+import { agents, cases, contentReleases, detections, tenants } from "@/lib/db/schema";
+import { isUniqueViolation } from "@/lib/db/errors";
 
 /**
- * Database constraints and defaults `prisma/schema.prisma` declares and the routes rely on
+ * Database constraints and defaults the schema (`lib/db/schema.ts`) declares and the routes rely on
  * without checking themselves. These exercise the schema, not a route: route behavior is
  * tested against the handlers in the other files.
  */
@@ -20,15 +23,15 @@ describe("schema constraints (real database)", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   it("puts a new agent in the prod ring", async () => {
     const tenant = await createTestTenant();
 
-    const agent = await prisma.agent.create({
-      data: { tenantId: tenant.id, enrollmentId: "agent-default-ring", lastSeen: new Date() },
-    });
+    const [agent] = await db
+      .insert(agents)
+      .values({ tenantId: tenant.id, enrollmentId: "agent-default-ring", lastSeen: new Date() })
+      .returning();
 
     expect(agent.ring).toBe("prod");
   });
@@ -38,7 +41,9 @@ describe("schema constraints (real database)", () => {
     const tenant2 = await createTestTenant();
     await createTestAgent(tenant1.id, "duplicate-agent");
 
-    await expect(createTestAgent(tenant2.id, "duplicate-agent")).rejects.toMatchObject({ code: "P2002" });
+    await expect(
+      db.insert(agents).values({ tenantId: tenant2.id, enrollmentId: "duplicate-agent", lastSeen: new Date() })
+    ).rejects.toSatisfy(isUniqueViolation);
   });
 
   it("keeps a detection's ingest id unique per agent while allowing any number without one", async () => {
@@ -55,13 +60,13 @@ describe("schema constraints (real database)", () => {
       meta: {},
     };
 
-    await prisma.detection.create({ data: { ...data, agentId: firstAgent.id, ingestId: key } });
+    await db.insert(detections).values({ ...data, agentId: firstAgent.id, ingestId: key });
     await expect(
-      prisma.detection.create({ data: { ...data, agentId: firstAgent.id, ingestId: key } })
-    ).rejects.toMatchObject({ code: "P2002" });
-    await prisma.detection.create({ data: { ...data, agentId: secondAgent.id, ingestId: key } });
-    await prisma.detection.create({ data: { ...data, agentId: firstAgent.id } });
-    await prisma.detection.create({ data: { ...data, agentId: firstAgent.id } });
+      db.insert(detections).values({ ...data, agentId: firstAgent.id, ingestId: key })
+    ).rejects.toSatisfy(isUniqueViolation);
+    await db.insert(detections).values({ ...data, agentId: secondAgent.id, ingestId: key });
+    await db.insert(detections).values({ ...data, agentId: firstAgent.id });
+    await db.insert(detections).values({ ...data, agentId: firstAgent.id });
   });
 
   it("keeps one content release per tenant, ring and version, active by default", async () => {
@@ -75,10 +80,11 @@ describe("schema constraints (real database)", () => {
       releasedAt: new Date(),
     };
 
-    expect((await prisma.contentRelease.create({ data: release })).status).toBe("active");
+    const [created] = await db.insert(contentReleases).values(release).returning();
+    expect(created.status).toBe("active");
     await expect(
-      prisma.contentRelease.create({ data: { ...release, manifestSha256: "b".repeat(64) } })
-    ).rejects.toMatchObject({ code: "P2002" });
+      db.insert(contentReleases).values({ ...release, manifestSha256: "b".repeat(64) })
+    ).rejects.toSatisfy(isUniqueViolation);
   });
 
   it("deletes a tenant's agents, detections and cases with the tenant", async () => {
@@ -87,10 +93,10 @@ describe("schema constraints (real database)", () => {
     await createTestDetection(tenant.id, agent.id);
     await createTestCase(tenant.id);
 
-    await prisma.tenant.delete({ where: { id: tenant.id } });
+    await db.delete(tenants).where(eq(tenants.id, tenant.id));
 
-    expect(await prisma.agent.count({ where: { tenantId: tenant.id } })).toBe(0);
-    expect(await prisma.detection.count({ where: { tenantId: tenant.id } })).toBe(0);
-    expect(await prisma.case.count({ where: { tenantId: tenant.id } })).toBe(0);
+    expect(await db.$count(agents, eq(agents.tenantId, tenant.id))).toBe(0);
+    expect(await db.$count(detections, eq(detections.tenantId, tenant.id))).toBe(0);
+    expect(await db.$count(cases, eq(cases.tenantId, tenant.id))).toBe(0);
   });
 });

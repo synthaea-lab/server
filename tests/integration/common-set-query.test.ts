@@ -1,5 +1,5 @@
-import { beforeEach, afterAll, describe, expect, it } from "vitest";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { beforeEach, describe, expect, it } from "vitest";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { getCommonHashes, countReportingHosts, recordObservations } from "@/lib/prevalence/prevalence";
 import { db } from "@/lib/db";
 
@@ -9,9 +9,6 @@ const sha = (c: string) => [{ kind: "sha256" as const, key: hash(c) }];
 describe("common-set queries (real database)", () => {
   beforeEach(async () => {
     await cleanDatabase();
-  });
-  afterAll(async () => {
-    await prisma.$disconnect();
   });
 
   it("returns the hashes seen on at least K distinct hosts, not K events", async () => {

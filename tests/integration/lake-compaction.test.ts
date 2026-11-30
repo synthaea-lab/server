@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { asc, eq } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { FsLakeStore, type DeleteResult, type LakeStore } from "@/lib/lake/store";
 import { drainLakeQueue, enqueueLakeBatch, encodeParquet, lakeKey, type LakeRow } from "@/lib/lake/writer";
 import { compactLake, compactedKey } from "@/lib/lake/compaction";
@@ -11,6 +12,7 @@ import { queryLake } from "@/lib/lake/query";
 import { pruneLake } from "@/lib/lake/retention";
 import { GET as compactRoute } from "@/app/api/cron/compact-lake/route";
 import { db } from "@/lib/db";
+import { lakeBatches, lakeCompactions, lakeDeletions, tenants } from "@/lib/db/schema";
 
 const DAY = 86_400_000;
 const NOW = new Date(Date.UTC(2026, 10, 9, 12, 0, 0));
@@ -22,8 +24,8 @@ const io = () => ({ store, reader: store });
 
 beforeEach(async () => {
   await cleanDatabase();
-  await prisma.lakeCompaction.deleteMany();
-  await prisma.lakeDeletion.deleteMany();
+  await db.delete(lakeCompactions);
+  await db.delete(lakeDeletions);
   dir = await mkdtemp(path.join(os.tmpdir(), "lake-compact-"));
   store = new FsLakeStore(dir);
   process.env.CRON_SECRET = "test_cron_secret";
@@ -35,11 +37,16 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
-  await prisma.lakeCompaction.deleteMany();
-  await prisma.lakeDeletion.deleteMany();
+  await db.delete(lakeCompactions);
+  await db.delete(lakeDeletions);
   await cleanDatabase();
-  await prisma.$disconnect();
 });
+
+async function firstCompaction() {
+  const compaction = await db.query.lakeCompactions.findFirst();
+  if (!compaction) throw new Error("no compaction recorded");
+  return compaction;
+}
 
 const ev = (at: Date, over: Record<string, unknown> = {}) => ({ type: "exec", meta: { comm: "bash", timestamp_ns: at.getTime() * 1_000_000 }, image_path: "/usr/bin/curl", ...over });
 
@@ -57,7 +64,7 @@ async function files(prefix = "") {
 async function setup(retention = 90) {
   const tenant = await createTestTenant();
   const agent = await createTestAgent(tenant.id);
-  await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: retention } });
+  await db.update(tenants).set({ lakeRetentionDays: retention }).where(eq(tenants.id, tenant.id));
   return { tenant, agent };
 }
 
@@ -93,7 +100,7 @@ describe("lake compaction against Postgres", () => {
     expect(after).toHaveLength(1);
     expect(after[0]).toMatch(/\/c-[0-9a-f]{32}\.parquet$/);
     expect(await rowsOf(tenant.id, "2026-11-01", "2026-11-09")).toEqual(before);
-    const record = await prisma.lakeCompaction.findFirstOrThrow();
+    const record = await firstCompaction();
     expect(record).toMatchObject({ tenantId: tenant.id, finishedHow: "compacted", rowCount: 8, deletedCount: 4 });
     expect(record.completedAt).not.toBeNull();
   });
@@ -125,7 +132,7 @@ describe("lake compaction against Postgres", () => {
 
     expect(result.partitionsCompacted).toBe(0);
     expect(await files(`tenant=${tenant.id}/`)).toEqual(before);
-    expect(await prisma.lakeCompaction.count()).toBe(0);
+    expect(await db.$count(lakeCompactions)).toBe(0);
   });
 
   it("does not compact a tenant that keeps nothing, nor touch another tenant's files", async () => {
@@ -174,14 +181,14 @@ describe("lake compaction against Postgres", () => {
 
     expect(first.failedPartitions).toBe(1);
     expect(await files(`tenant=${tenant.id}/`)).toHaveLength(5); // merged + 4 inputs: a reader would see rows twice
-    expect((await prisma.lakeCompaction.findFirstOrThrow()).completedAt).toBeNull();
+    expect((await firstCompaction()).completedAt).toBeNull();
 
     const second = await compactLake(db, io(), NOW, FEW);
 
     expect(second).toMatchObject({ finished: 1, failedPartitions: 0 });
     expect(await files(`tenant=${tenant.id}/`)).toHaveLength(1);
     expect(await rowsOf(tenant.id, "2026-11-01", "2026-11-09")).toEqual(before);
-    expect((await prisma.lakeCompaction.findFirstOrThrow()).finishedHow).toBe("compacted");
+    expect((await firstCompaction()).finishedHow).toBe("compacted");
   });
 
   it("gives up a merge whose file never landed, deletes nothing, and merges again", async () => {
@@ -197,7 +204,7 @@ describe("lake compaction against Postgres", () => {
 
     expect(second).toMatchObject({ abandoned: 1, partitionsCompacted: 1, failedPartitions: 0 });
     expect(await files(`tenant=${tenant.id}/`)).toHaveLength(1);
-    const rows = await prisma.lakeCompaction.findMany({ orderBy: { startedAt: "asc" } });
+    const rows = await db.query.lakeCompactions.findMany({ orderBy: asc(lakeCompactions.startedAt) });
     expect(rows.map((r) => r.finishedHow).sort()).toEqual(["abandoned", "compacted"]);
   });
 
@@ -212,7 +219,7 @@ describe("lake compaction against Postgres", () => {
     // The inputs are all there and the mismatched output is gone: its name belongs to the compactor, and
     // left in place its rows would be read twice for good.
     expect(await files(`tenant=${tenant.id}/`)).toEqual(inputs);
-    expect((await prisma.lakeCompaction.findFirstOrThrow()).finishedHow).toBe("abandoned");
+    expect((await firstCompaction()).finishedHow).toBe("abandoned");
   });
 
   it("leaves out a file whose flush still has batches: a retried drain would write it again", async () => {
@@ -224,7 +231,7 @@ describe("lake compaction against Postgres", () => {
     const row: LakeRow = { agentId: agent.id, at, archivedAt: at, comm: "bash", path: null, imagePath: "/p/open/0", daddr: null, query: null, sha256: null, event: "open-flush-row" };
     const openKey = lakeKey(tenant.id, "2026-11-07", "exec", flushId.replace(/-/g, ""));
     await store.put(openKey, encodeParquet([row]));
-    await prisma.lakeBatch.create({ data: { tenantId: tenant.id, agentId: agent.id, receivedAt: at, events: [], eventCount: 0, flushId } });
+    await db.insert(lakeBatches).values({ tenantId: tenant.id, agentId: agent.id, receivedAt: at, events: [], eventCount: 0, flushId });
 
     const result = await compactLake(db, io(), NOW, FEW);
 
@@ -234,7 +241,7 @@ describe("lake compaction against Postgres", () => {
     expect(after).toHaveLength(2);
 
     // Once the writer has deleted its batches the file is final and the next run takes it.
-    await prisma.lakeBatch.deleteMany({ where: { flushId } });
+    await db.delete(lakeBatches).where(eq(lakeBatches.flushId, flushId));
     const later = await compactLake(db, io(), NOW, { minFiles: 2 });
     expect(later).toMatchObject({ partitionsCompacted: 1, filesMerged: 2, failedPartitions: 0 });
     expect(await files(`tenant=${tenant.id}/`)).toHaveLength(1);
@@ -275,7 +282,7 @@ describe("lake compaction against Postgres", () => {
     expect(result).toMatchObject({ partitionsCompacted: 0, failedPartitions: 1 });
     expect(result.errors[0]).toContain("partition lock");
     expect(await files(`tenant=${tenant.id}/`)).toEqual(inputs);
-    expect(await prisma.lakeCompaction.count()).toBe(0);
+    expect(await db.$count(lakeCompactions)).toBe(0);
   });
 
   it("re-reads the tenant's retention under the lock: a retention lowered during the run stops the merge", async () => {
@@ -291,7 +298,7 @@ describe("lake compaction against Postgres", () => {
         if (!lowered) {
           lowered = true;
           // After the run's first listing and its retention read: 1 day makes 2026-11-07 prunable within a day.
-          await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 1 } });
+          await db.update(tenants).set({ lakeRetentionDays: 1 }).where(eq(tenants.id, tenant.id));
         }
         return out;
       },

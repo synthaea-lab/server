@@ -1,9 +1,12 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { createDetectionPayload, createMtlsHeaders } from "../helpers/http";
 import { POST as ingestDetection } from "@/app/api/ingest/detection/route";
 import { POST as heartbeat } from "@/app/api/ingest/heartbeat/route";
+import { db } from "@/lib/db";
+import { agents, detections } from "@/lib/db/schema";
 
 const SECRET = "test-proxy-secret";
 const MINUTE_AGO = () => new Date(Date.now() - 60_000);
@@ -14,6 +17,12 @@ function agentRequest(path: string, enrollmentId: string, body: unknown, extra: 
     headers: { ...createMtlsHeaders(enrollmentId), "X-Proxy-Secret": SECRET, ...extra },
     body: JSON.stringify(body),
   });
+}
+
+async function storedAgent(id: string) {
+  const agent = await db.query.agents.findFirst({ where: eq(agents.id, id) });
+  if (!agent) throw new Error(`no agent ${id}`);
+  return agent;
 }
 
 const postDetection = (enrollmentId: string, body: unknown, extra?: Record<string, string>) =>
@@ -27,7 +36,6 @@ describe("Ingest API (real database)", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   describe("POST /api/ingest/detection", () => {
@@ -40,7 +48,7 @@ describe("Ingest API (real database)", () => {
 
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ status: "accepted" });
-      const stored = await prisma.detection.findMany({ where: { agentId: agent.id } });
+      const stored = await db.query.detections.findMany({ where: eq(detections.agentId, agent.id) });
       expect(stored).toHaveLength(1);
       expect(stored[0]).toMatchObject({
         tenantId: tenant.id,
@@ -48,7 +56,7 @@ describe("Ingest API (real database)", () => {
         severity: "critical",
         timestamp: new Date(payload.timestamp_ns / 1_000_000),
       });
-      const after = await prisma.agent.findUniqueOrThrow({ where: { id: agent.id } });
+      const after = await storedAgent(agent.id);
       expect(after.lastSeen.getTime()).toBeGreaterThan(agent.lastSeen.getTime());
     });
 
@@ -59,7 +67,7 @@ describe("Ingest API (real database)", () => {
       const res = await postDetection(agent.enrollmentId, { ...createDetectionPayload(), severity: "invalid" });
 
       expect(res.status).toBe(400);
-      expect(await prisma.detection.count()).toBe(0);
+      expect(await db.$count(detections)).toBe(0);
     });
 
     it("stores a retried detection once when the agent resends it under the same Idempotency-Key", async () => {
@@ -71,7 +79,7 @@ describe("Ingest API (real database)", () => {
       expect((await postDetection(agent.enrollmentId, payload, key)).status).toBe(200);
       expect((await postDetection(agent.enrollmentId, payload, key)).status).toBe(200);
 
-      expect(await prisma.detection.count({ where: { agentId: agent.id } })).toBe(1);
+      expect(await db.$count(detections, eq(detections.agentId, agent.id))).toBe(1);
     });
 
     it("refuses with 409 an Idempotency-Key reused for a different detection", async () => {
@@ -83,7 +91,7 @@ describe("Ingest API (real database)", () => {
       const res = await postDetection(agent.enrollmentId, createDetectionPayload({ technique: "T1486" }), key);
 
       expect(res.status).toBe(409);
-      expect(await prisma.detection.count({ where: { agentId: agent.id } })).toBe(1);
+      expect(await db.$count(detections, eq(detections.agentId, agent.id))).toBe(1);
     });
 
     it("keeps the same Idempotency-Key from two agents apart", async () => {
@@ -96,7 +104,7 @@ describe("Ingest API (real database)", () => {
       expect((await postDetection(first.enrollmentId, payload, key)).status).toBe(200);
       expect((await postDetection(second.enrollmentId, payload, key)).status).toBe(200);
 
-      expect(await prisma.detection.count()).toBe(2);
+      expect(await db.$count(detections)).toBe(2);
     });
   });
 
@@ -112,7 +120,7 @@ describe("Ingest API (real database)", () => {
 
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ status: "ok", agentId: agent.id, ring: "canary_0" });
-      const after = await prisma.agent.findUniqueOrThrow({ where: { id: agent.id } });
+      const after = await storedAgent(agent.id);
       expect(after.lastSeen.getTime()).toBeGreaterThan(agent.lastSeen.getTime());
     });
 

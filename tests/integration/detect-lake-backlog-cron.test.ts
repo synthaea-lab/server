@@ -1,9 +1,11 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
-import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { eq } from "drizzle-orm";
+import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
 import { GET } from "@/app/api/cron/detect-lake-backlog/route";
 import { enqueueLakeBatch } from "@/lib/lake/writer";
 import { db } from "@/lib/db";
+import { cases as casesTable } from "@/lib/db/schema";
 
 function cronRequest() {
   return new NextRequest("http://localhost/api/cron/detect-lake-backlog", {
@@ -34,7 +36,6 @@ describe("GET /api/cron/detect-lake-backlog", () => {
 
   afterAll(async () => {
     await cleanDatabase();
-    await prisma.$disconnect();
   });
 
   async function queue(tenantId: string, ageMinutes: number, count = 1) {
@@ -61,7 +62,7 @@ describe("GET /api/cron/detect-lake-backlog", () => {
     }
 
     expect(created).toEqual([1, 0, 0]);
-    const cases = await prisma.case.findMany({ where: { tenantId: stuck.id } });
+    const cases = await db.query.cases.findMany({ where: eq(casesTable.tenantId, stuck.id) });
     expect(cases).toHaveLength(1);
     expect(cases[0]).toMatchObject({ title: "Telemetry lake backlog", severity: "high", status: "open" });
     expect(cases[0].description).toContain("30 min old");
@@ -77,28 +78,28 @@ describe("GET /api/cron/detect-lake-backlog", () => {
     const body = await (await GET(cronRequest())).json();
 
     expect(body).toMatchObject({ tenantsQueued: 2, breached: 1, casesCreated: 1 });
-    expect(await prisma.case.count({ where: { tenantId: long.id } })).toBe(1);
-    expect(await prisma.case.count({ where: { tenantId: healthy.id } })).toBe(0);
+    expect(await db.$count(casesTable, eq(casesTable.tenantId, long.id))).toBe(1);
+    expect(await db.$count(casesTable, eq(casesTable.tenantId, healthy.id))).toBe(0);
   });
 
   it("opens a new case once the previous one is resolved and the queue is still stuck", async () => {
     const stuck = await createTestTenant();
     await queue(stuck.id, 30);
     await GET(cronRequest());
-    await prisma.case.updateMany({ where: { tenantId: stuck.id }, data: { status: "resolved" } });
+    await db.update(casesTable).set({ status: "resolved" }).where(eq(casesTable.tenantId, stuck.id));
 
     expect((await (await GET(cronRequest())).json()).casesCreated).toBe(1);
-    expect(await prisma.case.count({ where: { tenantId: stuck.id } })).toBe(2);
+    expect(await db.$count(casesTable, eq(casesTable.tenantId, stuck.id))).toBe(2);
   });
 
   it("opens no second case while the first is being investigated", async () => {
     const stuck = await createTestTenant();
     await queue(stuck.id, 30);
     await GET(cronRequest());
-    await prisma.case.updateMany({ where: { tenantId: stuck.id }, data: { status: "investigating" } });
+    await db.update(casesTable).set({ status: "investigating" }).where(eq(casesTable.tenantId, stuck.id));
 
     expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
-    expect(await prisma.case.count({ where: { tenantId: stuck.id } })).toBe(1);
+    expect(await db.$count(casesTable, eq(casesTable.tenantId, stuck.id))).toBe(1);
   });
 
   it("opens nothing for an empty queue", async () => {
