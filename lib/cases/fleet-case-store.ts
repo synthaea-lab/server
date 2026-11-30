@@ -59,15 +59,24 @@ export async function joinOneTenant(tx: Prisma.TransactionClient, tenantId: stri
  * case's counts, window and severity (never lowered).
  */
 async function upsertGroup(tx: Prisma.TransactionClient, tenantId: string, group: FleetGroup) {
+  const { targetId, created, merged } = await targetCaseFor(tx, tenantId, group);
+  const detectionsJoined = await linkGroupToCase(tx, tenantId, group, targetId);
+  await refreshCaseSummary(tx, tenantId, targetId);
+  return { created, merged, detectionsJoined };
+}
+
+/** The case the group goes to: a new one when none of its entities is known yet, else the oldest
+ * case holding one of them, with every other such case merged into it. */
+async function targetCaseFor(
+  tx: Prisma.TransactionClient,
+  tenantId: string,
+  group: FleetGroup
+): Promise<{ targetId: string; created: boolean; merged: number }> {
   const known = await tx.fleetCaseEntity.findMany({
     where: { tenantId, OR: group.entities.map((e) => ({ kind: e.kind, key: e.key })) },
     select: { fleetCaseId: true },
   });
   const existingIds = Array.from(new Set(known.map((k) => k.fleetCaseId)));
-
-  let targetId: string;
-  let created = false;
-  let merged = 0;
   if (existingIds.length === 0) {
     const row = await tx.fleetCase.create({
       data: {
@@ -78,23 +87,29 @@ async function upsertGroup(tx: Prisma.TransactionClient, tenantId: string, group
         lastAt: group.lastAt,
       },
     });
-    targetId = row.id;
-    created = true;
-  } else {
-    const [oldest, ...others] = await tx.fleetCase.findMany({
-      where: { id: { in: existingIds } },
-      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-    });
-    targetId = oldest.id;
-    if (others.length > 0) {
-      const otherIds = others.map((o) => o.id);
-      await tx.detection.updateMany({ where: { fleetCaseId: { in: otherIds } }, data: { fleetCaseId: targetId } });
-      await tx.fleetCaseEntity.updateMany({ where: { fleetCaseId: { in: otherIds } }, data: { fleetCaseId: targetId } });
-      await tx.fleetCase.deleteMany({ where: { id: { in: otherIds } } });
-      merged = others.length;
-    }
+    return { targetId: row.id, created: true, merged: 0 };
   }
+  const [oldest, ...others] = await tx.fleetCase.findMany({
+    where: { id: { in: existingIds } },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  if (others.length > 0) await mergeCasesInto(tx, oldest.id, others.map((o) => o.id));
+  return { targetId: oldest.id, created: false, merged: others.length };
+}
 
+async function mergeCasesInto(tx: Prisma.TransactionClient, targetId: string, otherIds: string[]): Promise<void> {
+  await tx.detection.updateMany({ where: { fleetCaseId: { in: otherIds } }, data: { fleetCaseId: targetId } });
+  await tx.fleetCaseEntity.updateMany({ where: { fleetCaseId: { in: otherIds } }, data: { fleetCaseId: targetId } });
+  await tx.fleetCase.deleteMany({ where: { id: { in: otherIds } } });
+}
+
+/** Records the group's entities and detections on the case; returns how many detections moved to it. */
+async function linkGroupToCase(
+  tx: Prisma.TransactionClient,
+  tenantId: string,
+  group: FleetGroup,
+  targetId: string
+): Promise<number> {
   await tx.fleetCaseEntity.createMany({
     data: group.entities.map((e) => ({ tenantId, fleetCaseId: targetId, kind: e.kind, key: e.key })),
     skipDuplicates: true,
@@ -109,8 +124,12 @@ async function upsertGroup(tx: Prisma.TransactionClient, tenantId: string, group
     },
     data: { fleetCaseId: targetId },
   });
+  return linked.count;
+}
 
-  // Recomputed from every detection of the case, not only this batch: it may be wider.
+/** Recomputed from every detection of the case, not only this batch: it may be wider. Written only
+ * when it changed, for the same `updatedAt` reason as above. */
+async function refreshCaseSummary(tx: Prisma.TransactionClient, tenantId: string, targetId: string): Promise<void> {
   const members = await tx.detection.findMany({
     where: { tenantId, fleetCaseId: targetId },
     select: { agentId: true, timestamp: true, severity: true },
@@ -134,5 +153,4 @@ async function upsertGroup(tx: Prisma.TransactionClient, tenantId: string, group
   ) {
     await tx.fleetCase.update({ where: { id: targetId }, data: next });
   }
-  return { created, merged, detectionsJoined: linked.count };
 }
