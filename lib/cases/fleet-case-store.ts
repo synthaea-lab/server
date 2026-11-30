@@ -1,6 +1,7 @@
-import type { Prisma } from "@prisma/client";
-import { candidateHashes, type FleetGroup, joinDetections } from "@/lib/cases/fleet-case";
-import { db } from "@/lib/db";
+import { and, asc, desc, eq, gte, inArray, isNull, ne, or } from "drizzle-orm";
+import { candidateHashes, type FleetGroup, type JoinKey, joinDetections } from "@/lib/cases/fleet-case";
+import type { Tx } from "@/lib/db";
+import { detections, fleetCaseEntities, fleetCases } from "@/lib/db/schema";
 import { loadFleetPrevalence } from "@/lib/prevalence/fleet";
 import { ranksAtLeast } from "@/lib/cases/severity";
 
@@ -31,18 +32,11 @@ export interface TenantJoinResult {
  * One tenant's join pass: read its last week of detections (at most `JOIN_BATCH_SIZE`, newest first),
  * group them, and upsert each group as a fleet case.
  */
-export async function joinOneTenant(tx: Prisma.TransactionClient, tenantId: string): Promise<TenantJoinResult> {
-  const detections = await tx.detection.findMany({
-    where: { tenantId, timestamp: { gte: new Date(Date.now() - JOIN_LOOKBACK_MS) } },
-    select: { id: true, agentId: true, timestamp: true, severity: true, event: true, fleetCaseId: true },
-    orderBy: { timestamp: "desc" },
-    take: JOIN_BATCH_SIZE,
-  });
-  const moreWorkLikely = detections.length === JOIN_BATCH_SIZE;
-  // A read on Drizzle's client, outside `tx`: prevalence has moved, and a transaction never spans the
-  // two clients. Nothing in `tx` writes sightings, so it reads what it read inside.
-  const prevalence = await loadFleetPrevalence(db, tenantId, candidateHashes(detections));
-  const groups = joinDetections(detections, prevalence);
+export async function joinOneTenant(tx: Tx, tenantId: string): Promise<TenantJoinResult> {
+  const recent = await loadRecentDetections(tx, tenantId);
+  const moreWorkLikely = recent.length === JOIN_BATCH_SIZE;
+  const prevalence = await loadFleetPrevalence(tx, tenantId, candidateHashes(recent));
+  const groups = joinDetections(recent, prevalence);
 
   let fleetCasesCreated = 0;
   let fleetCasesMerged = 0;
@@ -56,12 +50,29 @@ export async function joinOneTenant(tx: Prisma.TransactionClient, tenantId: stri
   return { fleetCasesCreated, fleetCasesMerged, detectionsJoined, moreWorkLikely };
 }
 
+/** The tenant's detections of the lookback window, newest first, at most one batch. */
+function loadRecentDetections(tx: Tx, tenantId: string) {
+  return tx
+    .select({
+      id: detections.id,
+      agentId: detections.agentId,
+      timestamp: detections.timestamp,
+      severity: detections.severity,
+      event: detections.event,
+      fleetCaseId: detections.fleetCaseId,
+    })
+    .from(detections)
+    .where(and(eq(detections.tenantId, tenantId), gte(detections.timestamp, new Date(Date.now() - JOIN_LOOKBACK_MS))))
+    .orderBy(desc(detections.timestamp))
+    .limit(JOIN_BATCH_SIZE);
+}
+
 /**
  * Writes one group: creates a fleet case, or grows the oldest case that already holds one of the
  * group's entities and merges the others into it, then links the detections and recomputes the
  * case's counts, window and severity (never lowered).
  */
-async function upsertGroup(tx: Prisma.TransactionClient, tenantId: string, group: FleetGroup) {
+async function upsertGroup(tx: Tx, tenantId: string, group: FleetGroup) {
   const { targetId, created, merged } = await targetCaseFor(tx, tenantId, group);
   const detectionsJoined = await linkGroupToCase(tx, tenantId, group, targetId);
   await refreshCaseSummary(tx, tenantId, targetId);
@@ -71,73 +82,88 @@ async function upsertGroup(tx: Prisma.TransactionClient, tenantId: string, group
 /** The case the group goes to: a new one when none of its entities is known yet, else the oldest
  * case holding one of them, with every other such case merged into it. */
 async function targetCaseFor(
-  tx: Prisma.TransactionClient,
+  tx: Tx,
   tenantId: string,
   group: FleetGroup
 ): Promise<{ targetId: string; created: boolean; merged: number }> {
-  const known = await tx.fleetCaseEntity.findMany({
-    where: { tenantId, OR: group.entities.map((e) => ({ kind: e.kind, key: e.key })) },
-    select: { fleetCaseId: true },
-  });
-  const existingIds = Array.from(new Set(known.map((k) => k.fleetCaseId)));
-  if (existingIds.length === 0) {
-    const row = await tx.fleetCase.create({
-      data: {
-        tenantId,
-        severity: group.severity,
-        agentCount: group.agentIds.length,
-        firstAt: group.firstAt,
-        lastAt: group.lastAt,
-      },
-    });
-    return { targetId: row.id, created: true, merged: 0 };
-  }
-  const [oldest, ...others] = await tx.fleetCase.findMany({
-    where: { id: { in: existingIds } },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-  });
+  const existingIds = await casesHoldingEntities(tx, tenantId, group.entities);
+  if (existingIds.length === 0) return { targetId: await createCaseFor(tx, tenantId, group), created: true, merged: 0 };
+  const [oldest, ...others] = await tx
+    .select({ id: fleetCases.id })
+    .from(fleetCases)
+    .where(inArray(fleetCases.id, existingIds))
+    .orderBy(asc(fleetCases.createdAt), asc(fleetCases.id));
   if (others.length > 0) await mergeCasesInto(tx, oldest.id, others.map((o) => o.id));
   return { targetId: oldest.id, created: false, merged: others.length };
 }
 
-async function mergeCasesInto(tx: Prisma.TransactionClient, targetId: string, otherIds: string[]): Promise<void> {
-  await tx.detection.updateMany({ where: { fleetCaseId: { in: otherIds } }, data: { fleetCaseId: targetId } });
-  await tx.fleetCaseEntity.updateMany({ where: { fleetCaseId: { in: otherIds } }, data: { fleetCaseId: targetId } });
-  await tx.fleetCase.deleteMany({ where: { id: { in: otherIds } } });
+/** The ids of the fleet cases that already hold one of `entities`. */
+async function casesHoldingEntities(tx: Tx, tenantId: string, entities: JoinKey[]): Promise<string[]> {
+  if (entities.length === 0) return [];
+  const known = await tx
+    .select({ fleetCaseId: fleetCaseEntities.fleetCaseId })
+    .from(fleetCaseEntities)
+    .where(
+      and(
+        eq(fleetCaseEntities.tenantId, tenantId),
+        or(...entities.map((e) => and(eq(fleetCaseEntities.kind, e.kind), eq(fleetCaseEntities.key, e.key))))
+      )
+    );
+  return Array.from(new Set(known.map((k) => k.fleetCaseId)));
+}
+
+/** Opens the fleet case of a group none of whose entities is known yet; returns its id. */
+async function createCaseFor(tx: Tx, tenantId: string, group: FleetGroup): Promise<string> {
+  const [row] = await tx
+    .insert(fleetCases)
+    .values({
+      tenantId,
+      severity: group.severity,
+      agentCount: group.agentIds.length,
+      firstAt: group.firstAt,
+      lastAt: group.lastAt,
+    })
+    .returning({ id: fleetCases.id });
+  return row.id;
+}
+
+async function mergeCasesInto(tx: Tx, targetId: string, otherIds: string[]): Promise<void> {
+  await tx.update(detections).set({ fleetCaseId: targetId }).where(inArray(detections.fleetCaseId, otherIds));
+  await tx.update(fleetCaseEntities).set({ fleetCaseId: targetId }).where(inArray(fleetCaseEntities.fleetCaseId, otherIds));
+  await tx.delete(fleetCases).where(inArray(fleetCases.id, otherIds));
 }
 
 /** Records the group's entities and detections on the case; returns how many detections moved to it. */
-async function linkGroupToCase(
-  tx: Prisma.TransactionClient,
-  tenantId: string,
-  group: FleetGroup,
-  targetId: string
-): Promise<number> {
-  await tx.fleetCaseEntity.createMany({
-    data: group.entities.map((e) => ({ tenantId, fleetCaseId: targetId, kind: e.kind, key: e.key })),
-    skipDuplicates: true,
-  });
+async function linkGroupToCase(tx: Tx, tenantId: string, group: FleetGroup, targetId: string): Promise<number> {
+  await tx
+    .insert(fleetCaseEntities)
+    .values(group.entities.map((e) => ({ tenantId, fleetCaseId: targetId, kind: e.kind, key: e.key })))
+    .onConflictDoNothing();
   // Only the detections not already on this case, so a rerun does not bump `updatedAt` (the
   // staleness of a case narrative compares against it).
-  const linked = await tx.detection.updateMany({
-    where: {
-      tenantId,
-      id: { in: group.detectionIds },
-      OR: [{ fleetCaseId: null }, { fleetCaseId: { not: targetId } }],
-    },
-    data: { fleetCaseId: targetId },
-  });
-  return linked.count;
+  const linked = await tx
+    .update(detections)
+    .set({ fleetCaseId: targetId })
+    .where(
+      and(
+        eq(detections.tenantId, tenantId),
+        inArray(detections.id, group.detectionIds),
+        or(isNull(detections.fleetCaseId), ne(detections.fleetCaseId, targetId))
+      )
+    )
+    .returning({ id: detections.id });
+  return linked.length;
 }
 
 /** Recomputed from every detection of the case, not only this batch: it may be wider. Written only
  * when it changed, for the same `updatedAt` reason as above. */
-async function refreshCaseSummary(tx: Prisma.TransactionClient, tenantId: string, targetId: string): Promise<void> {
-  const members = await tx.detection.findMany({
-    where: { tenantId, fleetCaseId: targetId },
-    select: { agentId: true, timestamp: true, severity: true },
-  });
-  const current = await tx.fleetCase.findUniqueOrThrow({ where: { id: targetId } });
+async function refreshCaseSummary(tx: Tx, tenantId: string, targetId: string): Promise<void> {
+  const members = await tx
+    .select({ agentId: detections.agentId, timestamp: detections.timestamp, severity: detections.severity })
+    .from(detections)
+    .where(and(eq(detections.tenantId, tenantId), eq(detections.fleetCaseId, targetId)));
+  const [current] = await tx.select().from(fleetCases).where(eq(fleetCases.id, targetId));
+  if (current === undefined) throw new Error(`fleet case ${targetId} is gone before its summary was refreshed`);
   const times = members.map((m) => m.timestamp.getTime());
   const next = {
     agentCount: new Set(members.map((m) => m.agentId)).size,
@@ -154,6 +180,6 @@ async function refreshCaseSummary(tx: Prisma.TransactionClient, tenantId: string
     next.lastAt.getTime() !== current.lastAt.getTime() ||
     next.severity !== current.severity
   ) {
-    await tx.fleetCase.update({ where: { id: targetId }, data: next });
+    await tx.update(fleetCases).set(next).where(eq(fleetCases.id, targetId));
   }
 }

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { groupOneTenant } from "@/lib/cases/grouping-store";
 import { perTenantResponse, runPerTenant } from "@/lib/cron/per-tenant";
 
@@ -45,7 +45,7 @@ export async function GET(req: NextRequest) {
     }
 
     const summary = await runPerTenant(
-      prisma,
+      db,
       { lockKey: GROUPING_LOCK_KEY, label: GROUPING_LABEL },
       groupOneTenant
     );

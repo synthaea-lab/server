@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
-import type { Prisma, PrismaClient } from "@prisma/client";
+import type { Db, Tx } from "@/lib/db";
+import { limitTransactionTime, tryTransactionLock } from "@/lib/db/locks";
+import { tenants } from "@/lib/db/schema";
 
 /**
  * The per-tenant sweep the case crons share (group-detections, join-fleet-cases).
@@ -16,7 +18,7 @@ import type { Prisma, PrismaClient } from "@prisma/client";
  * same invocation, the one-slow-tenant-blocks-everyone failure moved from "every tick" to "the
  * rest of this tick". A failure is counted in `failed` and the loop moves on.
  *
- * The lock is `pg_try_advisory_xact_lock(lockKey, hashtext(tenantId))` (review, Jihair54): two
+ * The lock is `(lockKey, hashtext(tenantId))`, taken with `tryTransactionLock` (review, Jihair54): two
  * overlapping invocations of a cron (a retry, a duplicated scheduler trigger, a manual run over
  * the schedule) would otherwise read the same tenant's rows and open cases twice. Keying by
  * tenant serializes them per tenant instead of globally, so one invocation's slow tenant does not
@@ -30,7 +32,7 @@ import type { Prisma, PrismaClient } from "@prisma/client";
 export interface PerTenantOptions {
   /** The cron's fixed first lock key; the second is a hash of the tenant id. */
   lockKey: number;
-  /** Per-tenant transaction timeout. */
+  /** Per-tenant transaction time limit (`limitTransactionTime`). */
   timeoutMs?: number;
   /** Names the cron in log lines: "<label> error for tenant <id>:", "<label>: every tenant failed". */
   label: string;
@@ -49,20 +51,20 @@ export interface PerTenantSummary<T> {
 
 export const DEFAULT_TENANT_TIMEOUT_MS = 30_000;
 
-type TenantDb = Pick<PrismaClient, "tenant" | "$transaction">;
+/** One tenant's share of the sweep, run inside the transaction that holds its lock. */
+export type TenantWork<T> = (tx: Tx, tenantId: string) => Promise<T>;
 
 const LOCK_HELD = Symbol("lock held elsewhere");
 
-/** Takes this tenant's advisory lock inside `tx`; false when another transaction holds it. */
-async function tryTenantLock(tx: Prisma.TransactionClient, lockKey: number, tenantId: string): Promise<boolean> {
-  // Explicit ::int cast (review, Jihair54): Prisma binds a plain JS number as bigint, but the
-  // two-argument pg_try_advisory_xact_lock only exists as (int4, int4). Without the cast it threw
-  // 42883 "function ... does not exist" on every call, so every tenant's transaction failed and
-  // nothing ran, masked because the route still answered 200 (see `perTenantResponse`).
-  const rows = await tx.$queryRaw<{ locked: boolean }[]>`
-    SELECT pg_try_advisory_xact_lock(${lockKey}::int, hashtext(${tenantId})) AS locked
-  `;
-  return rows[0]?.locked === true;
+/** What bounds one tenant's transaction: the lock it holds and its time limit. */
+type TenantTransaction = { lockKey: number; timeoutMs: number };
+
+/** One tenant's transaction: its time limit, its lock, then `work`; `LOCK_HELD` when the lock was taken elsewhere. */
+function runOneTenant<T>(db: Db, { lockKey, timeoutMs }: TenantTransaction, tenantId: string, work: TenantWork<T>) {
+  return db.transaction(async (tx): Promise<T | typeof LOCK_HELD> => {
+    await limitTransactionTime(tx, timeoutMs);
+    return (await tryTransactionLock(tx, lockKey, tenantId)) ? work(tx, tenantId) : LOCK_HELD;
+  });
 }
 
 /**
@@ -70,19 +72,16 @@ async function tryTenantLock(tx: Prisma.TransactionClient, lockKey: number, tena
  * (see the module doc). `work` only runs once the lock is taken.
  */
 export async function runPerTenant<T>(
-  db: TenantDb,
+  db: Db,
   { lockKey, timeoutMs = DEFAULT_TENANT_TIMEOUT_MS, label }: PerTenantOptions,
-  work: (tx: Prisma.TransactionClient, tenantId: string) => Promise<T>
+  work: TenantWork<T>
 ): Promise<PerTenantSummary<T>> {
-  const tenants = await db.tenant.findMany({ select: { id: true } });
-  const summary: PerTenantSummary<T> = { checked: tenants.length, skipped: 0, failed: 0, results: [] };
+  const listed = await db.select({ id: tenants.id }).from(tenants);
+  const summary: PerTenantSummary<T> = { checked: listed.length, skipped: 0, failed: 0, results: [] };
 
-  for (const tenant of tenants) {
+  for (const tenant of listed) {
     try {
-      const result = await db.$transaction(
-        async (tx) => ((await tryTenantLock(tx, lockKey, tenant.id)) ? work(tx, tenant.id) : LOCK_HELD),
-        { timeout: timeoutMs }
-      );
+      const result = await runOneTenant(db, { lockKey, timeoutMs }, tenant.id, work);
       if (result === LOCK_HELD) {
         summary.skipped++;
       } else {
