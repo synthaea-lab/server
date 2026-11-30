@@ -1,14 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-import { mkdirSync, rmSync, writeFileSync } from "fs";
-import { join } from "path";
 
 // Route logic runs against a mocked Prisma client, so these need no database.
 const db = vi.hoisted(() => {
   const client = {
     agent: { findFirst: vi.fn(), update: vi.fn() },
-    corpusVersion: { findUnique: vi.fn(), findUniqueOrThrow: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
-    corpusSample: { findMany: vi.fn() },
     auditLog: { create: vi.fn() },
     member: { findFirst: vi.fn() },
   };
@@ -16,6 +12,13 @@ const db = vi.hoisted(() => {
   return { ...client, $transaction: async <T>(fn: (tx: typeof client) => Promise<T>) => fn(client) };
 });
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
+
+// The corpus finalize runs on Drizzle: the route is tested against `finalizeCorpus`, whose claim,
+// export, audit and reopen are in tests/integration/corpus-routes.test.ts.
+const drizzle = vi.hoisted(() => ({}));
+vi.mock("@/lib/db", () => ({ db: drizzle }));
+const corpus = vi.hoisted(() => ({ finalizeCorpus: vi.fn() }));
+vi.mock("@/lib/ingest/corpus", () => corpus);
 
 import { POST as assignRing } from "@/app/api/agents/[agentId]/ring/route";
 import { POST as finalizeCorpus } from "@/app/api/corpus/finalize/route";
@@ -32,31 +35,15 @@ const ringReq = (body: unknown = { ring: "prod" }) => req("/api/agents/a1/ring",
 const ringParams = { params: { agentId: "a1" } };
 const finalizeReq = (body: unknown = { version: 1 }) => req("/api/corpus/finalize", body);
 
-let originalCwd: string;
-let sandbox: string;
+const exported = { sampleCount: 0, exportUrl: "/storage/corpus/t1/corpus-v1.jsonl", exportSha256: "a".repeat(64) };
 
 beforeEach(() => {
   vi.clearAllMocks();
-  // finalize writes its export under ./storage: keep it out of the repo.
-  originalCwd = process.cwd();
-  sandbox = join(originalCwd, ".test-sandbox-admin-only-routes");
-  mkdirSync(sandbox, { recursive: true });
-  process.chdir(sandbox);
-
   db.agent.findFirst.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "canary_0", enrollmentId: "e1", hostname: "h1" });
   db.agent.update.mockImplementation(async ({ where, data }) => ({ id: where.id, ...data }));
-  db.corpusVersion.findUnique.mockResolvedValue({ id: "cv1", version: 1, status: "collecting" });
-  db.corpusVersion.update.mockImplementation(async ({ data }) => ({ id: "cv1", sampleCount: 0, ...data }));
-  db.corpusVersion.findUniqueOrThrow.mockResolvedValue({ sampleCount: 0 });
-  db.corpusVersion.updateMany.mockResolvedValue({ count: 1 });
-  db.corpusSample.findMany.mockResolvedValue([]);
+  corpus.finalizeCorpus.mockResolvedValue({ outcome: "finalized", exported });
   db.auditLog.create.mockResolvedValue({});
   db.member.findFirst.mockResolvedValue({ role: "owner" });
-});
-
-afterEach(() => {
-  process.chdir(originalCwd);
-  rmSync(sandbox, { recursive: true, force: true });
 });
 
 describe("agents/[agentId]/ring and corpus/finalize require the admin role (#837)", () => {
@@ -68,8 +55,7 @@ describe("agents/[agentId]/ring and corpus/finalize require the admin role (#837
     expect(db.agent.update).not.toHaveBeenCalled();
 
     expect((await finalizeCorpus(finalizeReq())).status).toBe(403);
-    expect(db.corpusVersion.findUnique).not.toHaveBeenCalled();
-    expect(db.corpusVersion.update).not.toHaveBeenCalled();
+    expect(corpus.finalizeCorpus).not.toHaveBeenCalled();
   });
 
   it("refuses a member with an invalid body with 403, not the schema's 400", async () => {
@@ -95,43 +81,27 @@ describe("agents/[agentId]/ring and corpus/finalize require the admin role (#837
     );
   });
 
-  it("finalizes the corpus for an owner and audits it under the caller's id", async () => {
+  it("finalizes the corpus for an owner under the caller's tenant and id, which its audit row names", async () => {
     const res = await finalizeCorpus(finalizeReq());
     expect(res.status).toBe(200);
-    // The claim, then the finalized write.
-    expect(db.corpusVersion.updateMany).toHaveBeenCalledTimes(2);
-    expect(db.auditLog.create).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ tenantId: "t1", userId: "u1" }) })
-    );
+    expect(await res.json()).toEqual({ status: "finalized", version: 1, ...exported });
+    expect(corpus.finalizeCorpus).toHaveBeenCalledWith(drizzle, { tenantId: "t1", userId: "u1", versionNumber: 1 });
   });
 
-  it("reopens the version when the export fails, and when the audit row fails with the finalize", async () => {
-    // A regular file where the export directory must go makes `mkdir` throw.
-    mkdirSync(join(sandbox, "storage"), { recursive: true });
-    writeFileSync(join(sandbox, "storage", "corpus"), "not a directory");
+  it("answers 500 when the finalize fails", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-
+    corpus.finalizeCorpus.mockRejectedValue(new Error("export failed"));
     expect((await finalizeCorpus(finalizeReq())).status).toBe(500);
-    const reopen = db.corpusVersion.updateMany.mock.calls.at(-1)![0];
-    expect(reopen.where).toMatchObject({ id: "cv1", status: "finalizing" });
-    expect(reopen.data).toMatchObject({ status: "collecting", finalizingSince: null });
-
-    rmSync(join(sandbox, "storage"), { recursive: true, force: true });
-    db.corpusVersion.updateMany.mockClear();
-    db.auditLog.create.mockRejectedValue(new Error("audit down"));
-    expect((await finalizeCorpus(finalizeReq())).status).toBe(500);
-    // The audit row is written in the finalize's transaction, which a failed insert rolls back:
-    // claim, finalized write, then the reopen of the claim.
-    expect(db.corpusVersion.updateMany).toHaveBeenCalledTimes(3);
-    expect(db.corpusVersion.updateMany.mock.calls[2][0].data).toMatchObject({ status: "collecting" });
   });
 
-  it("answers 409 when the claim was taken over during the export, and leaves the new owner's claim alone", async () => {
-    db.corpusVersion.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+  it("answers 409 when the claim was taken over during the export", async () => {
+    corpus.finalizeCorpus.mockResolvedValue({ outcome: "claimLost" });
     const res = await finalizeCorpus(finalizeReq());
     expect(res.status).toBe(409);
-    expect(db.corpusVersion.updateMany).toHaveBeenCalledTimes(2);
-    expect(db.auditLog.create).not.toHaveBeenCalled();
+    expect(await res.json()).toEqual({
+      error: "Corpus finalize in progress",
+      message: "Version 1 was taken over by another finalize",
+    });
   });
 
   it("looks the membership up by the caller's own tenant and user id", async () => {

@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { scheduleDecoyReport } from "@/lib/ingest/decoy";
 import { cronSecret } from "@/lib/env";
 
@@ -49,14 +49,14 @@ export async function verifyCronRequest(req: NextRequest): Promise<NextResponse 
     case "ok":
       return null;
     case "unconfigured":
-      scheduleDecoyReport(prisma, req, authorization);
+      scheduleDecoyReport(db, req, authorization);
       console.error("CRON_SECRET environment variable is not configured");
       return NextResponse.json(
         { error: "Server misconfiguration - CRON_SECRET not set" },
         { status: 500 }
       );
     case "unauthorized":
-      scheduleDecoyReport(prisma, req, authorization);
+      scheduleDecoyReport(db, req, authorization);
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 }

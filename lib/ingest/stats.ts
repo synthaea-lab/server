@@ -1,4 +1,7 @@
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { eq, gte, lt, max, sql, sum, type AnyColumn, type SQL } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { ingestStats } from "@/lib/db/schema";
+import { excluded } from "@/lib/db/upsert";
 
 /**
  * Ingest health (issue #899): what the server accepted, refused and skipped per agent, per kind
@@ -67,38 +70,60 @@ export function lagOf(eventTimes: Date[], now: Date): Lag | null {
  * ingest or make the agent retry a batch the server already took.
  */
 export async function recordIngest(
-  db: Pick<PrismaClient, "$executeRaw">,
+  db: Executor,
   tenantId: string,
   agentId: string,
   kind: IngestKind,
   outcome: IngestOutcome,
   now: Date
 ): Promise<void> {
-  const refused4xx = outcome.refusedStatus !== null && outcome.refusedStatus < 500 ? 1 : 0;
-  const refused5xx = outcome.refusedStatus !== null && outcome.refusedStatus >= 500 ? 1 : 0;
-  const acceptedAt = outcome.refusedStatus === null ? now : null;
   try {
-    await db.$executeRaw(Prisma.sql`
-      INSERT INTO ingest_stats (id, tenant_id, agent_id, kind, bucket, received, accepted, skipped,
-                                refused_4xx, refused_5xx, lag_sum_ms, lag_count, lag_max_ms,
-                                last_accepted_at)
-      VALUES (gen_random_uuid()::text, ${tenantId}, ${agentId}, ${kind}, ${hourBucket(now)},
-              ${outcome.received}, ${outcome.accepted}, ${outcome.skipped}, ${refused4xx}, ${refused5xx},
-              ${outcome.lag?.sumMs ?? 0}::bigint, ${outcome.lag?.count ?? 0},
-              ${outcome.lag?.maxMs ?? null}::bigint, ${acceptedAt})
-      ON CONFLICT (tenant_id, agent_id, kind, bucket) DO UPDATE SET
-        received = ingest_stats.received + EXCLUDED.received,
-        accepted = ingest_stats.accepted + EXCLUDED.accepted,
-        skipped = ingest_stats.skipped + EXCLUDED.skipped,
-        refused_4xx = ingest_stats.refused_4xx + EXCLUDED.refused_4xx,
-        refused_5xx = ingest_stats.refused_5xx + EXCLUDED.refused_5xx,
-        lag_sum_ms = ingest_stats.lag_sum_ms + EXCLUDED.lag_sum_ms,
-        lag_count = ingest_stats.lag_count + EXCLUDED.lag_count,
-        lag_max_ms = GREATEST(ingest_stats.lag_max_ms, EXCLUDED.lag_max_ms),
-        last_accepted_at = GREATEST(ingest_stats.last_accepted_at, EXCLUDED.last_accepted_at)`);
+    await db
+      .insert(ingestStats)
+      .values({ tenantId, agentId, kind, bucket: hourBucket(now), ...bucketCounts(outcome, now) })
+      .onConflictDoUpdate({
+        target: [ingestStats.tenantId, ingestStats.agentId, ingestStats.kind, ingestStats.bucket],
+        set: {
+          received: addedUp(ingestStats.received),
+          accepted: addedUp(ingestStats.accepted),
+          skipped: addedUp(ingestStats.skipped),
+          refused4Xx: addedUp(ingestStats.refused4Xx),
+          refused5Xx: addedUp(ingestStats.refused5Xx),
+          lagSumMs: addedUp(ingestStats.lagSumMs),
+          lagCount: addedUp(ingestStats.lagCount),
+          lagMaxMs: greatestOf(ingestStats.lagMaxMs),
+          lastAcceptedAt: greatestOf(ingestStats.lastAcceptedAt),
+        },
+      });
   } catch (error) {
     console.error("Ingest stats update failed:", error);
   }
+}
+
+/** What one request adds to its bucket's counters. */
+function bucketCounts(outcome: IngestOutcome, now: Date) {
+  const refused = outcome.refusedStatus;
+  return {
+    received: outcome.received,
+    accepted: outcome.accepted,
+    skipped: outcome.skipped,
+    refused4Xx: refused !== null && refused < 500 ? 1 : 0,
+    refused5Xx: refused !== null && refused >= 500 ? 1 : 0,
+    lagSumMs: BigInt(outcome.lag?.sumMs ?? 0),
+    lagCount: outcome.lag?.count ?? 0,
+    lagMaxMs: outcome.lag ? BigInt(outcome.lag.maxMs) : null,
+    lastAcceptedAt: refused === null ? now : null,
+  };
+}
+
+/** The stored counter plus the one the conflicting insert proposed. */
+function addedUp(column: AnyColumn): SQL {
+  return sql`${column} + ${excluded(column)}`;
+}
+
+/** The later or larger of the stored value and the proposed one; `greatest` skips a null. */
+function greatestOf(column: AnyColumn): SQL {
+  return sql`greatest(${column}, ${excluded(column)})`;
 }
 
 /** One agent's ingest health: per kind, when data last got in, and what was refused or late. */
@@ -133,25 +158,35 @@ type Row = {
 };
 
 /** Ingest health of every agent of the tenant that has any retained row. */
-export async function loadIngestHealth(
-  db: Pick<PrismaClient, "$queryRaw">,
-  tenantId: string,
-  now: Date
-): Promise<Map<string, AgentIngestHealth>> {
+export async function loadIngestHealth(db: Executor, tenantId: string, now: Date): Promise<Map<string, AgentIngestHealth>> {
   const since = windowStart(now);
-  const rows = await db.$queryRaw<Row[]>(Prisma.sql`
-    SELECT agent_id, kind,
-           MAX(last_accepted_at) AS last_accepted_at,
-           (SUM(refused_4xx) FILTER (WHERE bucket >= ${since}))::int AS refused_4xx,
-           (SUM(refused_5xx) FILTER (WHERE bucket >= ${since}))::int AS refused_5xx,
-           (SUM(skipped) FILTER (WHERE bucket >= ${since}))::int AS skipped,
-           (SUM(lag_sum_ms) FILTER (WHERE bucket >= ${since}))::float8 AS lag_sum_ms,
-           (SUM(lag_count) FILTER (WHERE bucket >= ${since}))::int AS lag_count,
-           (MAX(lag_max_ms) FILTER (WHERE bucket >= ${since}))::float8 AS lag_max_ms
-    FROM ingest_stats
-    WHERE tenant_id = ${tenantId}
-    GROUP BY agent_id, kind`);
+  const inWindow = (aggregate: SQL) => sql`${aggregate} filter (where ${gte(ingestStats.bucket, since)})`;
+  const rows = await db
+    .select({
+      agent_id: ingestStats.agentId,
+      kind: ingestStats.kind,
+      last_accepted_at: max(ingestStats.lastAcceptedAt),
+      refused_4xx: asInteger(inWindow(sum(ingestStats.refused4Xx))),
+      refused_5xx: asInteger(inWindow(sum(ingestStats.refused5Xx))),
+      skipped: asInteger(inWindow(sum(ingestStats.skipped))),
+      lag_sum_ms: asDouble(inWindow(sum(ingestStats.lagSumMs))),
+      lag_count: asInteger(inWindow(sum(ingestStats.lagCount))),
+      lag_max_ms: asDouble(inWindow(max(ingestStats.lagMaxMs))),
+    })
+    .from(ingestStats)
+    .where(eq(ingestStats.tenantId, tenantId))
+    .groupBy(ingestStats.agentId, ingestStats.kind);
   return foldRows(rows);
+}
+
+/** `expression` as an `int`, which the driver reads as a number (a `sum` is a `bigint` or `numeric`). */
+function asInteger(expression: SQL): SQL<number | null> {
+  return sql<number | null>`(${expression})::int`;
+}
+
+/** `expression` as a `float8`, which the driver reads as a number: a lag total can pass 2^31 ms. */
+function asDouble(expression: SQL): SQL<number | null> {
+  return sql<number | null>`(${expression})::float8`;
 }
 
 /** Pure part of [`loadIngestHealth`]: one entry per agent, summed over its kinds. */
@@ -208,10 +243,10 @@ function withLagMean({ health, lagSumMs, lagCount }: AgentAccumulator): AgentIng
 
 /** Drops hourly rows older than the retention; returns how many. */
 export async function pruneIngestStats(
-  db: Pick<PrismaClient, "ingestStat">,
+  db: Executor,
   now: Date,
   retentionDays = DEFAULT_INGEST_STATS_RETENTION_DAYS
 ): Promise<number> {
   const olderThan = new Date(now.getTime() - retentionDays * DAY_MS);
-  return (await db.ingestStat.deleteMany({ where: { bucket: { lt: olderThan } } })).count;
+  return (await db.delete(ingestStats).where(lt(ingestStats.bucket, olderThan))).rowCount ?? 0;
 }

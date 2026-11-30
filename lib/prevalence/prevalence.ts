@@ -1,6 +1,7 @@
-import { and, count, countDistinct, desc, eq, gte, inArray, lt, max, min, or, sql, sum, type AnyColumn, type SQL } from "drizzle-orm";
+import { and, count, countDistinct, desc, eq, gte, inArray, lt, max, min, or, sql, sum, type SQL } from "drizzle-orm";
 import type { Executor } from "@/lib/db";
 import { prevalenceSightings } from "@/lib/db/schema";
+import { excluded } from "@/lib/db/upsert";
 
 /**
  * Fleet prevalence (issue #76, Layer 5): how many hosts of a tenant have
@@ -106,11 +107,6 @@ export function aggregateSightings(
 
 /** 8 bound parameters per row against Postgres's 32767 limit, with headroom. */
 const ROWS_PER_STATEMENT = 1000;
-
-/** The value a conflicting insert proposed for `column`: Postgres's `excluded.<column>`, which the builder has no call for. */
-function excluded(column: AnyColumn): SQL {
-  return sql`excluded.${sql.identifier(column.name)}`;
-}
 
 /**
  * Writes sightings for `agentId`. `first_seen` only ever moves earlier and

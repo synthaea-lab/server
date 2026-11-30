@@ -1,5 +1,6 @@
 import { beforeEach, afterAll, describe, expect, it } from "vitest";
 import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
 import {
   acceptedOutcome,
   loadIngestHealth,
@@ -23,10 +24,10 @@ describe("ingest stats (real database)", () => {
   it("accumulates one row per agent, kind and hour", async () => {
     const t = await createTestTenant();
     const a = await createTestAgent(t.id);
-    await recordIngest(prisma, t.id, a.id, "events", acceptedOutcome(10, 2, lag(3000, 2)), at(12, 5));
-    await recordIngest(prisma, t.id, a.id, "events", acceptedOutcome(5, 0, lag(8000, 1)), at(12, 40));
-    await recordIngest(prisma, t.id, a.id, "events", refusedOutcome(413, 2000), at(12, 50));
-    await recordIngest(prisma, t.id, a.id, "events", acceptedOutcome(1, 0, lag(100, 1)), at(13, 1));
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(10, 2, lag(3000, 2)), at(12, 5));
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(5, 0, lag(8000, 1)), at(12, 40));
+    await recordIngest(db, t.id, a.id, "events", refusedOutcome(413, 2000), at(12, 50));
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, lag(100, 1)), at(13, 1));
 
     const rows = await prisma.ingestStat.findMany({ orderBy: { bucket: "asc" } });
     expect(rows).toHaveLength(2);
@@ -37,11 +38,24 @@ describe("ingest stats (real database)", () => {
     expect(rows[1]).toMatchObject({ received: 1, accepted: 1, lagMaxMs: BigInt(100) });
   });
 
+  it("sorts a refusal into its status class and leaves the acceptance time and worst lag unset", async () => {
+    const t = await createTestTenant();
+    const a = await createTestAgent(t.id);
+    await recordIngest(db, t.id, a.id, "events", refusedOutcome(400), at(12, 10));
+    await recordIngest(db, t.id, a.id, "detection", refusedOutcome(503), at(12, 10));
+
+    const rows = await prisma.ingestStat.findMany({ orderBy: { kind: "asc" } });
+    expect(rows.map((row) => [row.kind, row.refused4xx, row.refused5xx, row.lastAcceptedAt, row.lagMaxMs])).toEqual([
+      ["detection", 0, 1, null, null],
+      ["events", 1, 0, null, null],
+    ]);
+  });
+
   it("keeps the latest acceptance when a late request arrives out of order", async () => {
     const t = await createTestTenant();
     const a = await createTestAgent(t.id);
-    await recordIngest(prisma, t.id, a.id, "detection", acceptedOutcome(1, 0, null), at(12, 50));
-    await recordIngest(prisma, t.id, a.id, "detection", acceptedOutcome(1, 0, null), at(12, 10));
+    await recordIngest(db, t.id, a.id, "detection", acceptedOutcome(1, 0, null), at(12, 50));
+    await recordIngest(db, t.id, a.id, "detection", acceptedOutcome(1, 0, null), at(12, 10));
     expect((await prisma.ingestStat.findFirstOrThrow()).lastAcceptedAt).toEqual(at(12, 50));
   });
 
@@ -49,12 +63,12 @@ describe("ingest stats (real database)", () => {
     const t = await createTestTenant();
     const a = await createTestAgent(t.id);
     const b = await createTestAgent(t.id);
-    await recordIngest(prisma, t.id, a.id, "events", acceptedOutcome(4, 1, lag(2000, 1)), at(12, 10));
-    await recordIngest(prisma, t.id, a.id, "events", refusedOutcome(400), at(12, 20));
-    await recordIngest(prisma, t.id, a.id, "events", refusedOutcome(500), at(12, 21));
-    await recordIngest(prisma, t.id, b.id, "events", acceptedOutcome(4, 0, lag(10, 1)), at(12, 10));
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(4, 1, lag(2000, 1)), at(12, 10));
+    await recordIngest(db, t.id, a.id, "events", refusedOutcome(400), at(12, 20));
+    await recordIngest(db, t.id, a.id, "events", refusedOutcome(500), at(12, 21));
+    await recordIngest(db, t.id, b.id, "events", acceptedOutcome(4, 0, lag(10, 1)), at(12, 10));
 
-    const h = await loadIngestHealth(prisma, t.id, at(12, 30));
+    const h = await loadIngestHealth(db, t.id, at(12, 30));
     expect(h.get(a.id)).toMatchObject({ refused4xx: 1, refused5xx: 1, skipped: 1, lagMeanMs: 2000, lagMaxMs: 2000 });
     expect(h.get(b.id)).toMatchObject({ refused4xx: 0, refused5xx: 0, skipped: 0, lagMeanMs: 10, lagMaxMs: 10 });
   });
@@ -62,10 +76,10 @@ describe("ingest stats (real database)", () => {
   it("makes an agent whose events stopped while its beacons continue visible", async () => {
     const t = await createTestTenant();
     const a = await createTestAgent(t.id);
-    await recordIngest(prisma, t.id, a.id, "events", acceptedOutcome(3, 0, lag(0, 1)), at(8, 0));
-    await recordIngest(prisma, t.id, a.id, "beacon", acceptedOutcome(1, 0, null), at(12, 25));
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(3, 0, lag(0, 1)), at(8, 0));
+    await recordIngest(db, t.id, a.id, "beacon", acceptedOutcome(1, 0, null), at(12, 25));
 
-    const last = (await loadIngestHealth(prisma, t.id, at(12, 30))).get(a.id)?.lastAccepted;
+    const last = (await loadIngestHealth(db, t.id, at(12, 30))).get(a.id)?.lastAccepted;
     expect(last?.events).toEqual(at(8, 0).toISOString());
     expect(last?.beacon).toEqual(at(12, 25).toISOString());
     expect(last?.detection).toBeNull();
@@ -74,9 +88,9 @@ describe("ingest stats (real database)", () => {
   it("counts refusals only over the window, but keeps the last acceptance beyond it", async () => {
     const t = await createTestTenant();
     const a = await createTestAgent(t.id);
-    await recordIngest(prisma, t.id, a.id, "events", refusedOutcome(400), at(8, 0));
-    await recordIngest(prisma, t.id, a.id, "events", acceptedOutcome(1, 0, lag(0, 1)), at(8, 5));
-    const h = (await loadIngestHealth(prisma, t.id, at(12, 30))).get(a.id);
+    await recordIngest(db, t.id, a.id, "events", refusedOutcome(400), at(8, 0));
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, lag(0, 1)), at(8, 5));
+    const h = (await loadIngestHealth(db, t.id, at(12, 30))).get(a.id);
     expect(h?.refused4xx).toBe(0);
     expect(h?.lastAccepted.events).toEqual(at(8, 5).toISOString());
   });
@@ -85,8 +99,8 @@ describe("ingest stats (real database)", () => {
     const t = await createTestTenant();
     const a = await createTestAgent(t.id);
     const month = 30 * 24 * 60 * 60 * 1000;
-    await recordIngest(prisma, t.id, a.id, "events", acceptedOutcome(2, 0, lag(month, 2)), at(12, 10));
-    const h = (await loadIngestHealth(prisma, t.id, at(12, 30))).get(a.id);
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(2, 0, lag(month, 2)), at(12, 10));
+    const h = (await loadIngestHealth(db, t.id, at(12, 30))).get(a.id);
     expect(h).toMatchObject({ lagMeanMs: month, lagMaxMs: month });
   });
 
@@ -94,16 +108,26 @@ describe("ingest stats (real database)", () => {
     const t1 = await createTestTenant();
     const t2 = await createTestTenant();
     const a = await createTestAgent(t1.id);
-    await recordIngest(prisma, t1.id, a.id, "events", refusedOutcome(400), at(12, 10));
-    expect((await loadIngestHealth(prisma, t2.id, at(12, 30))).size).toBe(0);
+    await recordIngest(db, t1.id, a.id, "events", refusedOutcome(400), at(12, 10));
+    expect((await loadIngestHealth(db, t2.id, at(12, 30))).size).toBe(0);
   });
 
   it("prunes old buckets and nothing else", async () => {
     const t = await createTestTenant();
     const a = await createTestAgent(t.id);
-    await recordIngest(prisma, t.id, a.id, "events", acceptedOutcome(1, 0, lag(0, 1)), new Date(Date.UTC(2026, 8, 1, 12)));
-    await recordIngest(prisma, t.id, a.id, "events", acceptedOutcome(1, 0, lag(0, 1)), at(12));
-    expect(await pruneIngestStats(prisma, at(12), 14)).toBe(1);
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, lag(0, 1)), new Date(Date.UTC(2026, 8, 1, 12)));
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, lag(0, 1)), at(12));
+    expect(await pruneIngestStats(db, at(12), 14)).toBe(1);
     expect(await prisma.ingestStat.count()).toBe(1);
+  });
+
+  it("keeps the bucket that starts exactly at the retention cut-off", async () => {
+    const t = await createTestTenant();
+    const a = await createTestAgent(t.id);
+    const cutOff = new Date(Date.UTC(2026, 9, 6, 12));
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, null), cutOff);
+    await recordIngest(db, t.id, a.id, "events", acceptedOutcome(1, 0, null), new Date(cutOff.getTime() - 60 * 60 * 1000));
+    expect(await pruneIngestStats(db, at(12), 14)).toBe(1);
+    expect((await prisma.ingestStat.findFirstOrThrow()).bucket).toEqual(cutOff);
   });
 });

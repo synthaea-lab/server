@@ -1,6 +1,6 @@
 import { authTrustedOrigins, listenPort, type Environment } from "@/lib/env";
 import { snapshotParamsFromEnv } from "@/lib/content/snapshot-publish";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { checkDecoyTable, checkShutdownOwnership, installDecoyShutdownFlush } from "@/lib/ingest/decoy";
 
 /**
@@ -10,7 +10,7 @@ import { checkDecoyTable, checkShutdownOwnership, installDecoyShutdownFlush } fr
 export function startDecoyWatch(): void {
   checkShutdownOwnership();
   installDecoyShutdownFlush(process);
-  void checkDecoyTable(prisma);
+  void checkDecoyTable(db);
 }
 
 /**

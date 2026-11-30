@@ -1,8 +1,21 @@
 import { createHash } from "node:crypto";
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import type { PrismaClient } from "@prisma/client";
 import { verifyProxyAuth } from "@/lib/access/tenant";
+import type { Db } from "@/lib/db";
+import { takeTransactionLock } from "@/lib/db/locks";
+import {
+  DECOY_ALARM_TECHNIQUE,
+  decoyTableExists,
+  findDecoyHolders,
+  hasDecoyAlarmSince,
+  heldDecoyHashes,
+  insertDecoyAlarm,
+  insertDecoyHashes,
+  renewDecoyHashes,
+  type DecoyAlarm,
+  type DecoyHolder,
+} from "@/lib/ingest/decoy-store";
 
 /**
  * Decoy credentials (issue #81). An agent plants fake tokens in canary files and registers
@@ -78,6 +91,13 @@ export interface RegistrationResult {
 export class DecoyLimitError extends Error {}
 
 /**
+ * The advisory lock class of one agent's registrations: `(DECOY_REGISTRATION_LOCK_KEY,
+ * hashtext(agentId))`. Before the move to Drizzle it was the one-key `hashtext(agentId)`, which
+ * `lib/db/locks.ts` does not take.
+ */
+const DECOY_REGISTRATION_LOCK_KEY = 81_000_001;
+
+/**
  * Registers an agent's decoy hashes. Idempotent (the agent re-sends them) and bounded per agent.
  * A hash belongs to the agent that registered it, **and to any other that registers the same
  * one**: nothing is first-come-first-served, so an agent that has read another's decoy token
@@ -85,44 +105,22 @@ export class DecoyLimitError extends Error {}
  * presentation of a token alarms for every agent that holds it (see [`reportDecoyUse`]).
  */
 export async function registerDecoyTokens(
-  prisma: PrismaClient,
+  db: Db,
   agent: { id: string; tenantId: string },
   hashes: string[]
 ): Promise<RegistrationResult> {
   const unique = Array.from(new Set(hashes));
   // One registration per agent at a time: the cap below is a count and then an insert, which
   // two concurrent requests would both pass. The lock is released when the transaction ends.
-  return prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${agent.id}))`;
-    const held = await tx.decoyToken.findMany({
-      where: { agentId: agent.id },
-      select: { tokenSha256: true },
-    });
-    const have = new Set(held.map((t) => t.tokenSha256));
-    const fresh = unique.filter((h) => !have.has(h));
-    if (held.length + fresh.length > MAX_DECOY_TOKENS_PER_AGENT) {
-      throw new DecoyLimitError(
-        `at most ${MAX_DECOY_TOKENS_PER_AGENT} decoy tokens per agent`
-      );
+  return db.transaction(async (tx) => {
+    await takeTransactionLock(tx, DECOY_REGISTRATION_LOCK_KEY, agent.id);
+    const held = new Set(await heldDecoyHashes(tx, agent.id));
+    const fresh = unique.filter((hash) => !held.has(hash));
+    if (held.size + fresh.length > MAX_DECOY_TOKENS_PER_AGENT) {
+      throw new DecoyLimitError(`at most ${MAX_DECOY_TOKENS_PER_AGENT} decoy tokens per agent`);
     }
-
-    if (fresh.length > 0) {
-      await tx.decoyToken.createMany({
-        data: fresh.map((tokenSha256) => ({
-          tenantId: agent.tenantId,
-          agentId: agent.id,
-          tokenSha256,
-        })),
-        skipDuplicates: true,
-      });
-    }
-    const kept = unique.filter((h) => have.has(h));
-    if (kept.length > 0) {
-      await tx.decoyToken.updateMany({
-        where: { agentId: agent.id, tokenSha256: { in: kept } },
-        data: { lastRegisteredAt: new Date() },
-      });
-    }
+    await insertDecoyHashes(tx, agent, fresh);
+    await renewDecoyHashes(tx, agent.id, unique.filter((hash) => held.has(hash)), new Date());
     return { registered: unique.length };
   });
 }
@@ -184,7 +182,7 @@ export function clientAddress(headers: Headers): string | null {
  * decoy per [`DECOY_ALARM_COOLDOWN_MS`].
  */
 export async function reportDecoyUse(
-  prisma: PrismaClient,
+  db: Db,
   req: NextRequest,
   authorization: string | null,
   now: Date = new Date()
@@ -194,11 +192,7 @@ export async function reportDecoyUse(
     if (!looksLikeDecoy(token)) return;
     // Every agent that registered this hash: the lookup has no tenant (the cron routes are
     // unauthenticated), and registering a hash someone else holds must not hide their alarm.
-    const decoys = await prisma.decoyToken.findMany({
-      where: { tokenSha256: hashToken(token) },
-      take: MAX_ALARMS_PER_PRESENTATION,
-      include: { agent: { select: { id: true, tenantId: true, hostname: true, enrollmentId: true } } },
-    });
+    const decoys = await findDecoyHolders(db, hashToken(token), MAX_ALARMS_PER_PRESENTATION);
     if (decoys.length === 0) return;
 
     // Presentations that arrive together are one event: the first to get here records it, the
@@ -210,7 +204,7 @@ export async function reportDecoyUse(
       if (inFlight.has(key)) continue;
       inFlight.add(key);
       try {
-        await recordIfNotRecent(prisma, req, decoy, address, now);
+        await recordIfNotRecent(db, req, decoy, address, now);
       } finally {
         inFlight.delete(key);
       }
@@ -235,13 +229,13 @@ const pending = new Set<Promise<void>>();
  * response it may be cut off, which is why the deployment docs name the one it assumes.
  */
 export function scheduleDecoyReport(
-  prisma: PrismaClient,
+  db: Db,
   req: NextRequest,
   authorization: string | null
 ): void {
   // Anything that is not decoy-shaped costs nothing: no promise, no query.
   if (!looksLikeDecoy(bearerToken(authorization))) return;
-  const job = { prisma, req, authorization };
+  const job = { db, req, authorization };
   if (pending.size < MAX_CONCURRENT_LOOKUPS) {
     start(job);
     return;
@@ -261,7 +255,7 @@ export function scheduleDecoyReport(
 }
 
 interface ReportJob {
-  prisma: PrismaClient;
+  db: Db;
   req: NextRequest;
   authorization: string | null;
 }
@@ -270,7 +264,7 @@ interface ReportJob {
 const waiting: ReportJob[] = [];
 
 function start(job: ReportJob): void {
-  const work = reportDecoyUse(job.prisma, job.req, job.authorization).finally(() => {
+  const work = reportDecoyUse(job.db, job.req, job.authorization).finally(() => {
     pending.delete(work);
     const next = waiting.shift();
     if (next) start(next);
@@ -332,17 +326,15 @@ export function installDecoyShutdownFlush(
 
 /**
  * Whether the `decoy_tokens` table exists. Without it a registration answers 500 and an alarm
- * is logged and dropped (the schema ships with `db push`, no tracked migration creates it), so
- * the server says so at start instead of when a decoy is first used. Never throws.
+ * is logged and dropped; a database the migrations were never applied to lacks it, so the server
+ * says so at start instead of when a decoy is first used. Never throws.
  */
-export async function checkDecoyTable(prisma: PrismaClient): Promise<boolean> {
+export async function checkDecoyTable(db: Db): Promise<boolean> {
   try {
-    const rows = await prisma.$queryRaw<{ present: boolean }[]>`
-      SELECT to_regclass('public.decoy_tokens') IS NOT NULL AS present`;
-    if (rows[0]?.present === true) return true;
+    if (await decoyTableExists(db)) return true;
     console.error(
       "decoy_tokens table is missing: decoy registration will fail and decoy alarms will be " +
-        "lost. Create the schema (`prisma db push`)."
+        "lost. Apply the schema migrations (`npm run db:migrate`)."
     );
   } catch (error) {
     console.error("Could not check the decoy_tokens table:", error);
@@ -357,58 +349,38 @@ export async function flushDecoyReports(): Promise<void> {
   }
 }
 
-async function recordIfNotRecent(
-  prisma: PrismaClient,
-  req: NextRequest,
-  decoy: {
-    id: string;
-    tokenSha256: string;
-    agentId: string;
-    agent: { id: string; tenantId: string; hostname: string | null; enrollmentId: string };
-  },
-  address: string,
-  now: Date
-): Promise<void> {
-  const recent = await prisma.detection.findFirst({
-    where: {
-      agentId: decoy.agentId,
-      technique: "T1552.001",
-      timestamp: { gte: new Date(now.getTime() - DECOY_ALARM_COOLDOWN_MS) },
-      // The same decoy from another address within the minute is a second source, not a retry.
-      AND: [
-        { meta: { path: ["decoy_id"], equals: decoy.id } },
-        { meta: { path: ["client_address"], equals: address } },
-      ],
-    },
-    select: { id: true },
-  });
-  if (recent) return;
+async function recordIfNotRecent(db: Db, req: NextRequest, decoy: DecoyHolder, address: string, now: Date): Promise<void> {
+  const since = new Date(now.getTime() - DECOY_ALARM_COOLDOWN_MS);
+  // The same decoy from another address within the minute is a second source, not a retry.
+  if (await hasDecoyAlarmSince(db, { agentId: decoy.agentId, decoyId: decoy.id, clientAddress: address }, since)) return;
+  await insertDecoyAlarm(db, decoyAlarm(req, decoy, address, now));
+}
 
+/** The high-severity detection a presentation of `decoy` from `address` records against its holder. */
+function decoyAlarm(req: NextRequest, decoy: DecoyHolder, address: string, now: Date): DecoyAlarm {
   const host = decoy.agent.hostname ?? decoy.agent.enrollmentId;
-  await prisma.detection.create({
-    data: {
-      tenantId: decoy.agent.tenantId,
-      agentId: decoy.agent.id,
-      timestamp: now,
-      technique: "T1552.001",
-      severity: "high",
-      event: {
-        type: "decoy_credential_used",
-        // The agent id leads: it is the identifier the server issued. The host name is what the
-        // agent declared at enrollment and is shown for the analyst, not as evidence.
-        title: `Decoy credential of agent ${decoy.agent.id} (host ${titleHost(host)}) was presented to the control plane`,
-        decoy_token_sha256: decoy.tokenSha256.slice(0, 16),
-        route: req.nextUrl.pathname,
-        method: req.method,
-      },
-      meta: {
-        source: "deception",
-        decoy_id: decoy.id,
-        planting_host: metaHost(host),
-        planting_agent_id: decoy.agent.id,
-        client_address: address,
-        user_agent: echo(req.headers.get("user-agent")),
-      },
+  return {
+    tenantId: decoy.agent.tenantId,
+    agentId: decoy.agent.id,
+    timestamp: now,
+    technique: DECOY_ALARM_TECHNIQUE,
+    severity: "high",
+    event: {
+      type: "decoy_credential_used",
+      // The agent id leads: it is the identifier the server issued. The host name is what the
+      // agent declared at enrollment and is shown for the analyst, not as evidence.
+      title: `Decoy credential of agent ${decoy.agent.id} (host ${titleHost(host)}) was presented to the control plane`,
+      decoy_token_sha256: decoy.tokenSha256.slice(0, 16),
+      route: req.nextUrl.pathname,
+      method: req.method,
     },
-  });
+    meta: {
+      source: "deception",
+      decoy_id: decoy.id,
+      planting_host: metaHost(host),
+      planting_agent_id: decoy.agent.id,
+      client_address: address,
+      user_agent: echo(req.headers.get("user-agent")),
+    },
+  };
 }

@@ -23,12 +23,13 @@ Integration tests expect the database of `docker-compose.test.yml` on port 5433:
 ```bash
 docker compose -f docker-compose.test.yml up -d
 DATABASE_URL="postgresql://synthaea:synthaea_test@localhost:5433/synthaea_test" \
-  npx prisma db push --skip-generate --accept-data-loss
+  npm run db:migrate
 npm run test:integration
 ```
 
 The integration files run one at a time, because each clears the same database. To start again
-from an empty schema, add `--force-reset` to the `prisma db push` command.
+from an empty schema, recreate the database (`docker compose -f docker-compose.test.yml down -v`,
+then `up -d`) and apply the migrations again.
 
 ## Contract tests and sibling repositories
 

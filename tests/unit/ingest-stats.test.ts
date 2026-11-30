@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import type { Db } from "@/lib/db";
 import {
   acceptedOutcome,
   foldRows,
   hourBucket,
-  pruneIngestStats,
   recordIngest,
   refusedOutcome,
   windowStart,
@@ -47,31 +47,16 @@ describe("outcomes", () => {
 });
 
 describe("recordIngest", () => {
-  const run = async (outcome: ReturnType<typeof acceptedOutcome>) => {
-    const db = { $executeRaw: vi.fn().mockResolvedValue(1) };
-    await recordIngest(db, "t1", "a1", "events", outcome, at(12, 30));
-    return db.$executeRaw.mock.calls[0][0];
+  /** A client whose upsert fails when awaited, as a query to a database that is down does. */
+  const downDatabase = () => {
+    const failing = { then: (_: unknown, reject: (error: Error) => void) => reject(new Error("db down")) };
+    return { insert: () => ({ values: () => ({ onConflictDoUpdate: () => failing }) }) } as unknown as Db;
   };
-
-  it("adds to the hour bucket, keeping the worst lag and the latest acceptance", async () => {
-    const q = await run(acceptedOutcome(5, 1, { sumMs: 2000, count: 4, maxMs: 1200 }));
-    expect(q.values).toEqual([
-      "t1", "a1", "events", at(12), 5, 4, 1, 0, 0, 2000, 4, 1200, at(12, 30),
-    ]);
-    expect(q.sql).toContain("ON CONFLICT (tenant_id, agent_id, kind, bucket)");
-    expect(q.sql).toContain("GREATEST(ingest_stats.lag_max_ms");
-    expect(q.sql).toContain("GREATEST(ingest_stats.last_accepted_at");
-  });
-
-  it("sorts a refusal into its status class and leaves last_accepted_at null", async () => {
-    expect((await run(refusedOutcome(400))).values.slice(7, 13)).toEqual([1, 0, 0, 0, null, null]);
-    expect((await run(refusedOutcome(503))).values.slice(7, 13)).toEqual([0, 1, 0, 0, null, null]);
-  });
 
   it("never throws: a stats failure must not fail an ingest", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const db = { $executeRaw: vi.fn().mockRejectedValue(new Error("db down")) };
-    await expect(recordIngest(db, "t1", "a1", "events", acceptedOutcome(1, 0, null), at(12))).resolves.toBeUndefined();
+    await expect(recordIngest(downDatabase(), "t1", "a1", "events", acceptedOutcome(1, 0, null), at(12))).resolves.toBeUndefined();
+    expect(spy).toHaveBeenCalledWith("Ingest stats update failed:", expect.any(Error));
     spy.mockRestore();
   });
 });
@@ -101,15 +86,5 @@ describe("foldRows", () => {
 
   it("ignores a kind it does not know rather than failing the page", () => {
     expect(foldRows([row({ kind: "future", last_accepted_at: at(12) })]).get("a1")?.lastAccepted.events).toBeNull();
-  });
-});
-
-describe("pruneIngestStats", () => {
-  it("drops buckets older than the retention and reports how many", async () => {
-    const db = { ingestStat: { deleteMany: vi.fn().mockResolvedValue({ count: 7 }) } };
-    expect(await pruneIngestStats(db as never, at(12), 14)).toBe(7);
-    expect(db.ingestStat.deleteMany).toHaveBeenCalledWith({
-      where: { bucket: { lt: new Date(Date.UTC(2026, 9, 6, 12)) } },
-    });
   });
 });

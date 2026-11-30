@@ -118,7 +118,8 @@ both clients run on the same database. These rules keep every move alike:
   - `findMany` or `findFirst` with `include`: `db.query.<table>.findMany({ where, with, orderBy, limit })`.
   - `select`: `db.select({ … }).from(…).where(and(eq(…), …))`.
   - `groupBy` or `_count`: `select({ key, n: count() }) … .groupBy(key)`.
-  - `upsert`: `insert(…).values(…).onConflictDoUpdate({ target, set })`.
+  - `upsert`: `insert(…).values(…).onConflictDoUpdate({ target, set })`; a `set` that folds the
+    proposed row into the stored one reads it with [`excluded(column)`](../lib/db/upsert.ts).
   - `contains` with `mode: "insensitive"`: `ilike(column, containsPattern(text))` ([`lib/db/errors.ts`](../lib/db/errors.ts)).
   - `FOR UPDATE SKIP LOCKED`: `.for("update", { skipLocked: true })`.
 - **Expressions the builder has no call for go in `sql` fragments, never in a whole query.**

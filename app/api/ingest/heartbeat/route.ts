@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { authenticateAgent } from "@/lib/access/agent-auth";
+import { findStoredLoss, saveBeacon } from "@/lib/ingest/beacon-store";
 import { beaconTime, parseHeartbeatBody, type HealthBeacon } from "@/lib/ingest/health-beacon";
 import { nextLossObservedAt } from "@/lib/fleet/health";
+import { markAgentSeen } from "@/lib/ingest/last-seen";
 import { acceptedOutcome, recordIngest } from "@/lib/ingest/stats";
 
 export async function POST(req: NextRequest) {
@@ -10,11 +12,7 @@ export async function POST(req: NextRequest) {
     const auth = await authenticateAgent(req);
     if ("response" in auth) return auth.response;
 
-    // Update last-seen timestamp
-    const agent = await prisma.agent.update({
-      where: { id: auth.agent.id },
-      data: { lastSeen: new Date() },
-    });
+    const agent = await markAgentSeen(db, auth.agent.id);
 
     await storeBeacon(req, agent);
 
@@ -51,36 +49,19 @@ async function storeBeacon(
     // Loss is told by a counter rising between two beacons, so the stored row is read first
     // (a beacon older than it is not stored: see `nextLossObservedAt`).
     const receivedAt = new Date();
-    const previous = await prisma.agentHealth.findUnique({
-      where: { agentId: agent.id },
-      select: {
-        beaconAt: true,
-        spoolDropped: true,
-        enrichDropped: true,
-        etwMarksDropped: true,
-        etwCmdlinesLost: true,
-        ringDropped: true,
-        lossObservedAt: true,
-      },
-    });
-    const loss = nextLossObservedAt(previous, beacon, receivedAt);
+    const loss = nextLossObservedAt(await findStoredLoss(db, agent.id), beacon, receivedAt);
     if (loss.stale) return;
 
-    const fields = {
+    await saveBeacon(db, agent, {
       beaconAt: beaconTime(beacon),
       receivedAt,
       lossObservedAt: loss.lossObservedAt,
       agentVersion: beacon.agent_version,
       ...storedCounters(beacon),
       sensors: beacon.sensors,
-    };
-    await prisma.agentHealth.upsert({
-      where: { agentId: agent.id },
-      create: { agentId: agent.id, tenantId: agent.tenantId, ...fields },
-      update: fields,
     });
     // Only a stored beacon counts: an agent that sends none (an older one) is not "skipped".
-    await recordIngest(prisma, agent.tenantId, agent.id, "beacon", acceptedOutcome(1, 0, null), receivedAt);
+    await recordIngest(db, agent.tenantId, agent.id, "beacon", acceptedOutcome(1, 0, null), receivedAt);
   } catch (error) {
     console.error("Health beacon store error:", error);
   }

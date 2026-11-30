@@ -1,17 +1,27 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-const db = vi.hoisted(() => ({
-  agent: { findUnique: vi.fn(), update: vi.fn() },
-  agentHealth: { findUnique: vi.fn(), upsert: vi.fn() },
-  $executeRaw: vi.fn(),
-}));
+/** Agent authentication still reads the agent through Prisma. */
+const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
-/** Prevalence and the lake queue run on Drizzle: the route is tested against what it calls there. */
+/** The ingest runs on Drizzle: the route is tested against the store functions it calls there. */
 const drizzle = vi.hoisted(() => ({}));
 vi.mock("@/lib/db", () => ({ db: drizzle }));
-const store = vi.hoisted(() => ({ recordSightings: vi.fn(), enqueueLakeBatch: vi.fn() }));
+const store = vi.hoisted(() => ({
+  recordSightings: vi.fn(),
+  enqueueLakeBatch: vi.fn(),
+  markAgentSeen: vi.fn(),
+  findStoredLoss: vi.fn(),
+  saveBeacon: vi.fn(),
+  recordIngest: vi.fn(),
+}));
+vi.mock("@/lib/ingest/last-seen", () => ({ markAgentSeen: store.markAgentSeen }));
+vi.mock("@/lib/ingest/beacon-store", () => ({ findStoredLoss: store.findStoredLoss, saveBeacon: store.saveBeacon }));
+vi.mock("@/lib/ingest/stats", async (actual) => ({
+  ...(await actual<typeof import("@/lib/ingest/stats")>()),
+  recordIngest: store.recordIngest,
+}));
 vi.mock("@/lib/prevalence/prevalence", async (actual) => ({
   ...(await actual<typeof import("@/lib/prevalence/prevalence")>()),
   recordSightings: store.recordSightings,
@@ -48,8 +58,12 @@ const exec = (over: Record<string, unknown> = {}) => ({
 });
 
 
-/** The values of the ingest stats statements (#899). */
-const stats = () => db.$executeRaw.mock.calls.filter((c) => String(c[0].sql).includes("ingest_stats")).map((c) => c[0].values as unknown[]);
+/** What each request added to the ingest stats (#899): the arguments of `recordIngest`. */
+const stats = () =>
+  store.recordIngest.mock.calls.map(([, tenantId, agentId, kind, outcome, at]) => ({ tenantId, agentId, kind, at, ...outcome }));
+
+/** The outcome fields of each `stats()` entry: received, accepted, skipped, refused status. */
+const counted = () => stats().map((v) => [v.received, v.accepted, v.skipped, v.refusedStatus]);
 
 const post = (body: unknown, headers: Record<string, string> = AGENT_HEADERS, handler = POST) =>
   handler(
@@ -75,8 +89,8 @@ beforeEach(() => {
   vi.setSystemTime(NOW);
   process.env.NGINX_PROXY_SECRET = SECRET;
   db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "prod" });
-  db.agent.update.mockResolvedValue({});
-  db.$executeRaw.mockResolvedValue(1);
+  store.markAgentSeen.mockResolvedValue({});
+  store.recordIngest.mockResolvedValue(undefined);
   store.recordSightings.mockResolvedValue(undefined);
   store.enqueueLakeBatch.mockResolvedValue(undefined);
 });
@@ -137,7 +151,7 @@ describe("POST /api/ingest/events payload", () => {
   it("ignores the agent_id in the body: identity is the certificate", async () => {
     await post({ agent_id: "someone-else", events: [exec()] });
     expect(db.agent.findUnique.mock.calls[0][0].where).toEqual({ enrollmentId: "agent-1" });
-    expect(db.agent.update.mock.calls[0][0].where).toEqual({ id: "a1" });
+    expect(store.markAgentSeen.mock.calls[0][1]).toBe("a1");
   });
 });
 
@@ -183,32 +197,33 @@ describe("POST /api/ingest/events feeds prevalence", () => {
     store.recordSightings.mockRejectedValue(new Error("db down"));
     const res = await post({ events: [exec()] });
     expect(res.status).toBe(200);
-    expect(db.agent.update).toHaveBeenCalled();
+    expect(store.markAgentSeen).toHaveBeenCalled();
   });
 
   it("marks the agent alive, like a heartbeat", async () => {
     await post({ events: [exec()] });
-    expect(db.agent.update.mock.calls[0][0].data.lastSeen).toEqual(new Date(NOW));
+    expect(store.markAgentSeen.mock.calls[0][2]).toEqual(new Date(NOW));
   });
 });
 
-// Values of the ingest_stats statement: tenant, agent, kind, bucket, received, accepted, skipped,
-// refused_4xx, refused_5xx, lag_max_ms, last_accepted_at.
 describe("POST /api/ingest/events counts ingest health (#899)", () => {
   it("counts an accepted batch with its skipped entries and its worst lag", async () => {
     const late = NOW - 90_000;
     await post({ events: [exec(), null, exec({ meta: { timestamp_ns: late * 1_000_000 } }), "x"] });
     expect(stats()).toEqual([
-      ["t1", "a1", "events", new Date(Date.UTC(2026, 8, 30, 12)), 4, 2, 2, 0, 0, 90_000, 2, 90_000, new Date(NOW)],
+      {
+        tenantId: "t1", agentId: "a1", kind: "events", at: new Date(NOW),
+        received: 4, accepted: 2, skipped: 2, refusedStatus: null, lag: { sumMs: 90_000, count: 2, maxMs: 90_000 },
+      },
     ]);
   });
 
   it("counts a refused batch by status class, for the agent that sent it", async () => {
     await post("{not json");
     await post({ events: Array.from({ length: 1001 }, () => exec()) });
-    expect(stats().map((v) => v.slice(4))).toEqual([
-      [0, 0, 0, 1, 0, 0, 0, null, null],
-      [1001, 0, 0, 1, 0, 0, 0, null, null],
+    expect(stats().map((v) => [v.received, v.accepted, v.skipped, v.refusedStatus, v.lag])).toEqual([
+      [0, 0, 0, 400, null],
+      [1001, 0, 0, 413, null],
     ]);
   });
 
@@ -221,14 +236,14 @@ describe("POST /api/ingest/events counts ingest health (#899)", () => {
     } finally {
       delete process.env.LAKE_DIR;
     }
-    expect(stats().map((v) => v.slice(7, 9))).toEqual([[0, 1]]);
+    expect(stats().map((v) => v.refusedStatus)).toEqual([500]);
   });
 
   it("does not fail an ingest, and so does not make the agent resend, when the lastSeen update fails", async () => {
-    db.agent.update.mockRejectedValue(new Error("db down"));
+    store.markAgentSeen.mockRejectedValue(new Error("db down"));
     expect((await post({ events: [exec()] })).status).toBe(200);
-    // received, accepted, skipped, refused 4xx, refused 5xx: counted as accepted, not as a refusal.
-    expect(stats().map((v) => v.slice(4, 9))).toEqual([[1, 1, 0, 0, 0]]);
+    // Counted as accepted, not as a refusal.
+    expect(counted()).toEqual([[1, 1, 0, null]]);
   });
 
   it("counts nothing before the agent is identified", async () => {
@@ -240,14 +255,19 @@ describe("POST /api/ingest/events counts ingest health (#899)", () => {
   });
 
   it("does not fail an ingest when the stats write fails", async () => {
-    db.$executeRaw.mockRejectedValue(new Error("db down"));
+    // The real `recordIngest`, on a client that fails every query.
+    const actual = await vi.importActual<typeof import("@/lib/ingest/stats")>("@/lib/ingest/stats");
+    store.recordIngest.mockImplementation(actual.recordIngest);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     expect((await post({ events: [exec()] })).status).toBe(200);
+    expect(logged).toHaveBeenCalledWith("Ingest stats update failed:", expect.any(Error));
+    logged.mockRestore();
   });
 
   it("counts a heartbeat's beacon only when it was stored", async () => {
-    db.agentHealth.findUnique.mockResolvedValue(null);
-    db.agentHealth.upsert.mockResolvedValue({});
-    db.agent.update.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "prod", lastSeen: new Date(NOW) });
+    store.findStoredLoss.mockResolvedValue(null);
+    store.saveBeacon.mockResolvedValue(undefined);
+    store.markAgentSeen.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "prod", lastSeen: new Date(NOW) });
     const beat = (body: unknown) =>
       postHeartbeat(
         new NextRequest("http://localhost/api/ingest/heartbeat", {
@@ -262,8 +282,8 @@ describe("POST /api/ingest/events counts ingest health (#899)", () => {
     await beat({
       beacon: { timestamp_ns: NOW * 1_000_000, agent_version: "1.0.0", sensors: [], spool_bytes: 0, spool_dropped: 0, enrich_dropped: 0 },
     });
-    expect(db.agentHealth.upsert).toHaveBeenCalledTimes(1);
-    expect(stats().map((v) => [v[2], v[4], v[5]])).toEqual([["beacon", 1, 1]]);
+    expect(store.saveBeacon).toHaveBeenCalledTimes(1);
+    expect(stats().map((v) => [v.kind, v.received, v.accepted])).toEqual([["beacon", 1, 1]]);
   });
 });
 

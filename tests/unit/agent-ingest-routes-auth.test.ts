@@ -5,14 +5,24 @@ import { NextRequest } from "next/server";
  * The agent authentication answers of the ingest routes, pinned per route: they must stay the
  * same whichever code produces them (the routes share `authenticateAgent`).
  */
-const db = vi.hoisted(() => ({
-  agent: { findUnique: vi.fn(), update: vi.fn() },
-  agentHealth: { findUnique: vi.fn(), upsert: vi.fn() },
-  detection: { create: vi.fn(), findUnique: vi.fn() },
-  $executeRaw: vi.fn(),
-  $transaction: vi.fn(),
-}));
+/** Agent authentication still reads the agent through Prisma. */
+const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
+
+/** The routes run on Drizzle: they are tested against the store functions they call there. */
+vi.mock("@/lib/db", () => ({ db: {} }));
+const store = vi.hoisted(() => ({
+  markAgentSeen: vi.fn(),
+  findStoredLoss: vi.fn(),
+  saveBeacon: vi.fn(),
+  recordIngest: vi.fn(),
+}));
+vi.mock("@/lib/ingest/last-seen", () => ({ markAgentSeen: store.markAgentSeen }));
+vi.mock("@/lib/ingest/beacon-store", () => ({ findStoredLoss: store.findStoredLoss, saveBeacon: store.saveBeacon }));
+vi.mock("@/lib/ingest/stats", async (actual) => ({
+  ...(await actual<typeof import("@/lib/ingest/stats")>()),
+  recordIngest: store.recordIngest,
+}));
 
 import { POST as detection } from "@/app/api/ingest/detection/route";
 import { POST as heartbeat } from "@/app/api/ingest/heartbeat/route";
@@ -40,20 +50,18 @@ const call = (
 
 const answer = async (res: Response) => ({ status: res.status, body: await res.json() });
 
-const notFound = Object.assign(new Error("Record to update not found."), { code: "P2025" });
-
 beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, "error").mockImplementation(() => {});
   process.env.NGINX_PROXY_SECRET = SECRET;
   db.agent.findUnique.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db", ring: "canary" });
-  db.agent.update.mockResolvedValue({
+  store.markAgentSeen.mockResolvedValue({
     id: "agent-db",
     tenantId: "tenant-db",
     ring: "canary",
     lastSeen: new Date("2026-01-01T00:00:00Z"),
   });
-  db.$executeRaw.mockResolvedValue(1);
+  store.recordIngest.mockResolvedValue(undefined);
 });
 
 describe.each(routes)("POST /api/ingest/%s agent authentication", (_, route) => {
@@ -63,7 +71,7 @@ describe.each(routes)("POST /api/ingest/%s agent authentication", (_, route) => 
       body: { error: "Forbidden - invalid proxy authentication" },
     });
     expect(db.agent.findUnique).not.toHaveBeenCalled();
-    expect(db.agent.update).not.toHaveBeenCalled();
+    expect(store.markAgentSeen).not.toHaveBeenCalled();
   });
 
   it("refuses a request without a verified client certificate with 401", async () => {
@@ -82,7 +90,6 @@ describe.each(routes)("POST /api/ingest/%s agent authentication", (_, route) => 
 
   it("refuses a certificate naming no enrolled agent with 403", async () => {
     db.agent.findUnique.mockResolvedValue(null);
-    db.agent.update.mockRejectedValue(notFound);
 
     expect(await answer(await call(route, valid))).toEqual({
       status: 403,
@@ -92,7 +99,6 @@ describe.each(routes)("POST /api/ingest/%s agent authentication", (_, route) => 
 
   it("answers 500 when the agent lookup fails", async () => {
     db.agent.findUnique.mockRejectedValue(new Error("connection lost"));
-    db.agent.update.mockRejectedValue(new Error("connection lost"));
 
     expect(await answer(await call(route, valid))).toEqual({
       status: 500,
@@ -107,15 +113,13 @@ describe("POST /api/ingest/heartbeat", () => {
       status: 200,
       body: { status: "ok", agentId: "agent-db", ring: "canary", lastSeen: "2026-01-01T00:00:00.000Z" },
     });
-    expect(db.agent.update).toHaveBeenCalledTimes(1);
-    expect(db.agent.update).toHaveBeenCalledWith(
-      expect.objectContaining({ data: { lastSeen: expect.any(Date) } })
-    );
+    expect(store.markAgentSeen).toHaveBeenCalledTimes(1);
+    expect(store.markAgentSeen).toHaveBeenCalledWith(expect.anything(), "agent-db");
   });
 
   it("stores a beacon whose counter would overflow a BIGINT, with that counter saturated", async () => {
-    db.agentHealth.findUnique.mockResolvedValue(null);
-    db.agentHealth.upsert.mockResolvedValue({});
+    store.findStoredLoss.mockResolvedValue(null);
+    store.saveBeacon.mockResolvedValue(undefined);
     const beacon = {
       timestamp_ns: 1_790_000_000_000_000_000,
       agent_version: "0.1.0",
@@ -126,10 +130,12 @@ describe("POST /api/ingest/heartbeat", () => {
     };
 
     expect((await call(heartbeat, valid, { agent_id: "agent-1", beacon })).status).toBe(200);
-    expect(db.agentHealth.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ create: expect.objectContaining({ spoolDropped: BigInt("9223372036854774784") }) })
+    expect(store.saveBeacon).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ id: "agent-db" }),
+      expect.objectContaining({ spoolDropped: BigInt("9223372036854774784") })
     );
-    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(store.recordIngest).toHaveBeenCalledTimes(1);
     expect(console.error).not.toHaveBeenCalled();
   });
 });

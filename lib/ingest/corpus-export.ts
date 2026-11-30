@@ -1,11 +1,11 @@
 import { createHash } from "crypto";
-import type { Prisma } from "@prisma/client";
 
 /** One stored corpus sample, as the export reads it. */
 export interface CorpusExportSample {
   timestamp: Date;
   eventType: string;
-  event: Prisma.JsonValue;
+  /** The stored `jsonb` event, written out as it is. */
+  event: unknown;
   agentId: string;
 }
 

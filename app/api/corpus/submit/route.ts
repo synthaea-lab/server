@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { findEnrolledAgent } from "@/lib/ingest/agent-enrollment";
 import { extractEnrollmentId } from "@/lib/access/tenant";
 import { submitSamples, type SubmitSamplesResult } from "@/lib/ingest/corpus";
 import { invalidRequest } from "@/lib/http/handler";
@@ -36,7 +37,7 @@ export async function POST(req: NextRequest) {
     if (!validation.success) return invalidRequest(validation.error);
     const { corpusVersion, samples } = validation.data;
 
-    const result = await submitSamples(prisma, agent, { corpusVersion, samples });
+    const result = await submitSamples(db, agent, { corpusVersion, samples });
     return submitResponse({ corpusVersion, samplesAccepted: samples.length }, result);
   } catch (error) {
     console.error("Corpus submission error:", error);
@@ -66,10 +67,7 @@ async function enrolledAgent(req: NextRequest): Promise<{ id: string; tenantId: 
     return NextResponse.json({ error: "Invalid certificate subject" }, { status: 400 });
   }
 
-  const agent = await prisma.agent.findUnique({
-    where: { enrollmentId },
-    select: { id: true, tenantId: true },
-  });
+  const agent = await findEnrolledAgent(db, enrollmentId);
   return agent ?? NextResponse.json({ error: "Agent not enrolled" }, { status: 403 });
 }
 

@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
-import { prisma } from "@/lib/prisma";
 import { db } from "@/lib/db";
 import { authenticateAgent, type AuthenticatedAgent } from "@/lib/access/agent-auth";
+import { markAgentSeen } from "@/lib/ingest/last-seen";
 import { acceptedOutcome, recordIngest, refusedOutcome, lagOf } from "@/lib/ingest/stats";
 import { acceptWellFormedEvents, parseEventBatch, type AcceptedEvents } from "@/lib/ingest/event-batch";
 import { aggregateSightings, recordSightings } from "@/lib/prevalence/prevalence";
@@ -28,7 +28,7 @@ export async function POST(req: NextRequest) {
   // Known once the certificate is checked: a refusal or failure after that is counted for it (#899).
   let known: AuthenticatedAgent | null = null;
   const refuse = async (error: string, status: number, received = 0) => {
-    if (known) await recordIngest(prisma, known.tenantId, known.id, "events", refusedOutcome(status, received), new Date());
+    if (known) await recordIngest(db, known.tenantId, known.id, "events", refusedOutcome(status, received), new Date());
     return NextResponse.json({ error }, { status });
   };
   try {
@@ -74,7 +74,7 @@ async function recordAcceptedBatch(
   }
 
   try {
-    await prisma.agent.update({ where: { id: agent.id }, data: { lastSeen: now } });
+    await markAgentSeen(db, agent.id, now);
   } catch (error) {
     console.error("lastSeen update failed:", error);
   }
@@ -82,5 +82,5 @@ async function recordAcceptedBatch(
   // `recordIngest` never throws. Counted last so that a 500 above is counted as a refusal, not
   // as an accepted batch.
   const lag = lagOf(batch.items.map((item) => item.at), now);
-  await recordIngest(prisma, agent.tenantId, agent.id, "events", acceptedOutcome(batch.received, batch.received - batch.accepted, lag), now);
+  await recordIngest(db, agent.tenantId, agent.id, "events", acceptedOutcome(batch.received, batch.received - batch.accepted, lag), now);
 }
