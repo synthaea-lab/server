@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { baseName, layoutForest, processForest, timeFraction, type StoryDetection } from "@/lib/cases/story";
+import { baseName, laneLabels, layoutForest, processForest, timeFraction, type StoryDetection } from "@/lib/cases/story";
 import { byTactic, tacticOf, techniqueUrl } from "@/lib/attack/tactics";
 
 const at = (minute: number) => new Date(Date.UTC(2026, 10, 30, 9, minute));
@@ -96,5 +96,25 @@ describe("tactics", () => {
   });
   it("links to ATT&CK's page of a sub-technique", () => {
     expect(techniqueUrl("T1003.001")).toBe("https://attack.mitre.org/techniques/T1003/001/");
+  });
+});
+
+describe("laneLabels", () => {
+  it("labels points far enough apart one each", () => {
+    expect(laneLabels([0, 100, 200], 60)).toEqual([
+      { index: 0, more: 0 },
+      { index: 1, more: 0 },
+      { index: 2, more: 0 },
+    ]);
+  });
+  it("gives a run of close points one label that counts the rest, measured from the run's first point", () => {
+    expect(laneLabels([0, 10, 20, 70, 80, 200], 60)).toEqual([
+      { index: 0, more: 2 },
+      { index: 3, more: 1 },
+      { index: 5, more: 0 },
+    ]);
+  });
+  it("labels nothing on an empty lane", () => {
+    expect(laneLabels([], 60)).toEqual([]);
   });
 });

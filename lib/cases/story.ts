@@ -170,3 +170,26 @@ export function timeFraction(at: Date, start: Date, end: Date): number {
   const span = end.getTime() - start.getTime();
   return span <= 0 ? 0.5 : (at.getTime() - start.getTime()) / span;
 }
+
+/** A label of a timeline lane: the first of a run of points too close to label apart, and how many more it stands for. */
+export type LaneLabel = { index: number; more: number };
+
+/**
+ * Which points of one lane get a label, given their positions in drawing order (left to right):
+ * a point closer than `minGap` to the one that opened the current label joins it. A real run
+ * fires many detections in one second; labelling each drew them on top of each other.
+ */
+export function laneLabels(positions: number[], minGap: number): LaneLabel[] {
+  const labels: LaneLabel[] = [];
+  let opener: number | null = null;
+  positions.forEach((x, index) => {
+    const current = labels[labels.length - 1];
+    if (opener !== null && current && x - opener < minGap) {
+      current.more += 1;
+      return;
+    }
+    labels.push({ index, more: 0 });
+    opener = x;
+  });
+  return labels;
+}
