@@ -46,7 +46,7 @@ export async function socialCard(): Promise<ImageResponse> {
           padding: "72px 80px",
           background: "#09090D",
           backgroundImage:
-            "radial-gradient(circle at 85% 0%, rgba(139,124,255,0.35), transparent 45%), radial-gradient(circle at 100% 100%, rgba(34,211,238,0.18), transparent 40%), linear-gradient(rgba(255,255,255,0.04) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.04) 1px, transparent 1px)",
+            "radial-gradient(circle at 85% 0%, rgba(139,124,255,0.35), transparent 45%), radial-gradient(circle at 100% 100%, rgba(34,211,238,0.18), transparent 40%), linear-gradient(0deg, rgba(255,255,255,0.04) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.04) 1px, transparent 1px)",
           backgroundSize: "100% 100%, 100% 100%, 48px 48px, 48px 48px",
           color: "#EDEDF3",
           fontFamily: "Geist",
