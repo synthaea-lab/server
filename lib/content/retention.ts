@@ -1,6 +1,7 @@
 import { readdir, stat, unlink } from "fs/promises";
 import path from "path";
 import { artifactsDir } from "@/lib/content/storage-paths";
+import { errorMessage, isFileNotFound } from "@/lib/errors";
 import type { Executor } from "@/lib/db";
 import { listContentReleaseManifests } from "@/lib/content/release-store";
 import { ContentManifest, loadManifestBytes } from "@/lib/content/manifest";
@@ -57,7 +58,7 @@ export async function referencedArtifactHashes(
       manifest = ContentManifest.parse(JSON.parse(bytes.toString("utf-8")));
     } catch (error) {
       throw new Error(
-        `release ${release.id}: its manifest at ${release.manifestUrl} cannot be read, so which artifacts it lists is unknown; nothing was deleted (${(error as Error).message})`
+        `release ${release.id}: its manifest at ${release.manifestUrl} cannot be read, so which artifacts it lists is unknown; nothing was deleted (${errorMessage(error)})`
       );
     }
     for (const entry of manifest.entries) hashes.add(entry.sha256);
@@ -99,7 +100,7 @@ async function listStoreFiles(dir: string): Promise<string[]> {
   try {
     return await readdir(dir);
   } catch (error) {
-    if ((error as { code?: string }).code === "ENOENT") return [];
+    if (isFileNotFound(error)) return [];
     throw error;
   }
 }

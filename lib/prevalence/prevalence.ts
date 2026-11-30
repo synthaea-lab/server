@@ -12,6 +12,11 @@ import { excluded } from "@/lib/db/upsert";
 export const PREVALENCE_KINDS = ["sha256", "image_path", "transition", "domain"] as const;
 export type PrevalenceKind = (typeof PREVALENCE_KINDS)[number];
 
+/** Whether a string (a query parameter, a stored `kind` column) is one of the prevalence kinds. */
+export function isPrevalenceKind(value: string): value is PrevalenceKind {
+  return (PREVALENCE_KINDS as readonly string[]).includes(value);
+}
+
 export type Observation = { kind: PrevalenceKind; key: string };
 
 export type Prevalence = {
@@ -303,8 +308,9 @@ export async function getPrevalenceBatch(
     .where(and(eq(prevalenceSightings.tenantId, tenantId), or(...keys.map(isKey))))
     .groupBy(prevalenceSightings.kind, prevalenceSightings.key);
   for (const { kind, key, ...aggregates } of rows) {
+    if (!isPrevalenceKind(kind)) continue;
     const prevalence = toPrevalence(aggregates);
-    if (prevalence) found.set(prevalenceKey(kind as PrevalenceKind, key), prevalence);
+    if (prevalence) found.set(prevalenceKey(kind, key), prevalence);
   }
   return found;
 }

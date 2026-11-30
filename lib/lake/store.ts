@@ -1,6 +1,7 @@
 import type { Dirent } from "node:fs";
 import { mkdir, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { errorMessage, isFileNotFound } from "@/lib/errors";
 
 /**
  * Where the telemetry lake's files go (issue #77). The lake design makes the S3 API the
@@ -99,7 +100,7 @@ async function sortedEntries(dir: string): Promise<Dirent[]> {
   try {
     entries = await readdir(dir, { withFileTypes: true });
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if (isFileNotFound(e)) return [];
     throw e;
   }
   return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -183,8 +184,8 @@ export class FsLakeStore implements LakeStore, LakeReader {
       try {
         await unlink(path.join(this.root, key));
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-          result.failed.push({ key, error: (e as Error).message });
+        if (!isFileNotFound(e)) {
+          result.failed.push({ key, error: errorMessage(e) });
           continue;
         }
       }

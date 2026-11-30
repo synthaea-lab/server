@@ -1,13 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
-import { getSightingsOf, PREVALENCE_KINDS, type PrevalenceKind } from "@/lib/prevalence/prevalence";
-import { hashPivot, sortGraph, type PivotKind } from "@/lib/graph";
+import { getSightingsOf, isPrevalenceKind, PREVALENCE_KINDS } from "@/lib/prevalence/prevalence";
+import { hashPivot, isPivotKind, sortGraph } from "@/lib/graph";
 
 /** The pivot kinds this route actually renders — `PREVALENCE_KINDS` minus
  * `transition`, whose key is a `"parent -> child"` pair rather than one
  * entity (see `lib/graph.ts`'s `PivotKind`). */
-const PIVOT_KINDS: readonly string[] = PREVALENCE_KINDS.filter((k) => k !== "transition");
+const PIVOT_KINDS = PREVALENCE_KINDS.filter(isPivotKind);
 
 /**
  * GET /api/graph/pivot?kind={kind}&key={key}
@@ -32,13 +32,13 @@ export async function GET(req: NextRequest) {
     const kind = searchParams.get("kind");
     const key = searchParams.get("key");
 
-    if (!kind || !(PREVALENCE_KINDS as readonly string[]).includes(kind)) {
+    if (!kind || !isPrevalenceKind(kind)) {
       return NextResponse.json(
         { error: "Invalid kind", validKinds: PREVALENCE_KINDS },
         { status: 400 }
       );
     }
-    if (!PIVOT_KINDS.includes(kind)) {
+    if (!isPivotKind(kind)) {
       return NextResponse.json(
         { error: "'transition' pairs two entities, not one, and cannot be pivoted", validKinds: PIVOT_KINDS },
         { status: 400 }
@@ -48,10 +48,10 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "Missing 'key' query parameter" }, { status: 400 });
     }
 
-    const page = await getSightingsOf(db, tenantId, kind as PrevalenceKind, key);
+    const page = await getSightingsOf(db, tenantId, kind, key);
     if (!page) return NextResponse.json({ nodes: [], edges: [], truncated: false });
 
-    const graph = sortGraph(hashPivot(kind as PivotKind, key, page.sightings));
+    const graph = sortGraph(hashPivot(kind, key, page.sightings));
     return NextResponse.json({ ...graph, truncated: page.truncated });
   } catch (error) {
     console.error("Graph pivot query error:", error);

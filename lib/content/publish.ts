@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { readFile } from "fs/promises";
+import { isFileNotFound } from "@/lib/errors";
 import { artifactFile } from "@/lib/content/storage-paths";
 import { ContentManifest, loadManifestBytes } from "@/lib/content/manifest";
 import { buildFeed, isValidFeedName } from "@/lib/ioc/feed";
@@ -179,7 +180,7 @@ async function readStoredArtifact(sha256: string): Promise<Buffer | "missing"> {
   try {
     return await readFile(artifactFile(sha256));
   } catch (error) {
-    if ((error as { code?: string }).code === "ENOENT") return "missing";
+    if (isFileNotFound(error)) return "missing";
     throw error;
   }
 }

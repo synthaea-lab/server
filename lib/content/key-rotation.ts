@@ -14,6 +14,7 @@
 import { readFile } from "fs/promises";
 import { storagePath } from "@/lib/content/storage-paths";
 import { z } from "zod";
+import { isFileNotFound } from "@/lib/errors";
 import { isRing } from "@/lib/content/rings";
 
 const KEY_HEX = /^[a-f0-9]{64}$/;
@@ -83,7 +84,7 @@ export async function loadKeyRotation(ring: string): Promise<LoadedRotation> {
   try {
     bytes = await readFile(file);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+    if (isFileNotFound(error)) {
       return { ok: false, status: 404, error: "No key rotation pending" };
     }
     console.error("Key rotation read error:", error);

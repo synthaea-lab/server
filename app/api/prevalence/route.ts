@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
-import { getPrevalence, PREVALENCE_KINDS, type PrevalenceKind } from "@/lib/prevalence/prevalence";
+import { getPrevalence, isPrevalenceKind, PREVALENCE_KINDS } from "@/lib/prevalence/prevalence";
 
 /**
  * GET /api/prevalence?kind={kind}&key={key}
@@ -20,7 +20,7 @@ export async function GET(req: NextRequest) {
     const kind = searchParams.get("kind");
     const key = searchParams.get("key");
 
-    if (!kind || !(PREVALENCE_KINDS as readonly string[]).includes(kind)) {
+    if (!kind || !isPrevalenceKind(kind)) {
       return NextResponse.json(
         { error: "Invalid kind", validKinds: PREVALENCE_KINDS },
         { status: 400 }
@@ -30,7 +30,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "Missing 'key' query parameter" }, { status: 400 });
     }
 
-    const prevalence = await getPrevalence(db, tenantId, kind as PrevalenceKind, key);
+    const prevalence = await getPrevalence(db, tenantId, kind, key);
     if (!prevalence) return NextResponse.json({ kind, key, seen: false });
     return NextResponse.json({ kind, key, seen: true, ...prevalence });
   } catch (error) {

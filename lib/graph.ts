@@ -306,6 +306,11 @@ export function caseSubgraph(detections: { agentId: string; event: unknown; time
  */
 export type PivotKind = Exclude<PrevalenceKind, "transition">;
 
+/** Whether a prevalence kind names one entity, so a pivot can be drawn for it. */
+export function isPivotKind(kind: PrevalenceKind): kind is PivotKind {
+  return kind !== "transition";
+}
+
 /**
  * "Everywhere this hash ran": one `file` node and one `host` node per agent
  * that showed it, from already-queried `PrevalenceSighting` rows for a single
