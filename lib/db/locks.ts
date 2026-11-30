@@ -3,8 +3,11 @@ import type { Tx } from "@/lib/db";
 
 /**
  * What a transaction needs that the query builder has no call for: an advisory lock and a time
- * limit. The two `sql` fragments the move from Prisma allows outside a query, kept here so every
+ * limit. The `sql` fragments the move from Prisma allows outside a query, kept here so every
  * module takes them the same way.
+ *
+ * A lock is `(key, hashtext(name))`: `key` is a fixed number of the module that takes it, so two
+ * modules never contend for the same name, and `name` says what is locked (a tenant, a channel).
  */
 
 /**
@@ -15,6 +18,15 @@ import type { Tx } from "@/lib/db";
 export async function tryTransactionLock(tx: Tx, key: number, name: string): Promise<boolean> {
   const result = await tx.execute<{ locked: boolean }>(sql`select pg_try_advisory_xact_lock(${key}::int, hashtext(${name})) as locked`);
   return result.rows[0]?.locked === true;
+}
+
+/**
+ * Takes the transaction-scoped advisory lock `(key, hashtext(name))`, waiting while another
+ * transaction holds it. Released when the transaction ends, a crash included. A wait longer than
+ * the transaction's time limit (`limitTransactionTime`) fails the statement, and the transaction.
+ */
+export async function takeTransactionLock(tx: Tx, key: number, name: string): Promise<void> {
+  await tx.execute(sql`select pg_advisory_xact_lock(${key}::int, hashtext(${name}))`);
 }
 
 /**

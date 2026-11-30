@@ -6,6 +6,7 @@
 
 const UNIQUE_VIOLATION = "23505";
 const FOREIGN_KEY_VIOLATION = "23503";
+const QUERY_CANCELED = "57014";
 
 function sqlState(error: unknown): string | undefined {
   for (let current: unknown = error; current && typeof current === "object"; current = (current as { cause?: unknown }).cause) {
@@ -23,6 +24,14 @@ export function isUniqueViolation(error: unknown): boolean {
 /** A foreign key refused the write: the row it points to is gone (Prisma's P2003). */
 export function isForeignKeyViolation(error: unknown): boolean {
   return sqlState(error) === FOREIGN_KEY_VIOLATION;
+}
+
+/**
+ * A statement ran past the transaction's time limit (`limitTransactionTime`) and PostgreSQL
+ * cancelled it. Drizzle's own message is the failed query, so the SQLSTATE is what tells.
+ */
+export function isStatementTimeout(error: unknown): boolean {
+  return sqlState(error) === QUERY_CANCELED;
 }
 
 /**
