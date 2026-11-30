@@ -9,9 +9,9 @@ nothing except through the API routes.
 
 | Page | Address | What it is for |
 | --- | --- | --- |
-| Home | `/console` | What needs a person now: open cases by severity, hosts that stopped reporting well, the latest detections, the rings' rollout. |
+| Home | `/console` | The fleet and who in it is under attack: the attacked hosts worst first, with how far through the ATT&CK stages each attack got, a tile per host, and the latest detections. |
 | Cases | `/console/cases` | The triage queue: host cases and fleet cases in one list, most severe first, with the chosen case previewed beside it (`?case=` / `?fleet=`). |
-| Case | `/console/cases/[id]`, `/console/fleet-cases/[id]` | The investigation: the narrative, the evidence with the process chain behind each detection, the hosts, accounts, files and techniques involved, and the verdict. |
+| Case | `/console/cases/[id]`, `/console/fleet-cases/[id]` | The investigation: the story as diagrams (below), the narrative, the evidence with the process chain behind each detection, the hosts, accounts, files and techniques involved, and the verdict. |
 | Detections | `/console/detections` | Every detection, newest first, filtered by severity or by "not in a case yet". |
 | Hunts | `/console/hunts`, `/console/hunts/search` | Saved hunts and their runs, and ad-hoc search over detections and cases. |
 | Hosts | `/console/hosts` | Every host, worst first, with its open cases, last-day detections and health; views for the agent pipeline, the sensors and ingest. |
@@ -24,6 +24,35 @@ redirect to Hosts, Content and Cases: links already sent in notifications keep w
 
 The command bar (⌘K or Ctrl+K) jumps to any page, or to a host, case or hunt found by name
 (`GET /api/console/jump`).
+
+## The story of a case
+
+A case page opens with three server-rendered SVG diagrams, built by pure functions:
+
+- **Attack stages**: its detections under their MITRE ATT&CK tactic, in the order of an
+  intrusion ([`lib/attack/tactics.ts`](../lib/attack/tactics.ts)). A technique the table does not
+  know is "Other", never guessed.
+- **Process tree**: who started what, left to right, each process that raised a detection
+  marked by its worst severity, and what it acted on (a file, an address, a domain) as a dashed
+  leaf ([`lib/cases/story.ts`](../lib/cases/story.ts)). A child joins its parent by process id on
+  the same host. When the parent is not in the case, the newest earlier process of the host
+  running the child's parent image is taken for it, and the link is drawn dashed: a guess,
+  shown as one.
+- **Timeline**: every detection on one axis, a lane per host.
+
+A fleet case shows the shared file or account and the hosts it reached, first host on top
+([`lib/cases/spread.ts`](../lib/cases/spread.ts)), and a timeline lane per host.
+
+## Live
+
+Home, the queue, the detection feed and the case pages follow live. They poll
+`GET /api/console/pulse` every 4 s while the tab is visible: one string built from the tenant's
+newest detection, case, fleet case and heartbeat, read through `(tenantId, updatedAt)` indexes.
+The page re-renders only when the string moves. The switch on each page pauses it.
+
+The rig's `run --console` connects the lab agents to a console on the host, so a scenario's
+attack can be watched on these pages while it plays
+([rig: lab-console.md](https://github.com/synthaea-lab/rig/blob/main/docs/lab-console.md)).
 
 ## The verdict
 
