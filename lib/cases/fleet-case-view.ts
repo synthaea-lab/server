@@ -1,6 +1,6 @@
 /**
  * What the console shows of a fleet case (#62). Pure, and safe to import from a client component:
- * no Prisma, no Node. The wording is tested without rendering anything.
+ * no database, no Node. The wording is tested without rendering anything.
  */
 
 export type EntityLike = { kind: string; key: string };

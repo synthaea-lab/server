@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { damageManifestOf } from "@/lib/ingest/damage-manifest";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { NotFound, route } from "@/lib/http/handler";
@@ -28,7 +28,7 @@ export const GET = route(
     const authed = requireTenantMember(req);
     if ("response" in authed) return authed.response;
     const { tenantId } = authed;
-    const detail = await loadCaseDetail(prisma, tenantId, params.id);
+    const detail = await loadCaseDetail(db, tenantId, params.id);
     if (!detail) throw new NotFound("Case not found");
 
     return NextResponse.json({ ...detail, damageManifest: damageManifestOf(detail.detections) });
@@ -48,7 +48,7 @@ export const PATCH = route(
     const authed = requireTenantMember(req);
     if ("response" in authed) return authed.response;
     const { status } = CaseStatusChangeSchema.parse(await req.json().catch(() => null));
-    const outcome = await changeCaseStatus(prisma, { ...authed, kind: "case", id: params.id, status });
+    const outcome = await changeCaseStatus(db, { ...authed, kind: "case", id: params.id, status });
     if (!outcome.found) throw new NotFound("Case not found");
     return NextResponse.json({ status: outcome.to, changed: outcome.changed });
   }

@@ -1,15 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-const db = vi.hoisted(() => ({
-  ingestStat: { deleteMany: vi.fn() },
-  case: { findFirst: vi.fn() },
-  caseNarrative: { findFirst: vi.fn() },
-}));
+const db = vi.hoisted(() => ({ ingestStat: { deleteMany: vi.fn() } }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
-/** Prevalence runs on Drizzle: the routes are tested against what they call there, the queries in tests/integration/prevalence-triage.test.ts. */
-const drizzle = vi.hoisted(() => ({}));
+/** Prevalence and cases run on Drizzle: the routes are tested against what they call there, the queries in tests/integration/prevalence-triage.test.ts. */
+const drizzle = vi.hoisted(() => ({
+  query: { cases: { findFirst: vi.fn() }, caseNarratives: { findFirst: vi.fn() } },
+}));
 vi.mock("@/lib/db", () => ({ db: drizzle }));
 const store = vi.hoisted(() => ({ getPrevalenceBatch: vi.fn(), prunePrevalence: vi.fn() }));
 vi.mock("@/lib/prevalence/prevalence", async (actual) => ({
@@ -132,7 +130,7 @@ describe("triageLines", () => {
 describe("GET /api/cases/[id] prevalence", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    db.caseNarrative.findFirst.mockResolvedValue(null);
+    drizzle.query.caseNarratives.findFirst.mockResolvedValue(undefined);
     store.getPrevalenceBatch.mockResolvedValue(new Map());
   });
 
@@ -143,7 +141,7 @@ describe("GET /api/cases/[id] prevalence", () => {
     );
 
   it("adds each detection's triage lines, looked up within the caller's tenant", async () => {
-    db.case.findFirst.mockResolvedValue({
+    drizzle.query.cases.findFirst.mockResolvedValue({
       id: "c1",
       detections: [{ id: "d1", event: exec(), updatedAt: new Date(0) }],
     });
@@ -156,7 +154,7 @@ describe("GET /api/cases/[id] prevalence", () => {
   });
 
   it("gives a detection with no usable event an empty list", async () => {
-    db.case.findFirst.mockResolvedValue({
+    drizzle.query.cases.findFirst.mockResolvedValue({
       id: "c1",
       detections: [{ id: "d1", event: { test: "data" }, updatedAt: new Date(0) }],
     });

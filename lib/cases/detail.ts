@@ -1,7 +1,8 @@
-import type { CaseNarrative, PrismaClient } from "@prisma/client";
+import { and, desc, eq } from "drizzle-orm";
 import type { NarrativeCitation } from "@/lib/cases/narrative";
 import { citationsOf } from "@/lib/cases/narrative";
-import { db as drizzleDb } from "@/lib/db";
+import type { Executor } from "@/lib/db";
+import { caseNarratives, cases } from "@/lib/db/schema";
 import {
   getPrevalenceBatch,
   lookedUpKeys,
@@ -16,7 +17,7 @@ import {
  * the tenant, so another tenant's case is "not found". Server only.
  */
 
-type CaseDetailDb = Pick<PrismaClient, "case" | "caseNarrative">;
+type CaseNarrative = typeof caseNarratives.$inferSelect;
 
 type CaseWithDetections = NonNullable<Awaited<ReturnType<typeof findCase>>>;
 
@@ -39,16 +40,23 @@ export type CaseDetail = {
   prevalence: Record<string, ReturnType<typeof triageLines>>;
 };
 
-function findCase(db: CaseDetailDb, tenantId: string, caseId: string) {
-  return db.case.findFirst({
-    where: { id: caseId, tenantId },
-    include: { detections: { orderBy: { timestamp: "desc" } } },
+function findCase(db: Executor, tenantId: string, caseId: string) {
+  return db.query.cases.findFirst({
+    where: and(eq(cases.id, caseId), eq(cases.tenantId, tenantId)),
+    with: { detections: { orderBy: (detections) => [desc(detections.timestamp)] } },
+  });
+}
+
+function findLatestNarrative(db: Executor, caseId: string) {
+  return db.query.caseNarratives.findFirst({
+    where: eq(caseNarratives.caseId, caseId),
+    orderBy: desc(caseNarratives.generatedAt),
   });
 }
 
 /** The case `caseId` of `tenantId`, or null when the tenant has no such case. */
 export async function loadCaseDetail(
-  db: CaseDetailDb,
+  db: Executor,
   tenantId: string,
   caseId: string
 ): Promise<CaseDetail | null> {
@@ -56,10 +64,7 @@ export async function loadCaseDetail(
   if (!found) return null;
   const { detections, ...caseFields } = found;
 
-  const latest = await db.caseNarrative.findFirst({
-    where: { caseId: found.id },
-    orderBy: { generatedAt: "desc" },
-  });
+  const latest = await findLatestNarrative(db, found.id);
   const narrative = latest
     ? {
         ...latest,
@@ -68,14 +73,13 @@ export async function loadCaseDetail(
       }
     : null;
 
-  return { case: caseFields, detections, narrative, prevalence: await prevalenceOf(tenantId, detections) };
+  return { case: caseFields, detections, narrative, prevalence: await prevalenceOf(db, tenantId, detections) };
 }
 
 /** One grouped prevalence lookup for the whole case, not one per detection. */
-async function prevalenceOf(tenantId: string, detections: CaseDetailDetection[]): Promise<CaseDetail["prevalence"]> {
+async function prevalenceOf(db: Executor, tenantId: string, detections: CaseDetailDetection[]): Promise<CaseDetail["prevalence"]> {
   const observations = observationsOfDetections(detections);
-  // Prevalence has moved to Drizzle; the case rows have not yet.
-  const found = await getPrevalenceBatch(drizzleDb, tenantId, observations);
+  const found = await getPrevalenceBatch(db, tenantId, observations);
   const lookedUp = new Set(lookedUpKeys(observations).map((o) => prevalenceKey(o.kind, o.key)));
   return Object.fromEntries(
     detections.map((d) => [d.id, triageLines(observationsOfDetections([d]), found, lookedUp)])

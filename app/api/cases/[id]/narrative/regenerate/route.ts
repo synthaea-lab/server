@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
-import { citationsJson } from "@/lib/cases/narrative";
+import { recordAudit } from "@/lib/audit";
+import { db, type Tx } from "@/lib/db";
+import { caseNarratives } from "@/lib/db/schema";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { BadRequest, NotFound, route } from "@/lib/http/handler";
 import { buildEvidenceGraph } from "@/assistant/evidence-graph";
-import { generateNarrative, NarrativeGenerationError } from "@/assistant/llm-client";
+import { generateNarrative, NarrativeGenerationError, type NarrativeResult } from "@/assistant/llm-client";
 
 /**
  * POST /api/cases/[id]/narrative/regenerate
@@ -30,39 +31,45 @@ export const POST = route(
 
     const result = await generateNarrative(graph);
 
-    const narrative = await prisma.caseNarrative.create({
-      data: {
-        tenantId,
-        caseId,
-        narrative: result.text,
-        citations: citationsJson(result.citations),
-        model: result.model,
-        provider: result.provider,
-        promptVersion: result.promptVersion,
-        generatedBy: `user:${userId}`,
-      },
-    });
-
-    await prisma.auditLog.create({
-      data: {
-        tenantId,
-        userId,
-        action: "case.narrative.generate",
-        resource: `cases/${caseId}`,
-        details: {
-          narrativeId: narrative.id,
-          model: result.model,
-          provider: result.provider,
-          promptVersion: result.promptVersion,
-          citationCount: result.citations.length,
-        },
-      },
-    });
+    const narrative = await db.transaction((tx) => storeNarrative(tx, { tenantId, userId, caseId }, result));
 
     return NextResponse.json({ narrative });
   },
   { onError: narrativeFailure }
 );
+
+type NarrationRequest = { tenantId: string; userId: string; caseId: string };
+
+/** Stores the narrative and its audit row, which commit together. */
+async function storeNarrative(tx: Tx, { tenantId, userId, caseId }: NarrationRequest, result: NarrativeResult) {
+  const [narrative] = await tx
+    .insert(caseNarratives)
+    .values({
+      tenantId,
+      caseId,
+      narrative: result.text,
+      citations: result.citations,
+      model: result.model,
+      provider: result.provider,
+      promptVersion: result.promptVersion,
+      generatedBy: `user:${userId}`,
+    })
+    .returning();
+  await recordAudit(tx, {
+    tenantId,
+    userId,
+    action: "case.narrative.generate",
+    resource: `cases/${caseId}`,
+    details: {
+      narrativeId: narrative.id,
+      model: result.model,
+      provider: result.provider,
+      promptVersion: result.promptVersion,
+      citationCount: result.citations.length,
+    },
+  });
+  return narrative;
+}
 
 /** The LLM call failing is the upstream's fault, not ours: 502, not the generic 500. */
 function narrativeFailure(error: unknown): NextResponse | undefined {

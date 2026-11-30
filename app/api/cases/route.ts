@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { and, desc, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { cases as casesTable } from "@/lib/db/schema";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { route } from "@/lib/http/handler";
 import { parseLimit } from "@/lib/http/query";
@@ -13,15 +15,18 @@ export const GET = route("GET /api/cases", async (req: NextRequest) => {
   const status = searchParams.get("status");
   const severity = searchParams.get("severity");
 
-  const cases = await prisma.case.findMany({
-    where: {
-      tenantId,
-      ...(status && { status }),
-      ...(severity && { severity }),
-    },
-    orderBy: { createdAt: "desc" },
-    take: parseLimit(searchParams, { fallback: 50, max: 1000 }),
-  });
+  const cases = await db
+    .select()
+    .from(casesTable)
+    .where(
+      and(
+        eq(casesTable.tenantId, tenantId),
+        status ? eq(casesTable.status, status) : undefined,
+        severity ? eq(casesTable.severity, severity) : undefined
+      )
+    )
+    .orderBy(desc(casesTable.createdAt))
+    .limit(parseLimit(searchParams, { fallback: 50, max: 1000 }));
 
   return NextResponse.json({ cases });
 });

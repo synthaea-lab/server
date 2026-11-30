@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { and, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { cases, detections } from "@/lib/db/schema";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { NotFound, route } from "@/lib/http/handler";
 import { caseSubgraph, sortGraph } from "@/lib/graph";
@@ -28,10 +30,11 @@ export const GET = route(
     // this route does not need to stay correct only because of that — a
     // future bug elsewhere must not become a cross-tenant graph leak here
     // (caught by the integration test below forcing exactly that shape).
-    const case_ = await prisma.case.findFirst({
-      where: { id: caseId, tenantId },
-      include: {
-        detections: { where: { tenantId }, select: { agentId: true, event: true, timestamp: true } },
+    const case_ = await db.query.cases.findFirst({
+      where: and(eq(cases.id, caseId), eq(cases.tenantId, tenantId)),
+      columns: { id: true },
+      with: {
+        detections: { where: eq(detections.tenantId, tenantId), columns: { agentId: true, event: true, timestamp: true } },
       },
     });
     if (!case_) throw new NotFound("Case not found");

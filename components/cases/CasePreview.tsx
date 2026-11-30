@@ -1,5 +1,5 @@
 import Link from "next/link";
-import type { PrismaClient } from "@prisma/client";
+import type { Executor } from "@/lib/db";
 import { loadCaseDetail, type CaseDetail } from "@/lib/cases/detail";
 import { loadFleetCase, type FleetCaseDetail } from "@/lib/cases/fleet-case-load";
 import { describeEntity } from "@/lib/cases/fleet-case-view";
@@ -17,7 +17,7 @@ const PREVIEW_EVIDENCE = 3;
 /** What the preview shows of the chosen row, read by the page: the case's detail, or the fleet case's. */
 export type PreviewData = { kind: "case"; detail: CaseDetail | null } | { kind: "fleet_case"; fleetCase: FleetCaseDetail | null };
 
-export async function loadPreview(db: PrismaClient, tenantId: string, item: QueueItem): Promise<PreviewData> {
+export async function loadPreview(db: Executor, tenantId: string, item: QueueItem): Promise<PreviewData> {
   return item.kind === "case"
     ? { kind: "case", detail: await loadCaseDetail(db, tenantId, item.id) }
     : { kind: "fleet_case", fleetCase: await loadFleetCase(db, tenantId, item.id) };
