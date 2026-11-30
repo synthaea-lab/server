@@ -1,5 +1,4 @@
-import { Prisma, PrismaClient } from "@prisma/client";
-import type { Db, Tx } from "@/lib/db";
+import type { Executor } from "@/lib/db";
 import { auditLogs } from "@/lib/db/schema";
 
 /** Every action string the control plane writes to `audit_logs`. */
@@ -25,36 +24,30 @@ export type AuditAction =
   | "release.create"
   | "tenant.create";
 
+/**
+ * A value the `details` column stores as JSON. An object's member may be `undefined`, as an optional
+ * field is: JSON leaves it out, as Prisma's `InputJsonValue` did.
+ */
+export type AuditDetail =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly AuditDetail[]
+  | { readonly [key: string]: AuditDetail | undefined };
+
 export interface AuditEntry {
   tenantId: string;
   userId: string;
   action: AuditAction;
   resource: string;
-  details?: Prisma.InputJsonValue;
-}
-
-/** A Prisma client or transaction: what a module not moved to Drizzle yet passes. */
-type PrismaAuditWriter = Pick<PrismaClient | Prisma.TransactionClient, "auditLog">;
-
-/**
- * A client or an open transaction, of either ORM, that can insert an audit row. Both while the
- * modules move from Prisma to Drizzle: each passes its own transaction, so the change and its
- * audit row still commit together. Prisma's half goes when the last module has moved.
- */
-export type AuditWriter = PrismaAuditWriter | Db | Tx;
-
-function isPrismaWriter(writer: AuditWriter): writer is PrismaAuditWriter {
-  return "auditLog" in writer;
+  details?: AuditDetail;
 }
 
 /**
  * Writes one audit row. Pass the transaction the audited mutation runs in, so the mutation and
  * its audit row commit together or not at all: a mutation must never land without its entry.
  */
-export async function recordAudit(writer: AuditWriter, entry: AuditEntry): Promise<void> {
-  if (isPrismaWriter(writer)) {
-    await writer.auditLog.create({ data: entry });
-    return;
-  }
-  await writer.insert(auditLogs).values({ ...entry, details: entry.details ?? null });
+export async function recordAudit(db: Executor, entry: AuditEntry): Promise<void> {
+  await db.insert(auditLogs).values({ ...entry, details: entry.details ?? null });
 }
