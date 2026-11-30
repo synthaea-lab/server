@@ -19,6 +19,9 @@ export type Db = NodePgDatabase<typeof fullSchema>;
 /** A transaction of `db`: what a store function takes when it must run inside its caller's transaction. */
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
+/** What a store function takes when it can run alone or inside its caller's transaction. */
+export type Executor = Db | Tx;
+
 const cache = globalThis as unknown as { synthaeaPool?: Pool };
 
 function pool(): Pool {

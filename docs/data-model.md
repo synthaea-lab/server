@@ -103,6 +103,37 @@ a deployment before it starts the new version.
 - **During the move from Prisma.** Prisma still reads and writes the modules not moved yet, so
   `prisma/schema.prisma` must stay the same schema: no schema change lands until the move is done.
 
+## Moving a module from Prisma to Drizzle
+
+The server is moving from Prisma to Drizzle one area at a time. Until the last area has moved,
+both clients run on the same database. These rules keep every move alike:
+
+- **A module moves whole**, with every function that shares its transactions, and the callers in
+  other modules pass `db` (from [`lib/db`](../lib/db/index.ts)) instead of `prisma`. A transaction
+  never spans the two clients.
+- **Store functions take an `Executor`** (`Db | Tx`), so they run alone or inside the caller's
+  `db.transaction(async (tx) => …)`. An audited change writes its row with
+  [`recordAudit(tx, …)`](../lib/audit.ts), which takes either client during the move.
+- **The query builder, never raw SQL.** Each Prisma call has a builder form:
+  - `findMany` or `findFirst` with `include`: `db.query.<table>.findMany({ where, with, orderBy, limit })`.
+  - `select`: `db.select({ … }).from(…).where(and(eq(…), …))`.
+  - `groupBy` or `_count`: `select({ key, n: count() }) … .groupBy(key)`.
+  - `upsert`: `insert(…).values(…).onConflictDoUpdate({ target, set })`.
+  - `contains` with `mode: "insensitive"`: `ilike(column, containsPattern(text))` ([`lib/db/errors.ts`](../lib/db/errors.ts)).
+  - `FOR UPDATE SKIP LOCKED`: `.for("update", { skipLocked: true })`.
+- **Expressions the builder has no call for go in `sql` fragments, never in a whole query.**
+  Examples are `row_number() over (…)`, `hashtext(…)` and a column-to-column comparison. Typed as
+  `sql<T>`, they sit inside a builder query. The pull request that adds one says why.
+- **Advisory locks and transaction time limits** use [`lib/db/locks.ts`](../lib/db/locks.ts)
+  (`tryTransactionLock`, `limitTransactionTime`), the stand-in for Prisma's `timeout` option.
+- **Refusals read the SQLSTATE**: `isUniqueViolation` (P2002) and `isForeignKeyViolation`
+  (P2003), in `lib/db/errors.ts`.
+- **Values keep their types.** Timestamps are `Date`, 64-bit counters `bigint` and `bytea` a
+  `Buffer`, as Prisma returned them. The schema sets uuid ids and `updated_at` the way Prisma did.
+- **The tests stay.** The integration suite is the safety net for each move, and its fixtures
+  (`tests/helpers/db.ts`) stay on Prisma until the last area. A test that needs changing to pass
+  is a behavior change: the pull request says so.
+
 At start-up the server checks that the `decoy_tokens` table exists and logs an error if it does
 not ([`checkDecoyTable`](../lib/ingest/decoy.ts)), since a missing table would otherwise only show when
 a decoy is first used.
