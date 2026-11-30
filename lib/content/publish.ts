@@ -46,31 +46,44 @@ export function iocEntryError(entry: { path: string; type: string }, stored: Buf
   if (!underIoc) return `Entry ${entry.path} has type "ioc" but is not under ioc/`;
   const file = entry.path.slice("ioc/".length);
   const text = stored.toString("utf8");
-  if (file === "VERSION") {
-    return /^[\x21-\x7e]{1,64}\n?$/.test(text)
-      ? null
-      : `Entry ioc/VERSION must be one line of 1 to 64 printable characters`;
-  }
+  return file === "VERSION" ? versionFileError(text) : feedFileError(entry.path, file, text);
+}
+
+function versionFileError(text: string): string | null {
+  return /^[\x21-\x7e]{1,64}\n?$/.test(text)
+    ? null
+    : `Entry ioc/VERSION must be one line of 1 to 64 printable characters`;
+}
+
+/** A feed file must be named as the device names feeds and hold no line the device would skip. */
+function feedFileError(entryPath: string, file: string, text: string): string | null {
   const stem = file.endsWith(".txt") ? file.slice(0, -".txt".length) : "";
   if (!isValidFeedName(stem)) {
-    return `Entry ${entry.path} is not a feed: expected ioc/<name>.txt with a name of lowercase letters, digits, ".", "_" or "-" (1 to 64 characters)`;
+    return `Entry ${entryPath} is not a feed: expected ioc/<name>.txt with a name of lowercase letters, digits, ".", "_" or "-" (1 to 64 characters)`;
   }
   let result;
   try {
     result = buildFeed({ feed: stem, text, isPublicSuffix });
   } catch (error) {
-    if (error instanceof RangeError) return `Feed ${entry.path} is refused: ${error.message}`;
+    if (error instanceof RangeError) return `Feed ${entryPath} is refused: ${error.message}`;
     throw error;
   }
   if (result.rejectedTotal > 0) {
     const first = result.rejected[0];
     return (
-      `Feed ${entry.path} has ${result.rejectedTotal} line(s) the device would refuse; ` +
+      `Feed ${entryPath} has ${result.rejectedTotal} line(s) the device would refuse; ` +
       `the first is line ${first.line}: ${first.reason} (${JSON.stringify(first.value)})`
     );
   }
   return null;
 }
+
+type PublishRequest = {
+  ring: string;
+  releaseVersion: number;
+  manifestUrl: string;
+  manifestSha256: string;
+};
 
 /**
  * The manifest must be the one it is published as (bytes, schema with at least one entry,
@@ -84,19 +97,28 @@ export function iocEntryError(entry: { path: string; type: string }, stored: Buf
  * this still refuses (422) is an artifact that was genuinely never uploaded under the hash the
  * manifest lists.
  */
-export async function validatePublishable(input: {
-  ring: string;
-  releaseVersion: number;
-  manifestUrl: string;
-  manifestSha256: string;
-}): Promise<Publishable> {
+export async function validatePublishable(input: PublishRequest): Promise<Publishable> {
+  const read = await readPublishedManifest(input);
+  if (!read.ok) return read;
+  const manifest = read.manifest;
+  const identityError = manifestIdentityError(manifest, input);
+  if (identityError !== null) return { ok: false, error: identityError };
+  for (const entry of manifest.entries) {
+    const error = await entryError(entry);
+    if (error !== null) return { ok: false, error };
+  }
+  return { ok: true, manifest };
+}
+
+/** The manifest bytes at the URL, checked against their hash and parsed against the schema. */
+async function readPublishedManifest(input: PublishRequest): Promise<Publishable> {
   let bytes: Buffer;
   try {
     bytes = await loadManifestBytes(input.manifestUrl);
   } catch {
     return { ok: false, error: `The manifest at ${input.manifestUrl} could not be read` };
   }
-  if (crypto.createHash("sha256").update(bytes).digest("hex") !== input.manifestSha256) {
+  if (sha256Hex(bytes) !== input.manifestSha256) {
     return { ok: false, error: "The manifest does not hash to manifestSha256" };
   }
   let parsed: unknown;
@@ -112,55 +134,56 @@ export async function validatePublishable(input: {
       error: `The manifest does not match the content manifest schema (it must list at least one entry): ${shape.error.issues[0]?.message ?? "invalid"}`,
     };
   }
-  const manifest = shape.data;
+  return { ok: true, manifest: shape.data };
+}
+
+function manifestIdentityError(manifest: ContentManifest, input: PublishRequest): string | null {
   if (manifest.ring !== input.ring) {
-    return {
-      ok: false,
-      error: `The manifest is for ring ${manifest.ring}, not ${input.ring}`,
-    };
+    return `The manifest is for ring ${manifest.ring}, not ${input.ring}`;
   }
   if (manifest.release_version !== input.releaseVersion) {
-    return {
-      ok: false,
-      error:
-        `The manifest says release ${manifest.release_version}, but the control plane will ` +
-        `number this release ${input.releaseVersion} (one above the ring's highest, rolled-back ` +
-        `releases included): build and sign it as ${input.releaseVersion}`,
-    };
+    return (
+      `The manifest says release ${manifest.release_version}, but the control plane will ` +
+      `number this release ${input.releaseVersion} (one above the ring's highest, rolled-back ` +
+      `releases included): build and sign it as ${input.releaseVersion}`
+    );
   }
-  for (const entry of manifest.entries) {
-    // `path` no longer addresses the store (the store is keyed by `sha256`), but it is
-    // still what the agent queries `/api/content/artifact` with and still needs to be a
-    // sane relative path for that, display, and the diff tooling.
-    if (!isSafeArtifactPath(entry.path)) {
-      return { ok: false, error: `Entry path ${JSON.stringify(entry.path)} is not a path inside the artifact store` };
-    }
-    let stored: Buffer;
-    try {
-      stored = await readFile(artifactFile(entry.sha256));
-    } catch (error) {
-      if ((error as { code?: string }).code === "ENOENT") {
-        return {
-          ok: false,
-          error: `Artifact ${entry.sha256} for ${entry.path} is not in the store`,
-        };
-      }
-      throw error;
-    }
-    // Belt and braces: the file is looked up by its own claimed hash, so this can only
-    // fail if the bytes on disk were corrupted or the upload was mislabeled — never
-    // because a later release changed what lives at `entry.path` (#804).
-    const actual = crypto.createHash("sha256").update(stored).digest("hex");
-    if (actual !== entry.sha256) {
-      return {
-        ok: false,
-        error:
-          `The artifact stored under ${entry.sha256} (for ${entry.path}) actually hashes to ` +
-          `${actual} — corrupted on disk or uploaded under the wrong name`,
-      };
-    }
-    const iocError = iocEntryError(entry, stored);
-    if (iocError !== null) return { ok: false, error: iocError };
+  return null;
+}
+
+type ManifestEntry = ContentManifest["entries"][number];
+
+async function entryError(entry: ManifestEntry): Promise<string | null> {
+  // `path` no longer addresses the store (the store is keyed by `sha256`), but it is
+  // still what the agent queries `/api/content/artifact` with and still needs to be a
+  // sane relative path for that, display, and the diff tooling.
+  if (!isSafeArtifactPath(entry.path)) {
+    return `Entry path ${JSON.stringify(entry.path)} is not a path inside the artifact store`;
   }
-  return { ok: true, manifest };
+  const stored = await readStoredArtifact(entry.sha256);
+  if (stored === "missing") return `Artifact ${entry.sha256} for ${entry.path} is not in the store`;
+  // Belt and braces: the file is looked up by its own claimed hash, so this can only
+  // fail if the bytes on disk were corrupted or the upload was mislabeled — never
+  // because a later release changed what lives at `entry.path` (#804).
+  const actual = sha256Hex(stored);
+  if (actual !== entry.sha256) {
+    return (
+      `The artifact stored under ${entry.sha256} (for ${entry.path}) actually hashes to ` +
+      `${actual} — corrupted on disk or uploaded under the wrong name`
+    );
+  }
+  return iocEntryError(entry, stored);
+}
+
+async function readStoredArtifact(sha256: string): Promise<Buffer | "missing"> {
+  try {
+    return await readFile(artifactFile(sha256));
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return "missing";
+    throw error;
+  }
+}
+
+function sha256Hex(bytes: Buffer): string {
+  return crypto.createHash("sha256").update(bytes).digest("hex");
 }

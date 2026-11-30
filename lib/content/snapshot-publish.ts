@@ -112,36 +112,9 @@ export async function publishCommonSetSnapshot(
   const late = guardFailure(params, { hostsCovered, entryCount: hashes.length, builtAt }, previous);
   if (late) return { status: "skipped", reason: late };
 
-  let artifact: Uint8Array;
-  try {
-    artifact = buildCommonSetSnapshot({
-      hashes,
-      minHosts: params.minHosts,
-      hostsCovered,
-      builtAt,
-      falsePositiveRate: params.falsePositiveRate,
-      maxBytes: params.maxBytes,
-    });
-  } catch (error) {
-    if (error instanceof SnapshotTooLargeError) return { status: "skipped", reason: error.message };
-    throw error;
-  }
-
-  const manifest = SnapshotManifest.parse(
-    await signSnapshotManifest(
-      {
-        schema_version: 1,
-        kind: "common-set",
-        built_at: builtAt,
-        hosts_covered: hostsCovered,
-        min_hosts: params.minHosts,
-        entry_count: hashes.length,
-        sha256: createHash("sha256").update(artifact).digest("hex"),
-        size: artifact.length,
-      },
-      signer
-    )
-  );
+  const artifact = buildArtifact(params, hashes, hostsCovered, builtAt);
+  if (artifact instanceof SnapshotTooLargeError) return { status: "skipped", reason: artifact.message };
+  const manifest = await signArtifactManifest(params, artifact, { builtAt, hostsCovered, entryCount: hashes.length }, signer);
 
   const data = {
     builtAt: new Date(builtAt * 1000),
@@ -155,4 +128,49 @@ export async function publishCommonSetSnapshot(
   };
   await db.commonSetSnapshot.upsert({ where: { tenantId }, create: { tenantId, ...data }, update: data });
   return { status: "published", builtAt, hostsCovered, entryCount: hashes.length, size: manifest.size };
+}
+
+/** The snapshot bytes, or the refusal of a build over the size cap; any other failure throws. */
+function buildArtifact(
+  params: SnapshotParams,
+  hashes: string[],
+  hostsCovered: number,
+  builtAt: number
+): Uint8Array | SnapshotTooLargeError {
+  try {
+    return buildCommonSetSnapshot({
+      hashes,
+      minHosts: params.minHosts,
+      hostsCovered,
+      builtAt,
+      falsePositiveRate: params.falsePositiveRate,
+      maxBytes: params.maxBytes,
+    });
+  } catch (error) {
+    if (error instanceof SnapshotTooLargeError) return error;
+    throw error;
+  }
+}
+
+async function signArtifactManifest(
+  params: SnapshotParams,
+  artifact: Uint8Array,
+  build: { builtAt: number; hostsCovered: number; entryCount: number },
+  signer: SnapshotSigner
+): Promise<SnapshotManifest> {
+  return SnapshotManifest.parse(
+    await signSnapshotManifest(
+      {
+        schema_version: 1,
+        kind: "common-set",
+        built_at: build.builtAt,
+        hosts_covered: build.hostsCovered,
+        min_hosts: params.minHosts,
+        entry_count: build.entryCount,
+        sha256: createHash("sha256").update(artifact).digest("hex"),
+        size: artifact.length,
+      },
+      signer
+    )
+  );
 }

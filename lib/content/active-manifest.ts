@@ -19,6 +19,16 @@ export type ActiveManifest =
  * agent's manifest" is.
  */
 export async function loadActiveManifest(agent: AuthenticatedAgent): Promise<ActiveManifest> {
+  const offered = await findOfferedRelease(agent);
+  if (!offered.ok) return offered;
+  return readReleaseManifest(offered.release);
+}
+
+type OfferedRelease = { id: string; ring: string; releaseVersion: number; manifestUrl: string; manifestSha256: string };
+
+async function findOfferedRelease(
+  agent: AuthenticatedAgent
+): Promise<{ ok: true; release: OfferedRelease } | { ok: false; status: number; error: string }> {
   const { ring } = agent;
   const latest = await prisma.contentRelease.findFirst({
     where: { tenantId: agent.tenantId, ring },
@@ -40,7 +50,10 @@ export async function loadActiveManifest(agent: AuthenticatedAgent): Promise<Act
   if (!release) {
     return { ok: false, status: 404, error: "No content release available for ring" };
   }
+  return { ok: true, release };
+}
 
+async function readReleaseManifest(release: OfferedRelease): Promise<ActiveManifest> {
   // storage:// locally, a real object store URL in production (see loadManifestBytes).
   let manifestBytes: Buffer;
   try {
@@ -70,13 +83,17 @@ export async function loadActiveManifest(agent: AuthenticatedAgent): Promise<Act
     console.error("Content manifest shape validation error:", validation.error);
     return { ok: false, status: 502, error: "Manifest does not match the expected schema" };
   }
+  return checkManifestMatchesRelease(validation.data, release);
+}
 
-  const manifest = validation.data;
-  if (manifest.ring !== ring) {
-    // What was signed disagrees with the row it was looked up from; never
-    // expected from the release creation path.
+/** What was signed must agree with the row it was looked up from; never expected to fail from the release creation path. */
+function checkManifestMatchesRelease(
+  manifest: ContentManifest,
+  release: OfferedRelease
+): ActiveManifest {
+  if (manifest.ring !== release.ring) {
     console.error(
-      `Manifest ring mismatch for release ${release.id}: row says ${ring}, manifest says ${manifest.ring}`
+      `Manifest ring mismatch for release ${release.id}: row says ${release.ring}, manifest says ${manifest.ring}`
     );
     return { ok: false, status: 502, error: "Manifest ring mismatch" };
   }

@@ -101,7 +101,36 @@ function positions(sha256: string, bitCount: number, hashCount: number): number[
  * @throws SnapshotTooLargeError when the result would pass `maxBytes`
  */
 export function buildCommonSetSnapshot(input: BuildInput): Uint8Array {
-  const { minHosts, hostsCovered, builtAt, falsePositiveRate, maxBytes } = input;
+  checkBuildParameters(input);
+  const unique = uniqueNormalizedHashes(input.hashes);
+  u32("entry count", unique.length);
+  const { bitCount, hashCount } = sizing(unique.length, input.falsePositiveRate);
+  u32("bit count", bitCount);
+
+  const total = SNAPSHOT_HEADER_BYTES + bitCount / 8;
+  if (input.maxBytes !== undefined && total > input.maxBytes) {
+    throw new SnapshotTooLargeError(total, input.maxBytes);
+  }
+
+  const out = Buffer.alloc(total);
+  MAGIC.copy(out, 0);
+  out.writeUInt16LE(SNAPSHOT_FORMAT_VERSION, 4);
+  out.writeUInt16LE(hashCount, 6);
+  out.writeUInt32LE(input.minHosts, 8);
+  out.writeUInt32LE(input.hostsCovered, 12);
+  out.writeUInt32LE(unique.length, 16);
+  out.writeUInt32LE(bitCount, 20);
+  out.writeBigUInt64LE(BigInt(input.builtAt), 24);
+  for (const hash of unique) {
+    for (const p of positions(hash, bitCount, hashCount)) {
+      out[SNAPSHOT_HEADER_BYTES + (p >> 3)] |= 1 << (p & 7);
+    }
+  }
+  return out;
+}
+
+function checkBuildParameters(input: BuildInput): void {
+  const { minHosts, hostsCovered, builtAt, falsePositiveRate } = input;
   if (!(falsePositiveRate > 0 && falsePositiveRate < 1)) {
     throw new RangeError(`falsePositiveRate must be in (0, 1), got ${falsePositiveRate}`);
   }
@@ -112,35 +141,16 @@ export function buildCommonSetSnapshot(input: BuildInput): Uint8Array {
   if (!Number.isInteger(builtAt) || builtAt < 0) {
     throw new RangeError(`builtAt must be a non-negative integer, got ${builtAt}`);
   }
+}
 
+/** Sorted and deduplicated, so the same set gives the same bytes; a value that is not a SHA-256 is dropped. */
+function uniqueNormalizedHashes(hashes: BuildInput["hashes"]): string[] {
   const normalized: string[] = [];
-  for (const h of Array.from(input.hashes)) {
+  for (const h of Array.from(hashes)) {
     const key = normalize(h);
     if (key !== null) normalized.push(key);
   }
-  const unique = Array.from(new Set(normalized)).sort();
-  u32("entry count", unique.length);
-  const { bitCount, hashCount } = sizing(unique.length, falsePositiveRate);
-  u32("bit count", bitCount);
-
-  const total = SNAPSHOT_HEADER_BYTES + bitCount / 8;
-  if (maxBytes !== undefined && total > maxBytes) throw new SnapshotTooLargeError(total, maxBytes);
-
-  const out = Buffer.alloc(total);
-  MAGIC.copy(out, 0);
-  out.writeUInt16LE(SNAPSHOT_FORMAT_VERSION, 4);
-  out.writeUInt16LE(hashCount, 6);
-  out.writeUInt32LE(minHosts, 8);
-  out.writeUInt32LE(hostsCovered, 12);
-  out.writeUInt32LE(unique.length, 16);
-  out.writeUInt32LE(bitCount, 20);
-  out.writeBigUInt64LE(BigInt(builtAt), 24);
-  for (const hash of unique) {
-    for (const p of positions(hash, bitCount, hashCount)) {
-      out[SNAPSHOT_HEADER_BYTES + (p >> 3)] |= 1 << (p & 7);
-    }
-  }
-  return out;
+  return Array.from(new Set(normalized)).sort();
 }
 
 export type ParsedSnapshot = {
