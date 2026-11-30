@@ -47,30 +47,46 @@ export function parseEventQuery(input: unknown): EventQuery {
     version: EVENT_QUERY_VERSION,
     lastDays: windowField(raw.lastDays, "lastDays", MAX_EVENT_WINDOW_DAYS),
   };
-  if (raw.types !== undefined) {
-    query.types = checkedList(
-      raw.types,
-      "types",
-      MAX_EVENT_TYPES,
-      (t) => TYPE_RE.test(t),
-      (t) => `"${t}" is not an event type (lowercase letters, digits and underscores)`
-    );
-  }
+  if (raw.types !== undefined) query.types = eventTypesField(raw.types);
   if (raw.where !== undefined) {
-    const where = raw.where;
-    if (typeof where !== "object" || where === null || Array.isArray(where)) fail("query.where must be an object");
-    const out: Partial<Record<EventFilterName, string>> = {};
-    for (const [name, value] of Object.entries(where as Record<string, unknown>)) {
-      if (!(EVENT_FILTERS as readonly string[]).includes(name)) fail(`unknown filter "${name}"`);
-      if (typeof value !== "string" || value.length === 0 || value.length > MAX_FILTER_LENGTH) {
-        fail(`query.where.${name} must be a string of 1 to ${MAX_FILTER_LENGTH} characters`);
-      }
-      if (name === "sha256" && !SHA256_RE.test(value)) fail("query.where.sha256 must be 64 hexadecimal digits");
-      out[name as EventFilterName] = name === "sha256" ? value.toLowerCase() : value;
-    }
-    if (Object.keys(out).length > 0) query.where = out;
+    const where = eventFiltersField(raw.where);
+    if (Object.keys(where).length > 0) query.where = where;
   }
   return query;
+}
+
+function eventTypesField(value: unknown): string[] {
+  return checkedList(
+    value,
+    "types",
+    MAX_EVENT_TYPES,
+    (t) => TYPE_RE.test(t),
+    (t) => `"${t}" is not an event type (lowercase letters, digits and underscores)`
+  );
+}
+
+function isEventFilterName(name: string): name is EventFilterName {
+  return (EVENT_FILTERS as readonly string[]).includes(name);
+}
+
+/** The equality filters, each on a known column; a hash is compared in lowercase. */
+function eventFiltersField(value: unknown): Partial<Record<EventFilterName, string>> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) fail("query.where must be an object");
+  const filters: Partial<Record<EventFilterName, string>> = {};
+  for (const [name, filterValue] of Object.entries(value as Record<string, unknown>)) {
+    if (!isEventFilterName(name)) fail(`unknown filter "${name}"`);
+    filters[name] = eventFilterValue(name, filterValue);
+  }
+  return filters;
+}
+
+function eventFilterValue(name: EventFilterName, value: unknown): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_FILTER_LENGTH) {
+    fail(`query.where.${name} must be a string of 1 to ${MAX_FILTER_LENGTH} characters`);
+  }
+  if (name !== "sha256") return value;
+  if (!SHA256_RE.test(value)) fail("query.where.sha256 must be 64 hexadecimal digits");
+  return value.toLowerCase();
 }
 
 const DAY_MS = 86_400_000;

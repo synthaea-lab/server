@@ -40,6 +40,8 @@ export type GraduationResult =
   | { ok: false; problems: string[] };
 
 const FIELD_MAX = 2000;
+const REQUEST_FIELDS = ["kind", "platform", "negative"];
+const NEGATIVE_FIELDS = ["image", "cmdline", "note"];
 
 /** Validates the body of `POST /api/hunts/[id]/graduate`; throws `HuntValidationError`. */
 export function parseGraduationRequest(body: unknown): GraduationRequest {
@@ -47,34 +49,47 @@ export function parseGraduationRequest(body: unknown): GraduationRequest {
     throw new HuntValidationError("body must be an object");
   }
   const raw = body as Record<string, unknown>;
-  for (const key of Object.keys(raw)) {
-    if (key !== "kind" && key !== "platform" && key !== "negative") throw new HuntValidationError(`unknown field "${key}"`);
-  }
-  if (typeof raw.platform !== "string" || !(PLATFORMS as readonly string[]).includes(raw.platform)) {
-    throw new HuntValidationError(`platform must be one of ${PLATFORMS.join(", ")}`);
-  }
-  const request: GraduationRequest = { platform: raw.platform as Platform };
-  if (raw.negative !== undefined) {
-    const n = raw.negative as Record<string, unknown> | null;
-    if (typeof n !== "object" || n === null || Array.isArray(n)) {
-      throw new HuntValidationError("negative must be an object with image and cmdline");
-    }
-    for (const key of Object.keys(n)) {
-      if (key !== "image" && key !== "cmdline" && key !== "note") {
-        throw new HuntValidationError(`unknown field "negative.${key}"`);
-      }
-    }
-    for (const key of ["image", "cmdline"] as const) {
-      if (typeof n[key] !== "string" || (n[key] as string).trim() === "" || (n[key] as string).length > FIELD_MAX) {
-        throw new HuntValidationError(`negative.${key} must be a string of 1 to ${FIELD_MAX} characters`);
-      }
-    }
-    if (n.note !== undefined && (typeof n.note !== "string" || n.note.length > FIELD_MAX)) {
-      throw new HuntValidationError(`negative.note must be a string of at most ${FIELD_MAX} characters`);
-    }
-    request.negative = { image: n.image as string, cmdline: n.cmdline as string, ...(n.note !== undefined && { note: n.note as string }) };
-  }
+  rejectUnknownFields(raw, REQUEST_FIELDS, "");
+  const request: GraduationRequest = { platform: platformField(raw.platform) };
+  if (raw.negative !== undefined) request.negative = negativeField(raw.negative);
   return request;
+}
+
+function rejectUnknownFields(raw: Record<string, unknown>, allowed: readonly string[], prefix: string): void {
+  for (const key of Object.keys(raw)) {
+    if (!allowed.includes(key)) throw new HuntValidationError(`unknown field "${prefix}${key}"`);
+  }
+}
+
+function isPlatform(value: unknown): value is Platform {
+  return typeof value === "string" && (PLATFORMS as readonly string[]).includes(value);
+}
+
+function platformField(value: unknown): Platform {
+  if (!isPlatform(value)) throw new HuntValidationError(`platform must be one of ${PLATFORMS.join(", ")}`);
+  return value;
+}
+
+function negativeField(value: unknown): NonNullable<GraduationRequest["negative"]> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new HuntValidationError("negative must be an object with image and cmdline");
+  }
+  const raw = value as Record<string, unknown>;
+  rejectUnknownFields(raw, NEGATIVE_FIELDS, "negative.");
+  const image = requiredNegativeText(raw.image, "image");
+  const cmdline = requiredNegativeText(raw.cmdline, "cmdline");
+  if (raw.note === undefined) return { image, cmdline };
+  if (typeof raw.note !== "string" || raw.note.length > FIELD_MAX) {
+    throw new HuntValidationError(`negative.note must be a string of at most ${FIELD_MAX} characters`);
+  }
+  return { image, cmdline, note: raw.note };
+}
+
+function requiredNegativeText(value: unknown, key: "image" | "cmdline"): string {
+  if (typeof value !== "string" || value.trim() === "" || value.length > FIELD_MAX) {
+    throw new HuntValidationError(`negative.${key} must be a string of 1 to ${FIELD_MAX} characters`);
+  }
+  return value;
 }
 
 type Exec = { detection: GraduationDetection; image: string; cmdline: string };
@@ -133,6 +148,34 @@ function mostFrequent(values: string[], tiebreak: (a: string, b: string) => numb
   return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || tiebreak(a[0], b[0]))[0]?.[0];
 }
 
+type Selection = { endswith: string; contains?: string };
+type Negative = { image: string; cmdline: string; note: string };
+/** A negative sample, and what it adds to the to-do list or the problems. */
+type NegativeDraft = { negative: Negative; todo?: string; problem?: string };
+
+/** Everything the rule is made of, once the matching sample is chosen. */
+type DraftParts = {
+  hunt: GraduationHunt;
+  sample: Exec;
+  technique: string | undefined;
+  level: string | undefined;
+  imageName: string;
+  selection: Selection;
+  negative: NegativeDraft;
+};
+
+const NO_EXEC_PROBLEM =
+  "None of the detections this hunt matched is a process start (an exec event with an image and a command line), and a Sigma draft can only be built from one. Run the hunt again, or narrow it to detections that carry an exec event.";
+const NO_TECHNIQUE_PROBLEM =
+  "No matched detection carries an ATT&CK technique id (T1059 or T1059.001), and a rule needs one. Add one to the hunt's techniques or fix the detections' technique.";
+const NO_SEVERITY_PROBLEM = "No matched detection carries a severity (low, medium, high, critical).";
+const NO_TEXT_SELECTION_TODO =
+  "The hunt has no text filter, so the selection matches every start of this image. Narrow it by hand: add a CommandLine condition.";
+const CLOSING_TODOS = [
+  "falsepositives is a placeholder; list the real known false-positive scenarios.",
+  "Set the tactic and coverage tags (`attack.<tactic>`, `synthaea.coverage.<tactic>`) and check the title and description.",
+];
+
 /**
  * Builds the draft for `hunt` from `detections` (the sample of its newest run, newest first).
  * Pure: it reads nothing and writes nothing.
@@ -142,85 +185,94 @@ export function draftRuleFromHunt(
   detections: GraduationDetection[],
   request: GraduationRequest
 ): GraduationResult {
-  const problems: string[] = [];
-  const todo: string[] = [];
   const text = hunt.query.text;
-
   const execs = detections.map(execOf).filter((e): e is Exec => e !== null);
-  if (execs.length === 0) {
-    return {
-      ok: false,
-      problems: [
-        "None of the detections this hunt matched is a process start (an exec event with an image and a command line), and a Sigma draft can only be built from one. Run the hunt again, or narrow it to detections that carry an exec event.",
-      ],
-    };
-  }
+  if (execs.length === 0) return { ok: false, problems: [NO_EXEC_PROBLEM] };
 
   // The matching sample: the newest exec the selection will hold for. With a text filter, one that has the text.
   const sample = text ? execs.find((e) => contains(e.cmdline, text)) : execs[0];
-  if (!sample) {
-    return {
-      ok: false,
-      problems: [
-        `The hunt's text “${text}” is not in the command line of any of the ${execs.length} matched exec events, so the draft has no sample to fire on. The text is matched against the whole stored event; a rule can only match the image and the command line.`,
-      ],
-    };
-  }
+  if (!sample) return { ok: false, problems: [textNotInAnyCommandLine(text, execs.length)] };
 
-  // ATT&CK technique: from the matches, within the hunt's own list when it has one.
-  const listed = hunt.query.techniques;
+  const { name: imageName, separator } = basename(sample.image);
+  const parts: DraftParts = {
+    hunt,
+    sample,
+    technique: draftTechnique(hunt.query.techniques, detections),
+    level: draftLevel(hunt.query.severities, detections),
+    imageName,
+    selection: { endswith: `${separator}${imageName}`, ...(text ? { contains: text } : {}) },
+    negative: draftNegative(request.negative, sample, text, imageName),
+  };
+  const problems = draftProblems(parts);
+  if (problems.length > 0 || !parts.technique || !parts.level) return { ok: false, problems };
+  return {
+    ok: true,
+    files: draftFiles(parts, parts.technique, parts.level, request.platform),
+    todo: draftTodo(parts),
+  };
+}
+
+function textNotInAnyCommandLine(text: string | undefined, execCount: number): string {
+  return `The hunt's text “${text}” is not in the command line of any of the ${execCount} matched exec events, so the draft has no sample to fire on. The text is matched against the whole stored event; a rule can only match the image and the command line.`;
+}
+
+/** The ATT&CK technique: the commonest among the matches, within the hunt's own list when it has one. */
+function draftTechnique(listed: string[] | undefined, detections: GraduationDetection[]): string | undefined {
   const techniques = detections
     .map((d) => d.technique)
     .filter((t) => TECHNIQUE_RE.test(t) && (!listed || listed.some((l) => t === l || t.startsWith(`${l}.`))));
-  const technique = mostFrequent(techniques, (a, b) => a.localeCompare(b));
-  if (!technique) {
-    problems.push(
-      "No matched detection carries an ATT&CK technique id (T1059 or T1059.001), and a rule needs one. Add one to the hunt's techniques or fix the detections' technique."
-    );
-  }
+  return mostFrequent(techniques, (a, b) => a.localeCompare(b));
+}
 
-  // Level: the hunt's single severity, else the commonest among the matches (the higher on a tie).
-  const severities = hunt.query.severities;
-  const level =
-    severities?.length === 1
-      ? severities[0]
-      : mostFrequent(
-          detections.map((d) => d.severity).filter(isSeverity),
-          (a, b) => severityRank(b) - severityRank(a)
-        );
-  if (!level) problems.push("No matched detection carries a severity (low, medium, high, critical).");
+/** The level: the hunt's single severity, else the commonest among the matches (the higher on a tie). */
+function draftLevel(severities: string[] | undefined, detections: GraduationDetection[]): string | undefined {
+  if (severities?.length === 1) return severities[0];
+  return mostFrequent(
+    detections.map((d) => d.severity).filter(isSeverity),
+    (a, b) => severityRank(b) - severityRank(a)
+  );
+}
 
-  // The selection, read off the sample.
-  const { name: imageName, separator } = basename(sample.image);
-  if (imageName === "") problems.push(`The sample image “${sample.image}” has no file name to match on.`);
-  const selection: { endswith: string; contains?: string } = { endswith: `${separator}${imageName}` };
-  if (text) selection.contains = text;
-  else {
-    todo.push(
-      "The hunt has no text filter, so the selection matches every start of this image. Narrow it by hand: add a CommandLine condition."
-    );
-  }
-
-  // The negative sample: given, or derived by taking the hunt's text out of the matching one.
-  let negative: { image: string; cmdline: string; note: string };
-  if (request.negative) {
-    negative = { note: "A benign lookalike supplied with the export.", ...request.negative };
-  } else if (text) {
+/** The negative sample: given, or derived by taking the hunt's text out of the matching one. */
+function draftNegative(
+  supplied: GraduationRequest["negative"],
+  sample: Exec,
+  text: string | undefined,
+  imageName: string
+): NegativeDraft {
+  if (supplied) return { negative: { note: "A benign lookalike supplied with the export.", ...supplied } };
+  if (text) {
     const stripped = withoutText(sample.cmdline, text);
-    negative = {
-      image: sample.image,
-      cmdline: stripped === "" ? imageName : stripped,
-      note: "DRAFT: the matching command line with the hunt's text removed. Replace it with a real benign lookalike that probes the boundary of the rule.",
+    return {
+      negative: {
+        image: sample.image,
+        cmdline: stripped === "" ? imageName : stripped,
+        note: "DRAFT: the matching command line with the hunt's text removed. Replace it with a real benign lookalike that probes the boundary of the rule.",
+      },
+      todo: "The negative sample is derived (the matching command line without the text); replace it with a real benign lookalike.",
     };
-    todo.push("The negative sample is derived (the matching command line without the text); replace it with a real benign lookalike.");
-  } else {
-    problems.push(
-      "The hunt has no text filter, so there is nothing to derive a negative sample from. Send one as `negative` ({ image, cmdline }): a benign process start the rule must not fire on."
-    );
-    negative = { image: sample.image, cmdline: sample.cmdline, note: "" };
   }
+  return {
+    negative: { image: sample.image, cmdline: sample.cmdline, note: "" },
+    problem:
+      "The hunt has no text filter, so there is nothing to derive a negative sample from. Send one as `negative` ({ image, cmdline }): a benign process start the rule must not fire on.",
+  };
+}
 
-  // What the YAML and JSON cannot carry safely.
+/** Why the draft cannot be made, in the order a person fixes them; the engine's check only runs on an otherwise sound draft. */
+function draftProblems(parts: DraftParts): string[] {
+  const problems = [
+    ...(parts.technique ? [] : [NO_TECHNIQUE_PROBLEM]),
+    ...(parts.level ? [] : [NO_SEVERITY_PROBLEM]),
+    ...(parts.imageName === "" ? [`The sample image “${parts.sample.image}” has no file name to match on.`] : []),
+    ...(parts.negative.problem ? [parts.negative.problem] : []),
+    ...unsafeScalarProblems(parts),
+  ];
+  return problems.length > 0 ? problems : engineVerdictProblems(parts.selection, parts.sample, parts.negative.negative);
+}
+
+/** What the YAML and JSON cannot carry safely. */
+function unsafeScalarProblems({ hunt, sample, negative: { negative } }: DraftParts): string[] {
   const scalars: [string, string][] = [
     ["the hunt name", hunt.name],
     ["the sample image", sample.image],
@@ -228,38 +280,55 @@ export function draftRuleFromHunt(
     ["the negative image", negative.image],
     ["the negative command line", negative.cmdline],
   ];
-  if (text) scalars.push(["the hunt text", text]);
-  for (const [what, value] of scalars) {
-    if (/[\u0000-\u001f\u007f]/.test(value)) {
-      problems.push(`${what} contains a line break or a control character, which the draft cannot carry; fix it first.`);
-    }
-  }
+  if (hunt.query.text) scalars.push(["the hunt text", hunt.query.text]);
+  return scalars
+    .filter(([, value]) => /[\u0000-\u001f\u007f]/.test(value))
+    .map(([what]) => `${what} contains a line break or a control character, which the draft cannot carry; fix it first.`);
+}
 
-  if (problems.length === 0) {
-    // The engine's verdict, reproduced: the sample fires, the negative does not.
-    if (!fires(selection, sample)) problems.push("Internal check failed: the draft's selection does not fire on its own matching sample.");
-    if (fires(selection, negative)) {
-      problems.push(
-        `The negative sample (${negative.image}: ${negative.cmdline}) fires on the draft's own selection, so the rule would never pass its negative check. Send a lookalike that the selection ignores.`
-      );
-    }
+/** The engine's verdict, reproduced: the sample fires, the negative does not. */
+function engineVerdictProblems(selection: Selection, sample: Exec, negative: Negative): string[] {
+  const problems: string[] = [];
+  if (!fires(selection, sample)) problems.push("Internal check failed: the draft's selection does not fire on its own matching sample.");
+  if (fires(selection, negative)) {
+    problems.push(
+      `The negative sample (${negative.image}: ${negative.cmdline}) fires on the draft's own selection, so the rule would never pass its negative check. Send a lookalike that the selection ignores.`
+    );
   }
-  if (problems.length > 0 || !technique || !level) return { ok: false, problems };
+  return problems;
+}
 
-  const tag = `attack.${technique.toLowerCase()}`;
-  const fromHunt = `hunt ${hunt.id} (query version ${hunt.version})`;
-  const description = hunt.description?.trim()
+function draftTodo({ selection, negative }: DraftParts): string[] {
+  return [
+    ...(selection.contains === undefined ? [NO_TEXT_SELECTION_TODO] : []),
+    ...(negative.todo ? [negative.todo] : []),
+    ...CLOSING_TODOS,
+  ];
+}
+
+function draftFiles(parts: DraftParts, technique: string, level: string, platform: Platform): DraftFile[] {
+  const base = `rules/sigma/${platform}/${ruleSlug(parts.hunt.name)}`;
+  return [
+    { path: `${base}.yml`, content: ruleYaml(parts, technique, level) },
+    { path: `${base}.samples.json`, content: samplesJson(parts.sample, parts.negative.negative) },
+  ];
+}
+
+function ruleDescription({ hunt, imageName }: DraftParts): string {
+  const text = hunt.query.text;
+  return hunt.description?.trim()
     ? `${hunt.description.trim().replace(/\s+/g, " ")} Graduated from a saved hunt; review before merging.`
     : `Graduated from a saved hunt; review before merging. Matches ${imageName} starts${text ? ` whose command line contains ${text}` : ""}.`;
-  todo.push("falsepositives is a placeholder; list the real known false-positive scenarios.");
-  todo.push("Set the tactic and coverage tags (`attack.<tactic>`, `synthaea.coverage.<tactic>`) and check the title and description.");
+}
 
-  const yml = [
-    `# DRAFT graduated from ${fromHunt}. A person reviews it; it enters the normal PR and CI path.`,
+function ruleYaml(parts: DraftParts, technique: string, level: string): string {
+  const { hunt, selection } = parts;
+  return [
+    `# DRAFT graduated from hunt ${hunt.id} (query version ${hunt.version}). A person reviews it; it enters the normal PR and CI path.`,
     `title: ${quote(hunt.name)}`,
-    `description: ${quote(description)}`,
+    `description: ${quote(ruleDescription(parts))}`,
     "tags:",
-    `  - ${tag}`,
+    `  - attack.${technique.toLowerCase()}`,
     `level: ${level}`,
     "falsepositives:",
     "  - 'TODO(analyst): the known benign scenarios for this rule.'",
@@ -270,16 +339,12 @@ export function draftRuleFromHunt(
     "  condition: selection",
     "",
   ].join("\n");
+}
 
-  const samples = `${JSON.stringify(
-    {
-      matching: { image: sample.image, cmdline: sample.cmdline },
-      non_matching: { image: negative.image, cmdline: negative.cmdline, note: negative.note },
-    },
-    null,
-    2
-  )}\n`;
-
-  const base = `rules/sigma/${request.platform}/${ruleSlug(hunt.name)}`;
-  return { ok: true, files: [{ path: `${base}.yml`, content: yml }, { path: `${base}.samples.json`, content: samples }], todo };
+function samplesJson(sample: Exec, negative: Negative): string {
+  const samples = {
+    matching: { image: sample.image, cmdline: sample.cmdline },
+    non_matching: { image: negative.image, cmdline: negative.cmdline, note: negative.note },
+  };
+  return `${JSON.stringify(samples, null, 2)}\n`;
 }

@@ -93,18 +93,17 @@ export function formatDuration(run: RunLike): string | null {
  * failed (its `error` is set), 429 when the tenant used its runs for the minute.
  */
 export function runResponseMessage(status: number, body: unknown): string | null {
-  const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+  const record = responseRecord(body);
   if (status >= 200 && status < 300) {
     const run = record.run as { error?: unknown } | undefined;
     return typeof run?.error === "string" && run.error ? `The run failed: ${run.error}` : null;
   }
-  if (typeof record.error === "string" && record.error) return record.error;
-  return `Request failed with status ${status}`;
+  return failureMessage(status, record);
 }
 
 /** What the "Run now" button tells the user when the run completed: "Done: 12 matches, 3 new." */
 export function runSummary(body: unknown): string {
-  const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+  const record = responseRecord(body);
   const run = record.run as { matchCount?: unknown; newMatchCount?: unknown; truncated?: unknown; incomplete?: unknown } | undefined;
   if (typeof run?.matchCount === "number" && typeof run?.newMatchCount === "number") {
     // An archive run counts up to a ceiling and may not have read every day: say so, never a bare number.
@@ -157,23 +156,29 @@ export type GraduationResult =
 
 /** The answer of the graduate endpoint: a draft's files and to-do list, or why there is none. */
 export function graduationResult(status: number, body: unknown): GraduationResult {
-  const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
-  if (status >= 200 && status < 300) {
-    const files = record.files;
-    const todo = record.todo;
-    const wellFormed =
-      Array.isArray(files) &&
-      files.length > 0 &&
-      files.every((f) => typeof f?.path === "string" && typeof f?.content === "string") &&
-      Array.isArray(todo) &&
-      todo.every((t) => typeof t === "string");
-    return wellFormed
-      ? { ok: true, files: files as DraftFile[], todo: todo as string[] }
-      : { ok: false, message: "The server's answer was not a draft", problems: [] };
-  }
+  const record = responseRecord(body);
+  if (status >= 200 && status < 300) return draftResult(record);
   const problems = Array.isArray(record.problems) ? record.problems.filter((p): p is string => typeof p === "string") : [];
-  const message = typeof record.error === "string" && record.error ? record.error : `Request failed with status ${status}`;
-  return { ok: false, message, problems };
+  return { ok: false, message: failureMessage(status, record), problems };
+}
+
+function draftResult(record: Record<string, unknown>): GraduationResult {
+  const { files, todo } = record;
+  return isDraftFileList(files) && isStringList(todo)
+    ? { ok: true, files, todo }
+    : { ok: false, message: "The server's answer was not a draft", problems: [] };
+}
+
+function isDraftFileList(value: unknown): value is DraftFile[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((f) => typeof f?.path === "string" && typeof f?.content === "string")
+  );
+}
+
+function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((t) => typeof t === "string");
 }
 
 /** The name a downloaded draft file gets: the file's own, not its path in the content repo. */
@@ -192,6 +197,16 @@ export function deleteConfirmation(name: string): string {
  */
 export function deleteResponseMessage(status: number, body: unknown): string | null {
   if (status === 204 || status === 404) return null;
-  const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+  const record = responseRecord(body);
+  return failureMessage(status, record);
+}
+
+/** A response body's fields, or none when it is not an object. */
+function responseRecord(body: unknown): Record<string, unknown> {
+  return typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+}
+
+/** The server's own `error` when it gave one, otherwise the status. */
+function failureMessage(status: number, record: Record<string, unknown>): string {
   return typeof record.error === "string" && record.error ? record.error : `Request failed with status ${status}`;
 }

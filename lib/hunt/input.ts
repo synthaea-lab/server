@@ -41,45 +41,58 @@ const DESCRIPTION_MAX = 2000;
  * absent; a create needs `name` and `query`. Throws `HuntValidationError`.
  */
 export function parseHuntInput(body: unknown, partial: boolean): HuntInput {
+  const raw = huntInputRecord(body);
+  const input: HuntInput = {};
+  if (raw.name !== undefined || !partial) input.name = nameField(raw.name);
+  if (raw.description !== undefined) input.description = descriptionField(raw.description);
+  if (raw.query !== undefined || !partial) input.query = parseSavedHuntQuery(raw.query);
+  if (raw.scheduleMinutes !== undefined) input.scheduleMinutes = scheduleMinutesField(raw.scheduleMinutes);
+  if (raw.active !== undefined) input.active = activeField(raw.active);
+  return input;
+}
+
+const HUNT_INPUT_FIELDS = ["name", "description", "query", "scheduleMinutes", "active"];
+
+function huntInputRecord(body: unknown): Record<string, unknown> {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     throw new HuntValidationError("body must be an object");
   }
   const raw = body as Record<string, unknown>;
-  const allowed = ["name", "description", "query", "scheduleMinutes", "active"];
   for (const key of Object.keys(raw)) {
-    if (!allowed.includes(key)) throw new HuntValidationError(`unknown field "${key}"`);
+    if (!HUNT_INPUT_FIELDS.includes(key)) throw new HuntValidationError(`unknown field "${key}"`);
   }
-  const input: HuntInput = {};
+  return raw;
+}
 
-  if (raw.name !== undefined || !partial) {
-    if (typeof raw.name !== "string" || raw.name.trim().length < 1 || raw.name.trim().length > NAME_MAX) {
-      throw new HuntValidationError(`name must be 1 to ${NAME_MAX} characters`);
-    }
-    input.name = raw.name.trim();
+function nameField(value: unknown): string {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (name.length < 1 || name.length > NAME_MAX) {
+    throw new HuntValidationError(`name must be 1 to ${NAME_MAX} characters`);
   }
-  if (raw.description !== undefined) {
-    if (raw.description !== null && (typeof raw.description !== "string" || raw.description.length > DESCRIPTION_MAX)) {
-      throw new HuntValidationError(`description must be a string of at most ${DESCRIPTION_MAX} characters`);
-    }
-    input.description = raw.description as string | null;
+  return name;
+}
+
+function descriptionField(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > DESCRIPTION_MAX) {
+    throw new HuntValidationError(`description must be a string of at most ${DESCRIPTION_MAX} characters`);
   }
-  if (raw.query !== undefined || !partial) {
-    input.query = parseSavedHuntQuery(raw.query);
+  return value;
+}
+
+function scheduleMinutesField(value: unknown): number | null {
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < MIN_SCHEDULE_MINUTES || value > MAX_SCHEDULE_MINUTES) {
+    throw new HuntValidationError(
+      `scheduleMinutes must be null or an integer from ${MIN_SCHEDULE_MINUTES} to ${MAX_SCHEDULE_MINUTES}`
+    );
   }
-  if (raw.scheduleMinutes !== undefined) {
-    const m = raw.scheduleMinutes;
-    if (m !== null && (!Number.isInteger(m) || (m as number) < MIN_SCHEDULE_MINUTES || (m as number) > MAX_SCHEDULE_MINUTES)) {
-      throw new HuntValidationError(
-        `scheduleMinutes must be null or an integer from ${MIN_SCHEDULE_MINUTES} to ${MAX_SCHEDULE_MINUTES}`
-      );
-    }
-    input.scheduleMinutes = m as number | null;
-  }
-  if (raw.active !== undefined) {
-    if (typeof raw.active !== "boolean") throw new HuntValidationError("active must be a boolean");
-    input.active = raw.active;
-  }
-  return input;
+  return value;
+}
+
+function activeField(value: unknown): boolean {
+  if (typeof value !== "boolean") throw new HuntValidationError("active must be a boolean");
+  return value;
 }
 
 /** True when two normalized queries are the same, whatever the key order they were sent in. */

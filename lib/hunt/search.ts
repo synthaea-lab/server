@@ -112,25 +112,42 @@ export function parseCaseQuery(input: unknown): CaseQuery {
 
 /** Validates the body of `POST /api/hunts/search`; throws `HuntValidationError`. */
 export function parseSearchRequest(body: unknown): SearchRequest | EventSearchRequest {
-  if (typeof body !== "object" || body === null || Array.isArray(body)) fail("body must be an object");
-  const raw = body as Record<string, unknown>;
-  for (const key of Object.keys(raw)) if (!["source", "query", "cursor"].includes(key)) fail(`unknown field "${key}"`);
-  const source = raw.source ?? "detections";
-  if (source !== "detections" && source !== "cases" && source !== "events") fail('source must be "detections", "cases" or "events"');
-  if (source === "events") {
-    // One page of the newest events: a cursor over the archive is not built, so a request for one is refused, not ignored.
-    if (raw.cursor !== undefined && raw.cursor !== null) fail("the events source has no cursor: narrow the window or add a filter");
-    return { source, query: parseEventQuery(raw.query) };
-  }
-  let cursor: string | undefined;
-  if (raw.cursor !== undefined && raw.cursor !== null) {
-    if (typeof raw.cursor !== "string") fail("cursor must be a string");
-    decodeCursor(raw.cursor);
-    cursor = raw.cursor;
-  }
+  const raw = searchRequestRecord(body);
+  const source = searchSource(raw.source);
+  if (source === "events") return { source, query: eventSearchQuery(raw) };
+  const cursor = searchCursor(raw.cursor);
   return source === "cases"
     ? { source, query: parseCaseQuery(raw.query), cursor }
     : { source, query: parseHuntQuery(raw.query), cursor };
+}
+
+const SEARCH_REQUEST_FIELDS = ["source", "query", "cursor"];
+type SearchSource = (SearchRequest | EventSearchRequest)["source"];
+
+function searchRequestRecord(body: unknown): Record<string, unknown> {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) fail("body must be an object");
+  const raw = body as Record<string, unknown>;
+  for (const key of Object.keys(raw)) if (!SEARCH_REQUEST_FIELDS.includes(key)) fail(`unknown field "${key}"`);
+  return raw;
+}
+
+function searchSource(value: unknown): SearchSource {
+  const source = value ?? "detections";
+  if (source !== "detections" && source !== "cases" && source !== "events") fail('source must be "detections", "cases" or "events"');
+  return source;
+}
+
+function eventSearchQuery(raw: Record<string, unknown>): EventQuery {
+  // One page of the newest events: a cursor over the archive is not built, so a request for one is refused, not ignored.
+  if (raw.cursor !== undefined && raw.cursor !== null) fail("the events source has no cursor: narrow the window or add a filter");
+  return parseEventQuery(raw.query);
+}
+
+function searchCursor(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") fail("cursor must be a string");
+  decodeCursor(value);
+  return value;
 }
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
