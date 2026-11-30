@@ -137,6 +137,12 @@ interface Claimed {
  *
  * `FOR UPDATE` cannot sit in the same query as a window function, so the ranking is a first
  * pass and the lock is taken in the second, which checks the conditions again.
+ *
+ * Two claimers running at once never take the same row: the second either skips a row the first
+ * holds (`SKIP LOCKED`) or, once the first commits, finds its lease in force when PostgreSQL
+ * re-checks the condition on the updated row. Both rank from the same snapshot, though, so the
+ * second may pick the rows the first took and claim fewer than are due, even none; those wait
+ * for the next tick. A claim is at most once, not as many as could be.
  */
 export async function claimDue(
   db: Pick<PrismaClient, "$queryRaw">,

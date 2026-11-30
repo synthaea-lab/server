@@ -50,13 +50,20 @@ describe("notification outbox", () => {
     expect(await claimDue(prisma, at(3))).toHaveLength(0);
   });
 
-  it("two claimers never take the same row", async () => {
+  // On 2026-11-29 this asserted that the two claimers took all 6 rows, and failed once under load
+  // with 4: both had ranked the same 4 rows, and the second found them leased. Under-claiming is
+  // allowed (the rest wait for the next tick); claiming a row twice is not.
+  it("two claimers never take the same row, and what they leave is claimed on the next tick", async () => {
     await channel(tenantId);
     for (let i = 0; i < 6; i++) await enqueue(prisma, ev(tenantId, "host.degraded", `a${i}`), T0);
     const [a, b] = await Promise.all([claimDue(prisma, at(1), { limit: 4 }), claimDue(prisma, at(1), { limit: 4 })]);
     const ids = [...a, ...b].map((r) => r.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(ids).toHaveLength(6);
+    expect(ids.length).toBeGreaterThanOrEqual(4);
+    const rest = await claimDue(prisma, at(2), { limit: 6 });
+    const all = [...ids, ...rest.map((r) => r.id)];
+    expect(new Set(all).size).toBe(6);
+    expect(all).toHaveLength(6);
   });
 
   it("delivers with a fresh signature per attempt, retries with backoff, then pauses after five failed rows", async () => {
