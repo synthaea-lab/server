@@ -3,6 +3,8 @@ import { prisma } from "@/lib/prisma";
 import { requireTenantAdmin, requireTenantMember } from "@/lib/access/admin-auth";
 import { z } from "zod";
 import { RingSchema } from "@/lib/content/rings";
+import { assignAgentRing } from "@/lib/fleet/ring-assignment";
+import { invalidRequest } from "@/lib/http/handler";
 
 const RingAssignmentSchema = z.object({
   ring: RingSchema,
@@ -24,66 +26,20 @@ export async function POST(
     const authed = await requireTenantAdmin(req);
     if ("response" in authed) return authed.response;
     const { tenantId, userId } = authed;
-    const { agentId } = params;
 
-    // Parse request body
-    const body = await req.json();
-    const validation = RingAssignmentSchema.safeParse(body);
+    const validation = RingAssignmentSchema.safeParse(await req.json());
+    if (!validation.success) return invalidRequest(validation.error);
 
-    if (!validation.success) {
-      return NextResponse.json(
-        { error: "Invalid request", details: validation.error.errors },
-        { status: 400 }
-      );
+    const assigned = await assignAgentRing(prisma, {
+      tenantId,
+      userId,
+      agentId: params.agentId,
+      ring: validation.data.ring,
+    });
+    if (assigned.outcome === "notFound") {
+      return NextResponse.json({ error: "Agent not found" }, { status: 404 });
     }
-
-    const { ring } = validation.data;
-
-    // Find agent (tenant-scoped)
-    const agent = await prisma.agent.findFirst({
-      where: {
-        id: agentId,
-        tenantId,
-      },
-    });
-
-    if (!agent) {
-      return NextResponse.json(
-        { error: "Agent not found" },
-        { status: 404 }
-      );
-    }
-
-    const previousRing = agent.ring;
-
-    // Update agent ring
-    const updatedAgent = await prisma.agent.update({
-      where: { id: agentId },
-      data: { ring },
-    });
-
-    // Create audit log
-    await prisma.auditLog.create({
-      data: {
-        tenantId,
-        userId,
-        action: "agent.ring.assignment",
-        resource: `agents/${agentId}`,
-        details: {
-          agentId,
-          enrollmentId: agent.enrollmentId,
-          hostname: agent.hostname,
-          previousRing,
-          newRing: ring,
-        },
-      },
-    });
-
-    return NextResponse.json({
-      status: "ok",
-      agent: updatedAgent,
-      previousRing,
-    });
+    return NextResponse.json({ status: "ok", agent: assigned.agent, previousRing: assigned.previousRing });
   } catch (error) {
     console.error("Ring assignment error:", error);
     return NextResponse.json(

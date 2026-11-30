@@ -14,6 +14,11 @@ export type AuditAction =
   | "enrollment.create"
   | "notify.channel.create"
   | "notify.channel.delete"
+  | "notify.channel.disable"
+  | "notify.channel.enable"
+  | "notify.channel.resend_failed"
+  | "notify.channel.rotate_secret"
+  | "notify.channel.update"
   | "release.create"
   | "tenant.create";
 
