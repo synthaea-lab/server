@@ -1,4 +1,6 @@
-import type { PrismaClient } from "@prisma/client";
+import { and, desc, eq, inArray } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { cases, detections } from "@/lib/db/schema";
 import type { FleetAgent } from "@/lib/fleet/fleet";
 import { TACTICS, tacticOf, type TacticId } from "@/lib/attack/tactics";
 import { UNSETTLED_CASE_STATUSES } from "@/lib/cases/unsettled";
@@ -58,13 +60,20 @@ export function foldPosture(agents: FleetAgent[], detections: OpenDetection[]): 
   return [...attacked, ...hosts.filter((h) => h.threat === null)];
 }
 
-export async function loadFleetPosture(db: Pick<PrismaClient, "detection">, tenantId: string, agents: FleetAgent[]): Promise<FleetPosture> {
-  const detections = await db.detection.findMany({
-    where: { tenantId, case: { status: { in: [...UNSETTLED_CASE_STATUSES] } } },
-    orderBy: { timestamp: "desc" },
-    take: POSTURE_DETECTIONS_READ + 1,
-    select: { agentId: true, caseId: true, technique: true, severity: true, timestamp: true },
-  });
-  const hosts = foldPosture(agents, detections.slice(0, POSTURE_DETECTIONS_READ));
-  return { hosts, underAttack: hosts.filter((h) => h.threat !== null), truncated: detections.length > POSTURE_DETECTIONS_READ };
+export async function loadFleetPosture(db: Executor, tenantId: string, agents: FleetAgent[]): Promise<FleetPosture> {
+  const openDetections = await db
+    .select({
+      agentId: detections.agentId,
+      caseId: detections.caseId,
+      technique: detections.technique,
+      severity: detections.severity,
+      timestamp: detections.timestamp,
+    })
+    .from(detections)
+    .innerJoin(cases, eq(cases.id, detections.caseId))
+    .where(and(eq(detections.tenantId, tenantId), inArray(cases.status, [...UNSETTLED_CASE_STATUSES])))
+    .orderBy(desc(detections.timestamp))
+    .limit(POSTURE_DETECTIONS_READ + 1);
+  const hosts = foldPosture(agents, openDetections.slice(0, POSTURE_DETECTIONS_READ));
+  return { hosts, underAttack: hosts.filter((h) => h.threat !== null), truncated: openDetections.length > POSTURE_DETECTIONS_READ };
 }

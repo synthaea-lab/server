@@ -1,20 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
 
-// Any read of the database records the model it touched: a route that answers 401 must not
+// Any read of either database client records what it touched: a route that answers 401 must not
 // have touched one, and a route that reached its own `catch` would answer 500 instead.
 const touched = vi.hoisted(() => [] as string[]);
-vi.mock("@/lib/prisma", () => ({
-  prisma: new Proxy(
-    {},
-    {
-      get(_target, model: string) {
-        touched.push(model);
-        throw new Error(`database touched: ${model}`);
-      },
-    }
-  ),
-}));
+vi.mock("@/lib/prisma", async () => ({ prisma: (await import("../helpers/untouchable")).untouchableClient(touched) }));
+vi.mock("@/lib/db", async () => ({ db: (await import("../helpers/untouchable")).untouchableClient(touched) }));
 
 import { GET as listCases } from "@/app/api/cases/route";
 import { GET as getCase } from "@/app/api/cases/[id]/route";

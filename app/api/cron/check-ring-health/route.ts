@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { analystMarkedFalsePositive } from "@/lib/cases/detection-verdict";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
-import { CANARY_RINGS } from "@/lib/content/rings";
+import { db } from "@/lib/db";
+import { cases, contentReleases, tenants } from "@/lib/db/schema";
+import { CANARY_RINGS, type Ring } from "@/lib/content/rings";
+import { haltIfStillActive, newestRelease } from "@/lib/content/release-store";
+import { loadRingActivity } from "@/lib/fleet/ring-health";
 import { recordAudit } from "@/lib/audit";
 import {
   MAX_DETECTION_RATE_DROP,
@@ -13,8 +15,6 @@ import {
   perAgentRate,
   type RingMetrics,
 } from "@/lib/content/ring-regression";
-
-const SILENCE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
  * GET /api/cron/check-ring-health
@@ -44,11 +44,9 @@ export async function GET(req: NextRequest) {
     let checked = 0;
 
     // Get all tenants
-    const tenants = await prisma.tenant.findMany({
-      select: { id: true, name: true },
-    });
+    const tenantRows = await db.select({ id: tenants.id, name: tenants.name }).from(tenants);
 
-    for (const tenant of tenants) {
+    for (const tenant of tenantRows) {
       // Calculate prod ring baseline metrics
       const prodMetrics = await calculateRingMetrics(tenant.id, "prod");
 
@@ -83,71 +81,19 @@ export async function GET(req: NextRequest) {
 }
 
 /**
- * Calculate health metrics for a ring
+ * A ring's metrics over the check's window: `loadRingActivity`'s counts, with the silent share
+ * unrounded (the halt criterion is judged on the exact share).
  */
-async function calculateRingMetrics(tenantId: string, ring: string): Promise<RingMetrics> {
-  // Count agents in ring
-  const totalAgents = await prisma.agent.count({
-    where: { tenantId, ring },
-  });
-
-  if (totalAgents === 0) {
-    return {
-      totalAgents: 0,
-      healthyAgents: 0,
-      silentAgents: 0,
-      silentRate: 0,
-      detectionCount: 0,
-      falsePositiveCount: 0,
-    };
-  }
-
-  // Count healthy agents (heartbeat within last 5 minutes)
-  const healthyThreshold = new Date(Date.now() - SILENCE_THRESHOLD_MS);
-  const healthyAgents = await prisma.agent.count({
-    where: {
-      tenantId,
-      ring,
-      lastSeen: { gte: healthyThreshold },
-    },
-  });
-
+async function calculateRingMetrics(tenantId: string, ring: Ring): Promise<RingMetrics> {
+  const { totalAgents, healthyAgents, recentDetections, falsePositives } = await loadRingActivity(db, tenantId, ring, new Date());
   const silentAgents = totalAgents - healthyAgents;
-  const silentRate = totalAgents > 0 ? silentAgents / totalAgents : 0;
-
-  // Get agents in this ring
-  const agents = await prisma.agent.findMany({
-    where: { tenantId, ring },
-    select: { id: true },
-  });
-  const agentIds = agents.map((a) => a.id);
-
-  // Count recent detections (last 24 hours)
-  const recentThreshold = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const detectionCount = await prisma.detection.count({
-    where: {
-      tenantId,
-      agentId: { in: agentIds },
-      timestamp: { gte: recentThreshold },
-    },
-  });
-
-  const falsePositiveCount = await prisma.detection.count({
-    where: {
-      tenantId,
-      agentId: { in: agentIds },
-      timestamp: { gte: recentThreshold },
-      ...analystMarkedFalsePositive,
-    },
-  });
-
   return {
     totalAgents,
     healthyAgents,
     silentAgents,
-    silentRate,
-    detectionCount,
-    falsePositiveCount,
+    silentRate: totalAgents > 0 ? silentAgents / totalAgents : 0,
+    detectionCount: recentDetections,
+    falsePositiveCount: falsePositives,
   };
 }
 
@@ -189,23 +135,17 @@ async function haltActiveRelease(
   metrics: RingComparison,
   reason: string
 ): Promise<boolean> {
-  const release = await prisma.contentRelease.findFirst({
-    where: { tenantId: tenant.id, ring, status: "active" },
-    orderBy: { releaseVersion: "desc" },
-  });
+  const release = await newestRelease(db, contentReleases, { tenantId: tenant.id, ring, statuses: ["active"] });
   if (!release) return false;
 
-  const halted = await prisma.$transaction(async (tx) => {
-    const { count } = await tx.contentRelease.updateMany({ where: { id: release.id, status: "active" }, data: { status: "halted" } });
-    if (count === 0) return false;
-    await tx.case.create({
-      data: {
-        tenantId: tenant.id,
-        title: `Auto-halt: ${ring} deployment regression`,
-        description: haltCaseDescription(release.releaseVersion, ring, metrics, reason),
-        severity: "high",
-        status: "open",
-      },
+  const halted = await db.transaction(async (tx) => {
+    if (!(await haltIfStillActive(tx, release.id))) return false;
+    await tx.insert(cases).values({
+      tenantId: tenant.id,
+      title: `Auto-halt: ${ring} deployment regression`,
+      description: haltCaseDescription(release.releaseVersion, ring, metrics, reason),
+      severity: "high",
+      status: "open",
     });
     await recordAudit(tx, {
       tenantId: tenant.id,

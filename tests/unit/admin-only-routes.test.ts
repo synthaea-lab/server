@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-// Route logic runs against a mocked Prisma client, so these need no database.
+// The routes run against stand-ins: a mocked Prisma client for membership (lib/access has not moved
+// yet), the ring assignment and the corpus finalize. No database.
 const db = vi.hoisted(() => {
   const client = {
-    agent: { findFirst: vi.fn(), update: vi.fn() },
     auditLog: { create: vi.fn() },
     member: { findFirst: vi.fn() },
   };
@@ -12,6 +12,8 @@ const db = vi.hoisted(() => {
   return { ...client, $transaction: async <T>(fn: (tx: typeof client) => Promise<T>) => fn(client) };
 });
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const ringAssignment = vi.hoisted(() => ({ assignAgentRing: vi.fn() }));
+vi.mock("@/lib/fleet/ring-assignment", () => ringAssignment);
 
 // The corpus finalize runs on Drizzle: the route is tested against `finalizeCorpus`, whose claim,
 // export, audit and reopen are in tests/integration/corpus-routes.test.ts.
@@ -39,8 +41,7 @@ const exported = { sampleCount: 0, exportUrl: "/storage/corpus/t1/corpus-v1.json
 
 beforeEach(() => {
   vi.clearAllMocks();
-  db.agent.findFirst.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "canary_0", enrollmentId: "e1", hostname: "h1" });
-  db.agent.update.mockImplementation(async ({ where, data }) => ({ id: where.id, ...data }));
+  ringAssignment.assignAgentRing.mockResolvedValue({ outcome: "assigned", agent: { id: "a1", ring: "prod" }, previousRing: "canary_0" });
   corpus.finalizeCorpus.mockResolvedValue({ outcome: "finalized", exported });
   db.auditLog.create.mockResolvedValue({});
   db.member.findFirst.mockResolvedValue({ role: "owner" });
@@ -51,8 +52,7 @@ describe("agents/[agentId]/ring and corpus/finalize require the admin role (#837
     db.member.findFirst.mockResolvedValue({ role: "member" });
 
     expect((await assignRing(ringReq(), ringParams)).status).toBe(403);
-    expect(db.agent.findFirst).not.toHaveBeenCalled();
-    expect(db.agent.update).not.toHaveBeenCalled();
+    expect(ringAssignment.assignAgentRing).not.toHaveBeenCalled();
 
     expect((await finalizeCorpus(finalizeReq())).status).toBe(403);
     expect(corpus.finalizeCorpus).not.toHaveBeenCalled();
@@ -71,14 +71,16 @@ describe("agents/[agentId]/ring and corpus/finalize require the admin role (#837
     expect((await finalizeCorpus(finalizeReq())).status).toBe(403);
   });
 
-  it("moves the agent for an admin and audits it under the caller's id", async () => {
+  it("moves the agent for an admin, as the caller", async () => {
     db.member.findFirst.mockResolvedValue({ role: "admin" });
     const res = await assignRing(ringReq(), ringParams);
     expect(res.status).toBe(200);
-    expect(db.agent.update).toHaveBeenCalledWith({ where: { id: "a1" }, data: { ring: "prod" } });
-    expect(db.auditLog.create).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ tenantId: "t1", userId: "u1" }) })
-    );
+    expect(ringAssignment.assignAgentRing).toHaveBeenCalledWith(expect.anything(), {
+      tenantId: "t1",
+      userId: "u1",
+      agentId: "a1",
+      ring: "prod",
+    });
   });
 
   it("finalizes the corpus for an owner under the caller's tenant and id, which its audit row names", async () => {

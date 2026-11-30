@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { loadRings } from "@/lib/content/rings";
 import { NoOrganization } from "@/components/NoOrganization";
@@ -13,7 +13,7 @@ export const metadata: Metadata = { title: "Content" };
 export default async function ContentPage() {
   const caller = await requireConsoleTenant({ withRole: true });
   if ("noOrganization" in caller) return <NoOrganization />;
-  const { rings, truncated } = await loadRings(prisma, caller.tenantId);
+  const { rings, truncated } = await loadRings(db, caller.tenantId);
   return (
     <div>
       <PageHeader

@@ -1,4 +1,9 @@
-import type { Prisma } from "@prisma/client";
+import { eq, inArray, or } from "drizzle-orm";
+import { QueryBuilder } from "drizzle-orm/pg-core";
+import { cases, detections, fleetCases } from "@/lib/db/schema";
+
+/** Builds the subqueries the condition embeds; they run as part of the statement it is put in. */
+const subquery = new QueryBuilder();
 
 /**
  * The detections an analyst judged false positives (#78). A `Detection` carries no verdict of its
@@ -11,7 +16,10 @@ import type { Prisma } from "@prisma/client";
  *
  * Nothing writes a case status yet (#12), so today this matches no detection. A fleet case's
  * verdict also covers the detections joined to it after the verdict (#86).
+ *
+ * A condition on `detections`, for a query builder statement's `where`.
  */
-export const analystMarkedFalsePositive: Prisma.DetectionWhereInput = {
-  OR: [{ case: { status: "false_positive" } }, { fleetCase: { status: "false_positive" } }],
-};
+export const analystMarkedFalsePositive = or(
+  inArray(detections.caseId, subquery.select({ id: cases.id }).from(cases).where(eq(cases.status, "false_positive"))),
+  inArray(detections.fleetCaseId, subquery.select({ id: fleetCases.id }).from(fleetCases).where(eq(fleetCases.status, "false_positive")))
+);

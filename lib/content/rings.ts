@@ -1,5 +1,7 @@
-import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
+import type { Executor } from "@/lib/db";
+import { contentReleases } from "@/lib/db/schema";
+import { newestRelease } from "@/lib/content/release-store";
 import { FLEET_PAGE_SIZE, loadFleet, type FleetAgent } from "@/lib/fleet/fleet";
 import type { FleetStatus } from "@/lib/fleet/health";
 import { countByStatus } from "@/lib/fleet/view";
@@ -51,34 +53,16 @@ function rolloutState(status: string | undefined): RolloutState {
  * agents in it. Agent counts come from the dashboard's page of agents, so a tenant
  * with more than [`FLEET_PAGE_SIZE`] agents gets `truncated: true`.
  */
-export async function loadRings(
-  db: Pick<PrismaClient, "agent" | "contentRelease">,
-  tenantId: string,
-  now: Date = new Date()
-): Promise<{ rings: RingStatus[]; truncated: boolean }> {
+export async function loadRings(db: Executor, tenantId: string, now: Date = new Date()): Promise<{ rings: RingStatus[]; truncated: boolean }> {
   const fleet = await loadFleet(db, tenantId, now);
   const rings: RingStatus[] = [];
   for (const ring of RINGS) {
-    const latest = await db.contentRelease.findFirst({
-      where: { tenantId, ring },
-      orderBy: { releaseVersion: "desc" },
-    });
-    const served =
-      latest?.status === "halted"
-        ? null
-        : await db.contentRelease.findFirst({
-            where: { tenantId, ring, status: "active" },
-            orderBy: { releaseVersion: "desc" },
-          });
+    const latest = await newestRelease(db, contentReleases, { tenantId, ring });
+    const served = latest?.status === "halted" ? undefined : await newestRelease(db, contentReleases, { tenantId, ring, statuses: ["active"] });
     // The rollback route rolls back the newest active or halted release to an earlier one of any
     // status; when the newest release is that one, an earlier row is all it needs.
     const rollable = latest?.status === "active" || latest?.status === "halted";
-    const earlier = rollable
-      ? await db.contentRelease.findFirst({
-          where: { tenantId, ring, releaseVersion: { lt: latest.releaseVersion } },
-          select: { releaseVersion: true },
-        })
-      : null;
+    const earlier = rollable ? await newestRelease(db, contentReleases, { tenantId, ring, below: latest.releaseVersion }) : undefined;
     const inRing = fleet.filter((a) => a.ring === ring);
     rings.push({
       ring,
@@ -86,7 +70,7 @@ export async function loadRings(
       latestVersion: latest?.releaseVersion ?? null,
       latestReleasedAt: latest?.releasedAt.toISOString() ?? null,
       servedVersion: served?.releaseVersion ?? null,
-      hasEarlierRelease: earlier !== null,
+      hasEarlierRelease: earlier !== undefined,
       agents: inRing.length,
       byStatus: countByStatus(inRing),
     });

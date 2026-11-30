@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { RINGS, isRing } from "@/lib/content/rings";
 import { latestContentRelease, loadRingActivity, ringHealthSummary } from "@/lib/fleet/ring-health";
@@ -38,8 +38,8 @@ export async function GET(
       );
     }
 
-    const activity = await loadRingActivity(prisma, tenantId, ring, new Date());
-    const contentRelease = await latestContentRelease(prisma, tenantId, ring);
+    const activity = await loadRingActivity(db, tenantId, ring, new Date());
+    const contentRelease = await latestContentRelease(db, tenantId, ring);
     const { silentAgents, silentRate, healthStatus } = ringHealthSummary(activity);
     return NextResponse.json({
       ring,

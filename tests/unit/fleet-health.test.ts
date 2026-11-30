@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { MAX_STORABLE_COUNTER, beaconTime, parseHeartbeatBody } from "@/lib/ingest/health-beacon";
-import { loadFleet } from "@/lib/fleet/fleet";
 import {
   LOSS_WINDOW_MS,
   SILENCE_THRESHOLD_MS,
@@ -402,60 +401,5 @@ describe("etwSheddingSummary", () => {
     ).toBe(
       "1 quarantine marks lost, 29 command lines lost, 40 pid-cache evictions, 28 command lines from the creation record, 30 creation records shed"
     );
-  });
-});
-
-describe("loadFleet and the IOC counters", () => {
-  const row = (health: Record<string, unknown> | null) => ({
-    id: "a1",
-    hostname: "h1",
-    ring: "canary_0",
-    version: "1.0.0",
-    lastSeen: new Date("2026-10-28T10:00:00Z"),
-    health,
-  });
-  const stored = (over: Record<string, unknown> = {}) => ({
-    beaconAt: new Date("2026-10-28T10:00:00Z"),
-    agentVersion: "1.0.0",
-    spoolBytes: BigInt(0),
-    spoolDropped: BigInt(0),
-    enrichDropped: BigInt(0),
-    lossObservedAt: null,
-    rarityApplied: BigInt(0),
-    rarityWithheld: BigInt(0),
-    rarityUnapplied: BigInt(0),
-    watchdogRestarts: BigInt(0),
-    tamperEvents: BigInt(0),
-    parentImageEvictedLive: BigInt(0),
-    parentImageEvictedDead: BigInt(0),
-    iocIndicators: BigInt(0),
-    iocFindings: BigInt(0),
-    iocCooledDown: BigInt(0),
-    alertsDropped: BigInt(0),
-    etwPidCacheEvicted: BigInt(0),
-    etwSiloEvicted: BigInt(0),
-    etwMarksDropped: BigInt(0),
-    etwQuarantineUnremembered: BigInt(0),
-    ringDropped: BigInt(0),
-    execRingDropped: BigInt(0),
-    reorderLate: BigInt(0),
-    reorderForced: BigInt(0),
-    etwCmdlinesFromCreation: BigInt(0),
-    etwCmdlinesLost: BigInt(0),
-    etwCreationCmdlinesShed: BigInt(0),
-    sensors: [],
-    ...over,
-  });
-  const load = (rows: unknown[]) =>
-    loadFleet({ agent: { findMany: async () => rows } } as never, "t1", new Date("2026-10-28T10:00:30Z"));
-
-  it("carries the three counters from the stored beacon as numbers", async () => {
-    const [agent] = await load([row(stored({ iocIndicators: BigInt(12000), iocFindings: BigInt(4), iocCooledDown: BigInt(31) }))]);
-    expect(agent.health).toMatchObject({ iocIndicators: 12000, iocFindings: 4, iocCooledDown: 31 });
-  });
-
-  it("leaves an agent with no beacon without health", async () => {
-    const [agent] = await load([row(null)]);
-    expect(agent.health).toBeNull();
   });
 });
