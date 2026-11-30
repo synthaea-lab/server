@@ -212,6 +212,18 @@ describe("an allowlisted private host is still never the server's own loopback, 
     const err = await resolvePublicTarget("https://soar.corp.example/", opts(["10.1.1.1", "127.0.0.1"])).catch((e) => e);
     expect(err).toBeInstanceOf(NotifyBlockedError);
   });
+  // Found in the refactor of 30 November: the compatible form escaped the metadata check and the
+  // translated form the never-allowed one.
+  it("looks through every IPv6 form that carries an IPv4, for the metadata and never-allowed addresses alike", () => {
+    for (const a of ["::168.63.129.16", "::100.100.100.200", "::ffff:0:168.63.129.16", "::ffff:168.63.129.16", "64:ff9b::a83f:8110"]) {
+      expect(isPrivateAddress(a), a).toBe(true);
+      expect(isNeverAllowed(a), a).toBe(true);
+    }
+    for (const a of ["::ffff:0:127.0.0.1", "::ffff:0:169.254.169.254", "::127.0.0.1", "::ffff:127.0.0.1", "::169.254.169.254"]) {
+      expect(isNeverAllowed(a), a).toBe(true);
+    }
+    expect(isNeverAllowed("::ffff:0:10.0.0.1")).toBe(false); // a private address an allowlist may open
+  });
   it("isNeverAllowed on its own", () => {
     expect(isNeverAllowed("10.0.0.1")).toBe(false);
     expect(isNeverAllowed("8.8.8.8")).toBe(false);

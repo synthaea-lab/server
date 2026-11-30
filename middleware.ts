@@ -7,13 +7,14 @@ import { buildIdentityHeaders, stripIdentityHeaders } from "@/lib/access/tenant"
  * headers are dropped on them too, not just on protected routes. Each entry is one way a path
  * matches; the comment says why the route has no browser session.
  */
+// Each prefix ends with `/`: a bare `/api/auth` also matched `/api/authz`, so a future session
+// route with such a name would have skipped the login check.
 const PUBLIC_PATH_PREFIXES = [
-  "/api/ingest",
+  "/api/ingest/",
   // The agent's versioned ingest paths (`transport::DEFAULT_INGEST_ENDPOINT`,
   // `DEFAULT_HEARTBEAT_ENDPOINT`); same model as /api/ingest.
   "/api/v1/ingest/",
-  "/api/auth",
-  "/api/health",
+  "/api/auth/",
   // Scheduled jobs: the caller is a scheduler with no browser session. Each
   // handler authenticates itself with `verifyCronRequest` (CRON_SECRET, fails
   // closed when unset); without this the middleware redirected every cron call
@@ -38,6 +39,7 @@ const PUBLIC_EXACT_PATHS: ReadonlySet<string> = new Set([
   // credential, checked by the handlers (`authenticateAgent`); no browser session exists.
   "/api/snapshot/manifest",
   "/api/snapshot/artifact",
+  "/api/health",
   "/login",
   "/",
 ]);
