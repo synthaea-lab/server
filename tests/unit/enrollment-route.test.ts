@@ -2,11 +2,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 // Route logic runs against a mocked Prisma client, so these need no database.
-const db = vi.hoisted(() => ({
-  agent: { findUnique: vi.fn(), create: vi.fn() },
-  auditLog: { create: vi.fn() },
-  member: { findFirst: vi.fn() },
-}));
+// `$transaction` runs its callback on the same mock, as the client runs it on a transaction.
+const db = vi.hoisted(() => {
+  const client = {
+    agent: { findUnique: vi.fn(), create: vi.fn() },
+    auditLog: { create: vi.fn() },
+    member: { findFirst: vi.fn() },
+    $transaction: vi.fn(),
+  };
+  client.$transaction.mockImplementation((work: (tx: typeof client) => unknown) => work(client));
+  return client;
+});
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
 import { POST as enroll } from "@/app/api/enrollment/route";
@@ -21,6 +27,7 @@ function enrollReq(body: unknown = { enrollmentId: "e1", hostname: "h1", version
 
 beforeEach(() => {
   vi.clearAllMocks();
+  db.$transaction.mockImplementation((work: (tx: typeof db) => unknown) => work(db));
   db.member.findFirst.mockResolvedValue({ role: "admin" });
   db.agent.findUnique.mockResolvedValue(null);
   db.agent.create.mockImplementation(async ({ data }) => ({ id: "a-new", ring: "canary_0", ...data }));
