@@ -9,12 +9,10 @@ import {
 } from "../helpers/db";
 import { GROUPING_BATCH_SIZE } from "@/lib/cases/grouping";
 import { GET } from "@/app/api/cron/group-detections/route";
-// The route imports its own `prisma` singleton from "@/lib/prisma" — a
-// different PrismaClient instance than the one `../helpers/db` constructs
-// for test setup/assertions (review, Jihair54: spying on the wrong instance
-// meant the mock below was never actually hit). Aliased so it's obvious at
-// each call site which one a given line means.
-import { prisma as routePrisma } from "@/lib/prisma";
+// The route runs on Drizzle's `db`, not on the Prisma client `../helpers/db` constructs for test
+// setup and assertions (review, Jihair54: spying on the wrong client meant the mock below was
+// never actually hit).
+import { db } from "@/lib/db";
 
 function cronRequest() {
   return new NextRequest("http://localhost/api/cron/group-detections", {
@@ -437,13 +435,8 @@ describe("GET /api/cron/group-detections", () => {
     await createTestDetection(tenantA.id, agentA.id, { technique: "T1059.001" });
     await createTestDetection(tenantB.id, agentB.id, { technique: "T1059.001" });
 
-    const realTransaction = routePrisma.$transaction.bind(routePrisma);
-    vi.spyOn(routePrisma, "$transaction")
-      .mockImplementationOnce(() => {
-        throw new Error("simulated transaction failure (e.g. a real timeout)");
-      })
-      // Every call after the first (one-time) override goes through untouched.
-      .mockImplementation(realTransaction as typeof routePrisma.$transaction);
+    // Only the first transaction fails; every later one goes through untouched.
+    vi.spyOn(db, "transaction").mockRejectedValueOnce(new Error("simulated transaction failure (e.g. a real timeout)"));
 
     const res = await GET(cronRequest());
     const body = await res.json();
@@ -476,9 +469,7 @@ describe("GET /api/cron/group-detections", () => {
     const agent = await createTestAgent(tenant.id);
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001" });
 
-    vi.spyOn(routePrisma, "$transaction").mockImplementation(() => {
-      throw new Error("simulated total outage (e.g. the lock-cast bug)");
-    });
+    vi.spyOn(db, "transaction").mockRejectedValue(new Error("simulated total outage (e.g. the lock-cast bug)"));
 
     const res = await GET(cronRequest());
     const body = await res.json();

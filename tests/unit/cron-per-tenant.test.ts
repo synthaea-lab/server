@@ -1,51 +1,55 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Prisma, PrismaClient } from "@prisma/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Db, Tx } from "@/lib/db";
+import { limitTransactionTime, tryTransactionLock } from "@/lib/db/locks";
 import { perTenantResponse, runPerTenant, type PerTenantSummary } from "@/lib/cron/per-tenant";
+
+vi.mock("@/lib/db/locks", () => ({ tryTransactionLock: vi.fn(), limitTransactionTime: vi.fn() }));
 
 /** A fake db: `locked[tenantId] === false` means another invocation holds that tenant's lock. */
 function fakeDb(tenantIds: string[], locked: Record<string, boolean> = {}) {
-  const lockCalls: unknown[][] = [];
-  const timeouts: unknown[] = [];
+  const transactions: Tx[] = [];
+  vi.mocked(tryTransactionLock).mockImplementation(async (_tx, _key, tenantId) => locked[tenantId] ?? true);
   const db = {
-    tenant: { findMany: vi.fn(async () => tenantIds.map((id) => ({ id }))) },
-    $transaction: vi.fn(async (fn: (tx: Prisma.TransactionClient) => Promise<unknown>, opts?: { timeout?: number }) => {
-      timeouts.push(opts?.timeout);
-      const tx = {
-        $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
-          lockCalls.push([strings.join("?"), ...values]);
-          return [{ locked: locked[values[1] as string] ?? true }];
-        },
-      };
-      return fn(tx as unknown as Prisma.TransactionClient);
+    select: () => ({ from: async () => tenantIds.map((id) => ({ id })) }),
+    transaction: vi.fn(async (work: (tx: Tx) => Promise<unknown>) => {
+      const tx = { id: transactions.length } as unknown as Tx;
+      transactions.push(tx);
+      return work(tx);
     }),
   };
-  return { db: db as unknown as Pick<PrismaClient, "tenant" | "$transaction">, lockCalls, timeouts };
+  return { db: db as unknown as Db, transactions };
 }
 
-afterEach(() => vi.restoreAllMocks());
+beforeEach(() => {
+  vi.mocked(limitTransactionTime).mockResolvedValue();
+});
+afterEach(() => vi.resetAllMocks());
 
 describe("runPerTenant", () => {
-  it("runs the work once per tenant under its own lock and transaction timeout", async () => {
-    const { db, lockCalls, timeouts } = fakeDb(["t1", "t2"]);
+  it("runs the work once per tenant under its own lock and transaction time limit", async () => {
+    const { db, transactions } = fakeDb(["t1", "t2"]);
     const summary = await runPerTenant(db, { lockKey: 42, label: "Test" }, async (_tx, id) => `done:${id}`);
 
     expect(summary).toEqual({ checked: 2, skipped: 0, failed: 0, results: ["done:t1", "done:t2"] });
-    expect(timeouts).toEqual([30_000, 30_000]);
-    expect(lockCalls).toHaveLength(2);
-    expect(lockCalls[0][0]).toContain("pg_try_advisory_xact_lock(?::int, hashtext(?))");
-    expect(lockCalls[0].slice(1)).toEqual([42, "t1"]);
-    expect(lockCalls[1].slice(1)).toEqual([42, "t2"]);
+    expect(vi.mocked(limitTransactionTime).mock.calls).toEqual([
+      [transactions[0], 30_000],
+      [transactions[1], 30_000],
+    ]);
+    expect(vi.mocked(tryTransactionLock).mock.calls).toEqual([
+      [transactions[0], 42, "t1"],
+      [transactions[1], 42, "t2"],
+    ]);
   });
 
-  it("passes a custom timeout through", async () => {
-    const { db, timeouts } = fakeDb(["t1"]);
+  it("passes a custom time limit through", async () => {
+    const { db } = fakeDb(["t1"]);
     await runPerTenant(db, { lockKey: 1, timeoutMs: 5_000, label: "Test" }, async () => 0);
-    expect(timeouts).toEqual([5_000]);
+    expect(vi.mocked(limitTransactionTime).mock.calls.map(([, ms]) => ms)).toEqual([5_000]);
   });
 
   it("counts a tenant whose lock is held as skipped and does not run its work", async () => {
     const { db } = fakeDb(["t1", "t2"], { t1: false });
-    const work = vi.fn(async (_tx: Prisma.TransactionClient, id: string) => id);
+    const work = vi.fn(async (_tx: Tx, id: string) => id);
     const summary = await runPerTenant(db, { lockKey: 1, label: "Test" }, work);
 
     expect(summary).toEqual({ checked: 2, skipped: 1, failed: 0, results: ["t2"] });
@@ -67,7 +71,7 @@ describe("runPerTenant", () => {
   it("counts a transaction that throws synchronously as failed", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const { db } = fakeDb(["t1"]);
-    vi.mocked(db.$transaction).mockImplementationOnce(() => {
+    vi.mocked(db.transaction).mockImplementationOnce(() => {
       throw new Error("sync");
     });
     const summary = await runPerTenant(db, { lockKey: 1, label: "Test" }, async () => 1);

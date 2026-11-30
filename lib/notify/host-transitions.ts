@@ -2,7 +2,6 @@ import { and, arrayOverlaps, eq, inArray } from "drizzle-orm";
 import type { Db } from "@/lib/db";
 import { agentHealth, agents, notificationChannels, notificationStates } from "@/lib/db/schema";
 import { fleetStatus, sensorsOf, lostRecently, type FleetStatus, type SensorState } from "@/lib/fleet/health";
-import { prisma } from "@/lib/prisma";
 import type { NotificationChannel } from "./channels";
 import { enqueueForChannel, type JsonObject, type NotifyEvent } from "./outbox";
 import { consoleUrl } from "./urls";
@@ -153,10 +152,8 @@ function hostOf({ agent, health: beacon }: AgentWithHealth, now: Date): Host {
  */
 function silentCaseLinker(run: Run, tenantId: string, hosts: Host[]): (enrollmentId: string) => Promise<string | null> {
   const silentCases = once(() =>
-    // lib/cases has not moved to Drizzle yet: this read, outside any transaction, stays on Prisma
-    // until it does.
     findActiveSilentCases(
-      prisma,
+      run.db,
       tenantId,
       hosts.filter((h) => h.current === "silent").map((h) => h.agent.enrollmentId)
     )

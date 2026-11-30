@@ -3,7 +3,7 @@ import { outranks } from "@/lib/cases/severity";
 
 /**
  * The cross-host join of #62's first box, as pure decision logic over detections already read
- * (the Prisma calls are in `lib/cases/fleet-case-store.ts`, as `lib/cases/grouping.ts`
+ * (the database calls are in `lib/cases/fleet-case-store.ts`, as `lib/cases/grouping.ts`
  * does for #50).
  *
  * Two detections of different agents belong to one fleet case when they carry the same entity:

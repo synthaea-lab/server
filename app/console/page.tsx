@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { loadFleet } from "@/lib/fleet/fleet";
 import { loadFleetPosture, type FleetPosture, type HostPosture } from "@/lib/fleet/posture";
@@ -32,7 +33,7 @@ export default async function HomePage() {
   const agents = await loadFleet(prisma, caller.tenantId, now);
   const [posture, latest] = await Promise.all([
     loadFleetPosture(prisma, caller.tenantId, agents),
-    loadDetectionFeed(prisma, caller.tenantId, { severity: null, ungrouped: false, after: null }, LATEST_DETECTIONS),
+    loadDetectionFeed(db, caller.tenantId, { severity: null, ungrouped: false, after: null }, LATEST_DETECTIONS),
   ]);
 
   return (

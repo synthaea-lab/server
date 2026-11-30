@@ -1,6 +1,10 @@
-import type { PrismaClient } from "@prisma/client";
+import { and, count, desc, eq, inArray } from "drizzle-orm";
 import { describeEntity } from "@/lib/cases/fleet-case-view";
 import { CASE_VIEWS, type CaseView } from "@/lib/cases/case-views";
+import { countDetectionsHeld } from "@/lib/cases/detection-count";
+import { findFleetCasesWithEntities } from "@/lib/cases/fleet-case-load";
+import type { Executor } from "@/lib/db";
+import { agents, cases, detections, fleetCases } from "@/lib/db/schema";
 import { SEVERITY_ORDER } from "@/lib/ui/tone";
 
 /**
@@ -53,60 +57,84 @@ export function queueCounts(byStatus: { status: string; count: number }[]): Reco
   return counts;
 }
 
-type QueueDb = Pick<PrismaClient, "case" | "fleetCase" | "detection" | "agent">;
-
-export async function loadQueue(db: QueueDb, tenantId: string, view: CaseView): Promise<Queue> {
-  const where = { tenantId, ...(view.statuses && { status: { in: [...view.statuses] } }) };
-  const [cases, fleetCases, caseStatuses, fleetStatuses] = await Promise.all([
-    db.case.findMany({ where, orderBy: { createdAt: "desc" }, take: QUEUE_LIMIT + 1, include: { _count: { select: { detections: true } } } }),
-    db.fleetCase.findMany({
-      where,
-      orderBy: { createdAt: "desc" },
-      take: QUEUE_LIMIT + 1,
-      include: { entities: { select: { kind: true, key: true }, orderBy: [{ kind: "asc" }, { key: "asc" }] }, _count: { select: { detections: true } } },
-    }),
-    db.case.groupBy({ by: ["status"], where: { tenantId }, _count: { _all: true } }),
-    db.fleetCase.groupBy({ by: ["status"], where: { tenantId }, _count: { _all: true } }),
+export async function loadQueue(db: Executor, tenantId: string, view: CaseView): Promise<Queue> {
+  const [caseItems, fleetItems, caseStatuses, fleetStatuses] = await Promise.all([
+    loadCaseItems(db, tenantId, view),
+    loadFleetCaseItems(db, tenantId, view),
+    countByStatus(db, cases, tenantId),
+    countByStatus(db, fleetCases, tenantId),
   ]);
-  const hostOf = await caseHosts(db, tenantId, cases.map((c) => c.id));
-  const items: QueueItem[] = [
-    ...cases.map((c) => ({
-      kind: "case" as const,
-      id: c.id,
-      title: c.title,
-      severity: c.severity,
-      status: c.status,
-      createdAt: c.createdAt,
-      hosts: hostOf.get(c.id) ?? { count: 0, first: null },
-      detections: c._count.detections,
-    })),
-    ...fleetCases.map((f) => ({
-      kind: "fleet_case" as const,
-      id: f.id,
-      title: `Shared ${f.entities.map((e) => describeEntity(e).label).join(", ") || "entity"} on ${f.agentCount} hosts`,
-      severity: f.severity,
-      status: f.status,
-      createdAt: f.createdAt,
-      hosts: { count: f.agentCount, first: null },
-      detections: f._count.detections,
-    })),
-  ];
-  const counts = queueCounts([...caseStatuses, ...fleetStatuses].map((row) => ({ status: row.status, count: row._count._all })));
+  const items = [...caseItems, ...fleetItems];
   return {
     items: triageOrder(items).slice(0, QUEUE_LIMIT),
-    counts,
-    truncated: cases.length > QUEUE_LIMIT || fleetCases.length > QUEUE_LIMIT || items.length > QUEUE_LIMIT,
+    counts: queueCounts([...caseStatuses, ...fleetStatuses]),
+    truncated: caseItems.length > QUEUE_LIMIT || fleetItems.length > QUEUE_LIMIT || items.length > QUEUE_LIMIT,
   };
 }
 
-/** The host of each case, from its detections: a case is one host's grouping, so one host. */
-async function caseHosts(db: Pick<PrismaClient, "detection" | "agent">, tenantId: string, caseIds: string[]): Promise<Map<string, QueueItem["hosts"]>> {
-  const pairs = await db.detection.groupBy({ by: ["caseId", "agentId"], where: { tenantId, caseId: { in: caseIds } } });
-  const agents = await db.agent.findMany({
-    where: { tenantId, id: { in: Array.from(new Set(pairs.map((p) => p.agentId))) } },
-    select: { id: true, hostname: true },
+/** The view's statuses of `table`'s rows of the tenant; every status for a view that lists all. */
+function inView(table: typeof cases | typeof fleetCases, tenantId: string, view: CaseView) {
+  return and(eq(table.tenantId, tenantId), view.statuses ? inArray(table.status, [...view.statuses]) : undefined);
+}
+
+/** The view's host cases, newest first, one more than the queue lists so it can tell it was cut. */
+async function loadCaseItems(db: Executor, tenantId: string, view: CaseView): Promise<QueueItem[]> {
+  const rows = await db
+    .select()
+    .from(cases)
+    .where(inView(cases, tenantId, view))
+    .orderBy(desc(cases.createdAt))
+    .limit(QUEUE_LIMIT + 1);
+  const ids = rows.map((c) => c.id);
+  const [hostOf, detectionCount] = await Promise.all([caseHosts(db, tenantId, ids), countDetectionsHeld(db, detections.caseId, ids)]);
+  return rows.map((c) => ({
+    kind: "case" as const,
+    id: c.id,
+    title: c.title,
+    severity: c.severity,
+    status: c.status,
+    createdAt: c.createdAt,
+    hosts: hostOf.get(c.id) ?? { count: 0, first: null },
+    detections: detectionCount.get(c.id) ?? 0,
+  }));
+}
+
+/** The view's fleet cases, newest first, one more than the queue lists so it can tell it was cut. */
+async function loadFleetCaseItems(db: Executor, tenantId: string, view: CaseView): Promise<QueueItem[]> {
+  const rows = await findFleetCasesWithEntities(db, {
+    where: inView(fleetCases, tenantId, view),
+    orderBy: [desc(fleetCases.createdAt)],
+    limit: QUEUE_LIMIT + 1,
   });
-  const hostname = new Map(agents.map((a) => [a.id, a.hostname]));
+  const detectionCount = await countDetectionsHeld(db, detections.fleetCaseId, rows.map((f) => f.id));
+  return rows.map((f) => ({
+    kind: "fleet_case" as const,
+    id: f.id,
+    title: `Shared ${f.entities.map((e) => describeEntity(e).label).join(", ") || "entity"} on ${f.agentCount} hosts`,
+    severity: f.severity,
+    status: f.status,
+    createdAt: f.createdAt,
+    hosts: { count: f.agentCount, first: null },
+    detections: detectionCount.get(f.id) ?? 0,
+  }));
+}
+
+/** How many of the tenant's rows of `table` hold each status. */
+function countByStatus(db: Executor, table: typeof cases | typeof fleetCases, tenantId: string) {
+  return db.select({ status: table.status, count: count() }).from(table).where(eq(table.tenantId, tenantId)).groupBy(table.status);
+}
+
+/** The host of each case, from its detections: a case is one host's grouping, so one host. */
+async function caseHosts(db: Executor, tenantId: string, caseIds: string[]): Promise<Map<string, QueueItem["hosts"]>> {
+  const pairs = await db
+    .selectDistinct({ caseId: detections.caseId, agentId: detections.agentId })
+    .from(detections)
+    .where(and(eq(detections.tenantId, tenantId), inArray(detections.caseId, caseIds)));
+  const named = await db
+    .select({ id: agents.id, hostname: agents.hostname })
+    .from(agents)
+    .where(and(eq(agents.tenantId, tenantId), inArray(agents.id, Array.from(new Set(pairs.map((p) => p.agentId))))));
+  const hostname = new Map(named.map((a) => [a.id, a.hostname]));
   const hosts = new Map<string, QueueItem["hosts"]>();
   for (const { caseId, agentId } of pairs) {
     if (!caseId) continue;

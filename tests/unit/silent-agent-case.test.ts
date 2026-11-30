@@ -1,9 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { ACTIVE_CASE_STATUSES, CASE_STATUSES } from "@/lib/hunt/search";
 import {
   caseNamesAgent,
-  findActiveCasesNamingAgents,
-  findActiveSilentCases,
+  firstCaseOfEach,
   silentCaseDescription,
   silentCaseTitle,
 } from "@/lib/cases/silent-agent-case";
@@ -26,11 +25,6 @@ describe("silent-agent case text", () => {
   });
 });
 
-const fakeDb = <T>(rows: T[]) => {
-  const findMany = vi.fn(async () => rows);
-  return { db: { case: { findMany } } as never, findMany };
-};
-
 describe("which cases count as an existing silent-agent case", () => {
   // #83: the cron and the notifier searched `open` only, so a case an analyst had moved to
   // `investigating` stopped suppressing the next run and a new `high` case opened every minute.
@@ -42,57 +36,10 @@ describe("which cases count as an existing silent-agent case", () => {
     const active = new Set<string>(ACTIVE_CASE_STATUSES);
     expect(CASE_STATUSES.filter((st) => !active.has(st))).toEqual(closed);
   });
-
-  it("both lookups ask for the active statuses, so an investigating case suppresses", async () => {
-    const cases = [
-      { id: "c-inv", status: "investigating", title: "Agent Silent: web-01", description: d("enr-1") },
-      { id: "c-res", status: "resolved", title: "Agent Silent: web-02", description: d("enr-2") },
-    ];
-    // A db that applies the status filter the way Prisma would.
-    const findMany = vi.fn(async (args: { where: { status: { in: string[] } } }) =>
-      cases.filter((c) => args.where.status.in.includes(c.status))
-    );
-    const db = { case: { findMany } } as never;
-
-    const agents = [
-      { id: "a-1", enrollmentId: "enr-1" },
-      { id: "a-2", enrollmentId: "enr-2" },
-    ];
-    const named = await findActiveCasesNamingAgents(db, "t-1", agents);
-    expect(agents.filter((a) => named.some((c) => caseNamesAgent(c, a))).map((a) => a.id)).toEqual(["a-1"]);
-
-    const links = await findActiveSilentCases(db, "t-1", ["enr-1", "enr-2"]);
-    expect(Object.fromEntries(links)).toEqual({ "enr-1": { id: "c-inv" } });
-  });
 });
 
-describe("cron: findActiveCasesNamingAgents and caseNamesAgent", () => {
+describe("cron: caseNamesAgent", () => {
   const agent = { id: "a-1", enrollmentId: "enr-1" };
-
-  it("does not query when there is nothing to look up", async () => {
-    const { db, findMany } = fakeDb([]);
-    expect(await findActiveCasesNamingAgents(db, "t-1", [])).toEqual([]);
-    expect(findMany).not.toHaveBeenCalled();
-  });
-
-  it("asks once, with the cron's per-agent conditions joined by OR", async () => {
-    const { db, findMany } = fakeDb([]);
-    await findActiveCasesNamingAgents(db, "t-1", [agent, { id: "a-2", enrollmentId: "enr-2" }]);
-    expect(findMany).toHaveBeenCalledTimes(1);
-    expect(findMany).toHaveBeenCalledWith({
-      where: {
-        tenantId: "t-1",
-        status: { in: ["open", "investigating"] },
-        OR: [
-          { title: { contains: "a-1" } },
-          { description: { contains: "Enrollment ID: enr-1" } },
-          { title: { contains: "a-2" } },
-          { description: { contains: "Enrollment ID: enr-2" } },
-        ],
-      },
-      select: { id: true, title: true, description: true },
-    });
-  });
 
   it("matches a case whose title contains the agent id, whatever kind of case it is", () => {
     expect(caseNamesAgent({ id: "c", title: "Lateral movement from a-1", description: null }, agent)).toBe(true);
@@ -108,44 +55,21 @@ describe("cron: findActiveCasesNamingAgents and caseNamesAgent", () => {
   });
 });
 
-describe("notifier: findActiveSilentCases", () => {
-  it("does not query when there is nothing to look up", async () => {
-    const { db, findMany } = fakeDb([]);
-    expect((await findActiveSilentCases(db, "t-1", [])).size).toBe(0);
-    expect(findMany).not.toHaveBeenCalled();
-  });
-
-  it("asks once for every enrollment id, active `Agent Silent:` cases of the tenant only", async () => {
-    const { db, findMany } = fakeDb([]);
-    await findActiveSilentCases(db, "t-1", ["enr-1", "enr-2"]);
-    expect(findMany).toHaveBeenCalledTimes(1);
-    expect(findMany).toHaveBeenCalledWith({
-      where: {
-        tenantId: "t-1",
-        status: { in: ["open", "investigating"] },
-        title: { startsWith: "Agent Silent:" },
-        OR: [
-          { description: { contains: "Enrollment ID: enr-1" } },
-          { description: { contains: "Enrollment ID: enr-2" } },
-        ],
-      },
-      select: { id: true, description: true },
-    });
-  });
-
-  it("keys the cases by enrollment id, takes the first row returned, and skips ids with none", async () => {
-    const { db } = fakeDb([
-      { id: "c-first", description: d("enr-1") },
-      { id: "c-second", description: d("enr-1") },
-      { id: "c-none", description: null },
-    ]);
-    const found = await findActiveSilentCases(db, "t-1", ["enr-1", "enr-2"]);
+describe("notifier: firstCaseOfEach", () => {
+  it("keys the cases by enrollment id, takes the first row returned, and skips ids with none", () => {
+    const found = firstCaseOfEach(
+      [
+        { id: "c-first", description: d("enr-1") },
+        { id: "c-second", description: d("enr-1") },
+        { id: "c-none", description: null },
+      ],
+      ["enr-1", "enr-2"]
+    );
     expect(Object.fromEntries(found)).toEqual({ "enr-1": { id: "c-first" } });
   });
 
-  it("matches by substring, so enr-10's case is found for enr-1 (current behavior)", async () => {
-    const { db } = fakeDb([{ id: "c-10", description: d("enr-10") }]);
-    const found = await findActiveSilentCases(db, "t-1", ["enr-1"]);
+  it("matches by substring, so enr-10's case is found for enr-1 (current behavior)", () => {
+    const found = firstCaseOfEach([{ id: "c-10", description: d("enr-10") }], ["enr-1"]);
     expect(Object.fromEntries(found)).toEqual({ "enr-1": { id: "c-10" } });
   });
 });

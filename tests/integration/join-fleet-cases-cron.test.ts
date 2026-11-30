@@ -9,7 +9,6 @@ import {
 } from "../helpers/db";
 import { MAX_AGENTS_PER_ENTITY } from "@/lib/cases/fleet-case";
 import { GET } from "@/app/api/cron/join-fleet-cases/route";
-import { prisma as routePrisma } from "@/lib/prisma";
 import { recordObservations } from "@/lib/prevalence/prevalence";
 import { db } from "@/lib/db";
 
@@ -311,12 +310,8 @@ describe("GET /api/cron/join-fleet-cases", () => {
       await createTestDetection(t.id, b.id, { event: exec() });
     }
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const real = routePrisma.$transaction.bind(routePrisma);
-    let calls = 0;
-    vi.spyOn(routePrisma, "$transaction").mockImplementation(((fn: never, opts: never) => {
-      calls += 1;
-      return calls === 1 ? Promise.reject(new Error("boom")) : real(fn, opts);
-    }) as never);
+    // Only the first tenant's transaction fails; the other goes through untouched.
+    vi.spyOn(db, "transaction").mockRejectedValueOnce(new Error("boom"));
 
     const res = await GET(cronRequest());
     const body = await res.json();

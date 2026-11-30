@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { prisma } from "@/lib/prisma";
+import { and, eq, inArray } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { agents as agentsTable } from "@/lib/db/schema";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { loadCaseDetail, type CaseDetail } from "@/lib/cases/detail";
 import { caseEntities, type CaseEntities } from "@/lib/cases/case-entities";
@@ -30,11 +32,14 @@ export const metadata: Metadata = { title: "Case" };
 export default async function CaseDetailPage({ params }: { params: { id: string } }) {
   const caller = await requireConsoleTenant();
   if ("noOrganization" in caller) return <NoOrganization />;
-  const detail = await loadCaseDetail(prisma, caller.tenantId, params.id);
+  const detail = await loadCaseDetail(db, caller.tenantId, params.id);
   if (!detail) notFound();
 
   const entities = caseEntities(detail.detections);
-  const agents = await prisma.agent.findMany({ where: { tenantId: caller.tenantId, id: { in: entities.hostIds } }, select: { id: true, hostname: true } });
+  const agents = await db
+    .select({ id: agentsTable.id, hostname: agentsTable.hostname })
+    .from(agentsTable)
+    .where(and(eq(agentsTable.tenantId, caller.tenantId), inArray(agentsTable.id, entities.hostIds)));
   const hostname = new Map(agents.map((agent) => [agent.id, agent.hostname]));
 
   return (

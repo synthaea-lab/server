@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
+import { lt } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { agents as agentsTable, cases } from "@/lib/db/schema";
 import {
   caseNamesAgent,
   findActiveCasesNamingAgents,
@@ -20,12 +22,7 @@ export async function GET(req: NextRequest) {
     const threshold = new Date(Date.now() - SILENCE_THRESHOLD_MS);
 
     // Find silent agents
-    const silentAgents = await prisma.agent.findMany({
-      where: {
-        lastSeen: { lt: threshold },
-      },
-      include: { tenant: true },
-    });
+    const silentAgents = await db.select().from(agentsTable).where(lt(agentsTable.lastSeen, threshold));
 
     const byTenant = new Map<string, typeof silentAgents>();
     for (const agent of silentAgents) {
@@ -37,19 +34,19 @@ export async function GET(req: NextRequest) {
     // Open one case per silent agent that no active (open or investigating) case names yet. A case opened in this run
     // joins the list, so the agents after it are checked against it as well.
     for (const [tenantId, agents] of Array.from(byTenant.entries())) {
-      const active = await findActiveCasesNamingAgents(prisma, tenantId, agents);
+      const active = await findActiveCasesNamingAgents(db, tenantId, agents);
       for (const agent of agents) {
         if (active.some((c) => caseNamesAgent(c, agent))) continue;
-        const created = await prisma.case.create({
-          data: {
+        const [created] = await db
+          .insert(cases)
+          .values({
             tenantId,
             title: silentCaseTitle(agent),
             description: silentCaseDescription(agent),
             severity: "high",
             status: "open",
-          },
-          select: { id: true, title: true, description: true },
-        });
+          })
+          .returning({ id: cases.id, title: cases.title, description: cases.description });
         active.push(created);
         casesCreated++;
       }

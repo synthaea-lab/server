@@ -14,7 +14,9 @@
  * flows through the same allowlist without changing its shape.
  */
 
-import { prisma } from "@/lib/prisma";
+import { and, asc, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { cases } from "@/lib/db/schema";
 
 const CMDLINE_MAX_CHARS = 200;
 
@@ -56,9 +58,9 @@ export async function buildEvidenceGraph(
   tenantId: string,
   caseId: string
 ): Promise<EvidenceGraph | null> {
-  const case_ = await prisma.case.findFirst({
-    where: { id: caseId, tenantId },
-    include: { detections: { orderBy: { timestamp: "asc" } } },
+  const case_ = await db.query.cases.findFirst({
+    where: and(eq(cases.id, caseId), eq(cases.tenantId, tenantId)),
+    with: { detections: { orderBy: (detections) => [asc(detections.timestamp)] } },
   });
 
   if (!case_) {
@@ -75,7 +77,7 @@ export async function buildEvidenceGraph(
   };
 }
 
-/** Exported for unit testing the allowlist projection in isolation from Prisma. */
+/** Exported for unit testing the allowlist projection in isolation from the database. */
 export function projectEvidenceItem(detection: {
   id: string;
   timestamp: Date;

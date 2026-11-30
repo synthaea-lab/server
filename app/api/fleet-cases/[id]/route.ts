@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { loadFleetCase } from "@/lib/cases/fleet-case-load";
 import { CaseStatusChangeSchema, changeCaseStatus } from "@/lib/cases/status-change";
@@ -14,7 +14,7 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
     const authed = requireTenantMember(req);
     if ("response" in authed) return authed.response;
     const { tenantId } = authed;
-    const found = await loadFleetCase(prisma, tenantId, params.id);
+    const found = await loadFleetCase(db, tenantId, params.id);
     if (!found) return NextResponse.json({ error: "Fleet case not found" }, { status: 404 });
     return NextResponse.json(found);
   } catch (error) {
@@ -36,7 +36,7 @@ export const PATCH = route(
     const authed = requireTenantMember(req);
     if ("response" in authed) return authed.response;
     const { status } = CaseStatusChangeSchema.parse(await req.json().catch(() => null));
-    const outcome = await changeCaseStatus(prisma, { ...authed, kind: "fleet_case", id: params.id, status });
+    const outcome = await changeCaseStatus(db, { ...authed, kind: "fleet_case", id: params.id, status });
     if (!outcome.found) throw new NotFound("Fleet case not found");
     return NextResponse.json({ status: outcome.to, changed: outcome.changed });
   }

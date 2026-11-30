@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { CASE_VIEWS, caseView, type CaseView } from "@/lib/cases/case-views";
 import { loadQueue, QUEUE_LIMIT, queueHref, type Queue, type QueueItem } from "@/lib/cases/queue";
@@ -28,9 +28,9 @@ export default async function CasesPage({ searchParams }: { searchParams: Params
   const caller = await requireConsoleTenant();
   if ("noOrganization" in caller) return <NoOrganization />;
   const view = caseView(searchParams.view);
-  const queue = await loadQueue(prisma, caller.tenantId, view);
+  const queue = await loadQueue(db, caller.tenantId, view);
   const selected = chosen(queue.items, searchParams) ?? queue.items[0] ?? null;
-  const preview = selected && (await loadPreview(prisma, caller.tenantId, selected));
+  const preview = selected && (await loadPreview(db, caller.tenantId, selected));
 
   return (
     <div>

@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { FLEET_CASE_DETECTIONS_LIMIT, loadFleetCase, type FleetCaseDetail } from "@/lib/cases/fleet-case-load";
 import { describeEntity } from "@/lib/cases/fleet-case-view";
@@ -30,7 +30,7 @@ export default async function FleetCasePage({ params }: { params: { id: string }
   const { tenantId } = caller;
 
   // Scoped to the session's tenant: another tenant's fleet case is a 404, never its contents.
-  const fleetCase = await loadFleetCase(prisma, tenantId, params.id);
+  const fleetCase = await loadFleetCase(db, tenantId, params.id);
   if (!fleetCase) notFound();
   const hostname = new Map(fleetCase.agents.map((a) => [a.id, a.hostname]));
 

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { listFleetCases } from "@/lib/cases/fleet-case-load";
 
@@ -14,7 +14,7 @@ export async function GET(req: NextRequest) {
     const authed = requireTenantMember(req);
     if ("response" in authed) return authed.response;
     const { tenantId } = authed;
-    return NextResponse.json(await listFleetCases(prisma, tenantId));
+    return NextResponse.json(await listFleetCases(db, tenantId));
   } catch (error) {
     console.error("Fleet case list error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

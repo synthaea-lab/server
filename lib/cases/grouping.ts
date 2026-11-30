@@ -1,6 +1,6 @@
 /**
  * Pure decision logic for the detection-grouping heuristic (issue #50),
- * separated from the Prisma calls in lib/cases/grouping-store.ts
+ * separated from the database calls in lib/cases/grouping-store.ts
  * so it's unit-testable without a database.
  *
  * This is the honest limit of what's derivable from the technique ids stored
