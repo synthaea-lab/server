@@ -1,6 +1,12 @@
 import { randomBytes } from "node:crypto";
-import type { NotificationChannel } from "@prisma/client";
+import type { notificationChannels } from "@/lib/db/schema";
 import { EVENTS } from "./outbox";
+
+/** A row of `notification_channels`. */
+export type NotificationChannel = typeof notificationChannels.$inferSelect;
+
+/** What a write changes on a channel: the columns it names, the others keep their value. */
+export type ChannelChanges = Partial<typeof notificationChannels.$inferInsert>;
 
 /** A new signing secret, shown to the admin once. */
 export function newSigningSecret(): string {
@@ -22,8 +28,9 @@ export function channelView(c: NotificationChannel) {
     kind: c.kind,
     host: c.host,
     status: c.status,
-    events: c.events,
-    huntIds: c.huntIds,
+    // The columns are nullable in the database; every write gives them a list.
+    events: c.events ?? [],
+    huntIds: c.huntIds ?? [],
     cooldownSeconds: c.cooldownSeconds,
     lastStatusCode: c.lastStatusCode,
     lastError: c.lastError,

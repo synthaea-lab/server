@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { Prisma } from "@prisma/client";
+import { and, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { HuntValidationError } from "@/lib/hunt/hunt";
 import {
   caseConditions,
@@ -103,23 +104,21 @@ describe("cursor", () => {
 describe("caseConditions", () => {
   it("is always scoped to the tenant and the window, and binds every value", () => {
     const now = new Date("2026-10-19T12:00:00Z");
-    const sql = Prisma.join(
-      caseConditions(
-        "tenant-1",
-        parseCaseQuery({ ...caseQuery, severities: ["high"], statuses: ["open"], techniques: ["T1059"], text: "100%_sure" }),
-        now
-      ),
-      " AND "
+    const conditions = caseConditions(
+      "tenant-1",
+      parseCaseQuery({ ...caseQuery, severities: ["high"], statuses: ["open"], techniques: ["T1059"], text: "100%_sure" }),
+      now
     );
-    expect(sql.text).toContain("c.tenant_id = $1");
-    expect(sql.text).toContain("c.created_at >= $2");
-    expect(sql.text).toContain("d.tenant_id =");
+    const sql = new PgDialect().sqlToQuery(and(...conditions) as SQL);
+    expect(sql.sql).toContain('"cases"."tenant_id" = $1');
+    expect(sql.sql).toContain('"cases"."created_at" >= $2');
+    expect(sql.sql).toContain('"detections"."tenant_id" =');
     // Nothing the analyst typed is in the SQL text: it is all parameters.
-    expect(sql.text).not.toContain("100%");
-    expect(sql.text).not.toContain("T1059");
-    expect(sql.values).toContain("tenant-1");
-    expect(sql.values).toContain("%100\\%\\_sure%");
-    expect(sql.values).toContain("T1059.%");
+    expect(sql.sql).not.toContain("100%");
+    expect(sql.sql).not.toContain("T1059");
+    expect(sql.params).toContain("tenant-1");
+    expect(sql.params).toContain("%100\\%\\_sure%");
+    expect(sql.params).toContain("T1059.%");
   });
 });
 
@@ -155,7 +154,9 @@ describe("searchFailure", () => {
 
   it("maps a validation error to 400, a statement timeout to 504 and anything else to a generic 500", () => {
     expect(searchFailure(new HuntValidationError("bad"))).toEqual({ status: 400, message: "bad" });
-    expect(searchFailure(new Error("canceling statement due to statement timeout")).status).toBe(504);
+    // PostgreSQL's query_canceled, under Drizzle's wrapper: what a statement past its time limit throws.
+    const timeout = new Error("Failed query: select", { cause: Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" }) });
+    expect(searchFailure(timeout).status).toBe(504);
     const other = searchFailure(new Error('relation "detections" does not exist at host db:5432'));
     expect(other).toEqual({ status: 500, message: "Internal server error" });
   });

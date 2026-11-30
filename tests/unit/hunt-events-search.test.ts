@@ -2,7 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PrismaClient } from "@prisma/client";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { Db } from "@/lib/db";
 import { SEARCH_PAGE_SIZE, searchFailure } from "@/lib/hunt/search";
 import { FIELD_MAX, searchEventsWithinLimit } from "@/lib/hunt/events-search";
 import { parseEventQuery } from "@/lib/hunt/events";
@@ -33,66 +35,52 @@ async function put(tenant: string, day: string, type: string, flush: string, row
   await store.put(lakeKey(tenant, day, type, flush), encodeParquet(rows));
 }
 
-/** Prisma with just what the search touches: a transaction, and the advisory lock answering `slotFree`. */
-function fakePrisma(slotFree = true) {
-  const tx = { $queryRaw: vi.fn(async () => [{ ok: slotFree }]) };
-  const prisma = { $transaction: vi.fn(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx)) } as unknown as PrismaClient;
-  return { prisma, tx };
+/** A client with just what the search touches: a transaction, and the advisory lock answering `slotFree`. */
+function fakeDb(slotFree = true) {
+  const tx = { execute: vi.fn(async (_statement: SQL) => ({ rows: [{ locked: slotFree }] })) };
+  const db = { transaction: vi.fn(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx)) };
+  return { db: db as unknown as Db, transaction: db.transaction, tx };
 }
 const ready = (reader: LakeReader): EventArchive => ({ state: "ready", reader });
 const query = (over: Record<string, unknown> = {}) => parseEventQuery({ kind: "events", version: 1, lastDays: 3, ...over });
 
-/** Prisma whose transaction enforces its `timeout` against a virtual clock the reader advances, as the real one does. */
-function expiringPrisma(clock: { ms: number }) {
-  const tx = { $queryRaw: vi.fn(async () => [{ ok: true }]) };
-  const prisma = {
-    $transaction: vi.fn(async (fn: (t: typeof tx) => Promise<unknown>, opts?: { timeout?: number }) => {
-      const started = clock.ms;
-      const result = await fn(tx);
-      if (opts?.timeout !== undefined && clock.ms - started > opts.timeout) {
-        throw new Error("Transaction API error: Transaction already closed: A commit cannot be executed on an expired transaction.");
-      }
-      return result;
-    }),
-  } as unknown as PrismaClient;
-  return prisma;
-}
 
 describe("searchEventsWithinLimit", () => {
   it("answers lake_off, without opening a transaction, when there is no reader", async () => {
-    const { prisma } = fakePrisma();
-    expect(await searchEventsWithinLimit(prisma, { state: "off" }, T1, query(), NOW)).toEqual({ status: "lake_off" });
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    const { db, transaction } = fakeDb();
+    expect(await searchEventsWithinLimit(db, { state: "off" }, T1, query(), NOW)).toEqual({ status: "lake_off" });
+    expect(transaction).not.toHaveBeenCalled();
   });
 
   it("answers no_reader, without opening a transaction, when the lake is on but its store has no reader", async () => {
-    const { prisma } = fakePrisma();
-    expect(await searchEventsWithinLimit(prisma, { state: "no_reader" }, T1, query(), NOW)).toEqual({ status: "no_reader" });
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    const { db, transaction } = fakeDb();
+    expect(await searchEventsWithinLimit(db, { state: "no_reader" }, T1, query(), NOW)).toEqual({ status: "no_reader" });
+    expect(transaction).not.toHaveBeenCalled();
   });
 
   it("answers busy, and reads nothing, when the tenant has no free slot", async () => {
     const list = vi.fn(async () => []);
     const reader: LakeReader = { list, get: async () => new Uint8Array() };
-    const { prisma } = fakePrisma(false);
-    expect(await searchEventsWithinLimit(prisma, ready(reader), T1, query(), NOW)).toEqual({ status: "busy" });
+    const { db } = fakeDb(false);
+    expect(await searchEventsWithinLimit(db, ready(reader), T1, query(), NOW)).toEqual({ status: "busy" });
     expect(list).not.toHaveBeenCalled();
   });
 
   it("takes the slot before it reads, from the same two locks as the other sources", async () => {
-    const { prisma, tx } = fakePrisma();
-    await searchEventsWithinLimit(prisma, ready(store), T1, query(), NOW);
-    const sql = (tx.$queryRaw.mock.calls[0] as unknown as [{ sql: string; values: unknown[] }])[0];
-    expect(sql.sql).toContain("pg_try_advisory_xact_lock");
-    expect(sql.values).toEqual([`hunt_search:${T1}:0`]);
+    const { db, tx } = fakeDb();
+    await searchEventsWithinLimit(db, ready(store), T1, query(), NOW);
+    const lock = new PgDialect().sqlToQuery(tx.execute.mock.calls[0][0]);
+    expect(lock.sql).toContain("pg_try_advisory_xact_lock");
+    // The search slots' lock key, and the tenant's first slot.
+    expect(lock.params).toEqual([expect.any(Number), `${T1}:0`]);
   });
 
   it("returns the newest events of the window, newest first, as rows of typed columns only", async () => {
     await put(T1, "2026-10-29", "exec", "a", [row("a1", "2026-10-29T08:00:00Z", "exec", { image_path: "/usr/bin/curl", args: ["curl", "-H", "Authorization: secret"] })]);
     await put(T1, "2026-10-30", "exec", "a", [row("a2", "2026-10-30T09:00:00Z", "exec", { path: "/tmp/x", sha256: "b".repeat(64) })]);
     await put(T1, "2026-10-20", "exec", "a", [row("a3", "2026-10-20T09:00:00Z", "exec")]); // out of a 3-day window
-    const { prisma } = fakePrisma();
-    const out = await searchEventsWithinLimit(prisma, ready(store), T1, query(), NOW);
+    const { db } = fakeDb();
+    const out = await searchEventsWithinLimit(db, ready(store), T1, query(), NOW);
     expect(out.status).toBe("ok");
     if (out.status !== "ok") return;
     expect(out.page).toMatchObject({ source: "events", truncated: false, incomplete: false, from: "2026-10-28", to: "2026-10-30" });
@@ -112,9 +100,9 @@ describe("searchEventsWithinLimit", () => {
   it("applies the types and filters of the query", async () => {
     await put(T1, "2026-10-30", "exec", "a", [row("a1", "2026-10-30T01:00:00Z", "exec", { image_path: "/usr/bin/curl" }), row("a2", "2026-10-30T02:00:00Z", "exec", { image_path: "/bin/ls" })]);
     await put(T1, "2026-10-30", "connect", "a", [row("a1", "2026-10-30T03:00:00Z", "connect", { daddr: "203.0.113.9" })]);
-    const { prisma } = fakePrisma();
+    const { db } = fakeDb();
     const rowsOf = async (q: ReturnType<typeof query>) => {
-      const out = await searchEventsWithinLimit(prisma, ready(store), T1, q, NOW);
+      const out = await searchEventsWithinLimit(db, ready(store), T1, q, NOW);
       return out.status === "ok" ? out.page.rows.map((r) => r.agentId + ":" + r.type) : null;
     };
     expect(await rowsOf(query({ types: ["connect"] }))).toEqual(["a1:connect"]);
@@ -125,9 +113,9 @@ describe("searchEventsWithinLimit", () => {
   it("names the types of the query that have no file in the window, so a misspelling is not a quiet host", async () => {
     await put(T1, "2026-10-30", "dns_query", "a", [row("a1", "2026-10-30T01:00:00Z", "dns_query", { query: "example.com" })]);
     await put(T1, "2026-10-30", "exec", "a", [row("a1", "2026-10-30T02:00:00Z", "exec")]);
-    const { prisma } = fakePrisma();
+    const { db } = fakeDb();
     const pageOf = async (q: ReturnType<typeof query>) => {
-      const out = await searchEventsWithinLimit(prisma, ready(store), T1, q, NOW);
+      const out = await searchEventsWithinLimit(db, ready(store), T1, q, NOW);
       if (out.status !== "ok") throw new Error("expected ok");
       return out.page;
     };
@@ -150,8 +138,8 @@ describe("searchEventsWithinLimit", () => {
     const bytes = encodeParquet([row("a", "2026-10-30T01:00:00Z", "exec")]);
     const keys = Array.from({ length: 2005 }, (_, i) => lakeKey(T1, "2026-10-30", "exec", `f${String(i).padStart(5, "0")}`));
     const many: LakeReader = { list: async () => keys.map((key) => ({ key, size: 1 })), get: async () => bytes };
-    const { prisma } = fakePrisma();
-    const out = await searchEventsWithinLimit(prisma, ready(many), T1, query({ types: ["exec", "dns"] }), NOW);
+    const { db } = fakeDb();
+    const out = await searchEventsWithinLimit(db, ready(many), T1, query({ types: ["exec", "dns"] }), NOW);
     if (out.status !== "ok") throw new Error("expected ok");
     expect(out.page.incomplete).toBe(true);
     expect(out.page.unknownTypes).toBeUndefined();
@@ -160,8 +148,8 @@ describe("searchEventsWithinLimit", () => {
   it("returns one page of SEARCH_PAGE_SIZE rows, the newest, and says there are more", async () => {
     const rows = Array.from({ length: SEARCH_PAGE_SIZE + 10 }, (_, i) => row(`a${i}`, `2026-10-30T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00Z`, "exec"));
     await put(T1, "2026-10-30", "exec", "a", rows);
-    const { prisma } = fakePrisma();
-    const out = await searchEventsWithinLimit(prisma, ready(store), T1, query(), NOW);
+    const { db } = fakeDb();
+    const out = await searchEventsWithinLimit(db, ready(store), T1, query(), NOW);
     if (out.status !== "ok") throw new Error("expected ok");
     expect(out.page.rows).toHaveLength(SEARCH_PAGE_SIZE);
     expect(out.page.truncated).toBe(true);
@@ -171,8 +159,8 @@ describe("searchEventsWithinLimit", () => {
 
   it("cuts each text field of a row to FIELD_MAX", async () => {
     await put(T1, "2026-10-30", "exec", "a", [row("a1", "2026-10-30T01:00:00Z", "exec", { path: "/x".repeat(FIELD_MAX) })]);
-    const { prisma } = fakePrisma();
-    const out = await searchEventsWithinLimit(prisma, ready(store), T1, query(), NOW);
+    const { db } = fakeDb();
+    const out = await searchEventsWithinLimit(db, ready(store), T1, query(), NOW);
     if (out.status !== "ok") throw new Error("expected ok");
     expect(out.page.rows[0].path).toHaveLength(FIELD_MAX);
   });
@@ -182,8 +170,8 @@ describe("searchEventsWithinLimit", () => {
     await put(T2, "2026-10-30", "exec", "a", [row("theirs", "2026-10-30T02:00:00Z", "exec")]);
     const asked: string[] = [];
     const wide: LakeReader = { list: async (p) => (asked.push(p), store.list("")), get: (k) => store.get(k) };
-    const { prisma } = fakePrisma();
-    const out = await searchEventsWithinLimit(prisma, ready(wide), T1, query(), NOW);
+    const { db } = fakeDb();
+    const out = await searchEventsWithinLimit(db, ready(wide), T1, query(), NOW);
     if (out.status !== "ok") throw new Error("expected ok");
     expect(out.page.rows.map((r) => r.agentId)).toEqual(["mine"]);
     // The listing is bounded one day at a time (#77): every prefix asked is inside this tenant's.
@@ -195,8 +183,8 @@ describe("searchEventsWithinLimit", () => {
     const bytes = encodeParquet([row("a", "2026-10-30T01:00:00Z", "exec")]);
     const keys = Array.from({ length: 2005 }, (_, i) => lakeKey(T1, "2026-10-30", "exec", `f${String(i).padStart(5, "0")}`));
     const many: LakeReader = { list: async () => keys.map((key) => ({ key, size: 1 })), get: async () => bytes };
-    const { prisma } = fakePrisma();
-    const out = await searchEventsWithinLimit(prisma, ready(many), T1, query(), NOW);
+    const { db } = fakeDb();
+    const out = await searchEventsWithinLimit(db, ready(many), T1, query(), NOW);
     if (out.status !== "ok") throw new Error("expected ok");
     expect(out.page.incomplete).toBe(true);
   });
@@ -211,8 +199,8 @@ describe("searchEventsWithinLimit", () => {
         return store.get(k);
       },
     };
-    const { prisma } = fakePrisma();
-    const failed = await searchEventsWithinLimit(prisma, ready(slow), T1, query(), NOW, { timeoutMs: 30 }).catch((e) => e);
+    const { db } = fakeDb();
+    const failed = await searchEventsWithinLimit(db, ready(slow), T1, query(), NOW, { timeoutMs: 30 }).catch((e) => e);
     expect(failed).toMatchObject({ name: "TimeoutError" });
     expect(searchFailure(failed).status).toBe(504);
   });
@@ -220,10 +208,10 @@ describe("searchEventsWithinLimit", () => {
   it("keeps the slot held until the read is over, then releases it by ending the transaction", async () => {
     await put(T1, "2026-10-30", "exec", "a", [row("a1", "2026-10-30T01:00:00Z", "exec")]);
     const order: string[] = [];
-    const { prisma, tx } = fakePrisma();
-    tx.$queryRaw.mockImplementation(async () => (order.push("lock"), [{ ok: true }]));
+    const { db, tx } = fakeDb();
+    tx.execute.mockImplementation(async () => (order.push("lock"), { rows: [{ locked: true }] }));
     const reader: LakeReader = { list: (p) => (order.push("list"), store.list(p)), get: (k) => (order.push("get"), store.get(k)) };
-    await searchEventsWithinLimit(prisma, ready(reader), T1, query(), NOW);
+    await searchEventsWithinLimit(db, ready(reader), T1, query(), NOW);
     // Lock first, then the listing (one call per day of the range), then the one file read.
     expect(order[0]).toBe("lock");
     expect(order.slice(1).filter((step) => step === "get")).toHaveLength(1);
@@ -231,18 +219,16 @@ describe("searchEventsWithinLimit", () => {
     expect(order.slice(1, -1).every((step) => step === "list")).toBe(true);
   });
 
-  it("answers a 504, not a 500, when the deadline passes while the last file is read and the transaction then expires", async () => {
+  it("answers a 504, not a page, when the deadline passes while the last file is read", async () => {
     await put(T1, "2026-10-30", "exec", "a", [row("a1", "2026-10-30T09:00:00Z", "exec")]);
-    const clock = { ms: 0 };
     const slow: LakeReader = {
       list: (p) => store.list(p),
       get: async (k) => {
         await new Promise((resolve) => setTimeout(resolve, 60)); // past the 20 ms deadline
-        clock.ms += 5000; // and past the transaction's margin
         return store.get(k);
       },
     };
-    const failure = await searchEventsWithinLimit(expiringPrisma(clock), ready(slow), T1, query(), NOW, { timeoutMs: 20 }).catch((e: unknown) => e);
+    const failure = await searchEventsWithinLimit(fakeDb().db, ready(slow), T1, query(), NOW, { timeoutMs: 20 }).catch((e: unknown) => e);
     expect(failure).toMatchObject({ name: "TimeoutError" });
     expect(searchFailure(failure).status).toBe(504);
   });

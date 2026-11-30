@@ -39,18 +39,19 @@ describe("channel changes", () => {
 });
 
 describe("ownsEveryHunt", () => {
-  const dbCounting = (count: number) => ({ hunt: { count: vi.fn().mockResolvedValue(count) } });
+  // Which hunts the count finds is SQL, tested on a database (tests/integration/notify-channel-routes.test.ts).
+  const dbCounting = (count: number) => ({ $count: vi.fn().mockResolvedValue(count) });
 
   it("is true for no hunt, without a query", async () => {
     const db = dbCounting(0);
     expect(await ownsEveryHunt(db as never, "t1", [])).toBe(true);
-    expect(db.hunt.count).not.toHaveBeenCalled();
+    expect(db.$count).not.toHaveBeenCalled();
   });
 
   it("counts the tenant's hunts among the ids, a repeated id once", async () => {
     const db = dbCounting(1);
     expect(await ownsEveryHunt(db as never, "t1", ["h1", "h1"])).toBe(true);
-    expect(db.hunt.count).toHaveBeenCalledWith({ where: { tenantId: "t1", id: { in: ["h1", "h1"] } } });
+    expect(db.$count).toHaveBeenCalledTimes(1);
   });
 
   it("is false when one id is not the tenant's", async () => {

@@ -1,13 +1,18 @@
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { and, asc, eq, gt, inArray, isNotNull, max, sql } from "drizzle-orm";
+import { QueryBuilder } from "drizzle-orm/pg-core";
+import type { Db, Executor, Tx } from "@/lib/db";
+import { limitTransactionTime, takeTransactionLock } from "@/lib/db/locks";
+import { huntRuns, hunts } from "@/lib/db/schema";
 import {
   describeRunError,
-  executeHunt,
   HUNT_RUNS_KEPT,
   HUNT_TRANSACTION_TIMEOUT_MS,
   MAX_RUNS_PER_TENANT_PER_MINUTE,
   RunUnavailableError,
-  type ExecuteOptions,
 } from "@/lib/hunt/hunt";
+import { executeHunt, type ExecuteOptions } from "@/lib/hunt/detection-hunt";
+import { findLatestResultRun, type HuntRun } from "@/lib/hunt/runs";
+import type { Hunt } from "@/lib/hunt/store";
 import { isEventQuery, parseSavedHuntQuery } from "@/lib/hunt/input";
 import { runEventHuntWithinLimit, type EventHuntResult } from "@/lib/hunt/events-search";
 import { eventArchiveFromEnv } from "@/lib/lake/env";
@@ -40,6 +45,9 @@ const ARCHIVE_UNAVAILABLE = {
 
 type HuntToRun = { id: string; tenantId: string; version: number; query: unknown };
 
+/** The advisory lock key of a tenant's run count and insert (`runHuntWithinLimit`). */
+const TENANT_RUNS_LOCK_KEY = 61_000_001;
+
 /**
  * Runs a hunt and appends its HuntRun. A failing query (timeout, database error) is
  * recorded on the run, not thrown: the history says the hunt could not run, which is
@@ -51,14 +59,15 @@ type HuntToRun = { id: string; tenantId: string; version: number; query: unknown
  * for the previous run (see `newSince` below).
  */
 export async function runHunt(
-  prisma: PrismaClient,
+  db: Db,
   hunt: HuntToRun,
   trigger: RunTrigger,
   now: Date = new Date(),
   options: RunOptions = {}
-) {
-  // With no limit a run is always started, so this is never null.
-  return (await startAndExecute(prisma, hunt, trigger, now, options, undefined))!;
+): Promise<HuntRun> {
+  const previous = await previousResultStart(db, hunt);
+  const started = await insertRun(db, hunt, trigger, now);
+  return finishRun(db, hunt, started, now, previous, options);
 }
 
 /**
@@ -69,73 +78,81 @@ export async function runHunt(
  * runs chained one after another.
  */
 export async function runHuntWithinLimit(
-  prisma: PrismaClient,
+  db: Db,
   hunt: HuntToRun,
   trigger: RunTrigger,
   limit: number = MAX_RUNS_PER_TENANT_PER_MINUTE,
   now: Date = new Date(),
   options: RunOptions = {}
-) {
-  return startAndExecute(prisma, hunt, trigger, now, options, limit);
+): Promise<HuntRun | null> {
+  const previous = await previousResultStart(db, hunt);
+  const started = await db.transaction(async (tx) => {
+    // Serializes the count and the insert for this tenant only. Held until the
+    // transaction ends, which is a few milliseconds: the search runs after it.
+    await limitTransactionTime(tx, HUNT_TRANSACTION_TIMEOUT_MS);
+    await takeTransactionLock(tx, TENANT_RUNS_LOCK_KEY, hunt.tenantId);
+    if ((await runsStartedInLastMinute(tx, hunt.tenantId, now)) >= limit) return null;
+    return insertRun(tx, hunt, trigger, now);
+  });
+  if (!started) return null;
+  return finishRun(db, hunt, started, now, previous, options);
 }
 
-async function startAndExecute(
-  prisma: PrismaClient,
-  hunt: HuntToRun,
-  trigger: RunTrigger,
-  now: Date,
-  options: RunOptions,
-  limit: number | undefined
-) {
-  // The previous run is the last one that produced a result: a run that is still going,
-  // or that never finished, has nothing to compare with and must not move the baseline.
-  const previous = await prisma.huntRun.findFirst({
-    where: { huntId: hunt.id, tenantId: hunt.tenantId, error: null, finishedAt: { not: null } },
-    orderBy: { startedAt: "desc" },
-    select: { startedAt: true },
-  });
-  const started = await prisma.$transaction(
-    async (tx) => {
-      if (limit !== undefined) {
-        // Serializes the count and the insert for this tenant only. Held until the
-        // transaction ends, which is a few milliseconds: the search runs after it.
-        await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`hunt_runs:${hunt.tenantId}`}))`);
-        const recent = await tx.huntRun.count({
-          where: { tenantId: hunt.tenantId, startedAt: { gt: new Date(now.getTime() - 60_000) } },
-        });
-        if (recent >= limit) return null;
-      }
-      return tx.huntRun.create({
-        data: {
-          huntId: hunt.id,
-          tenantId: hunt.tenantId,
-          startedAt: now,
-          queryVersion: hunt.version,
-          query: (hunt.query ?? {}) as Prisma.InputJsonValue,
-          sampleDetectionIds: [],
-          trigger,
-        },
-      });
-    },
-    { timeout: HUNT_TRANSACTION_TIMEOUT_MS, maxWait: HUNT_TRANSACTION_TIMEOUT_MS }
-  );
-  if (!started) return null;
+/**
+ * The start of the previous run, the last one that produced a result: a run that is still going,
+ * or that never finished, has nothing to compare with and must not move the baseline.
+ */
+async function previousResultStart(db: Db, hunt: HuntToRun): Promise<Date | null> {
+  return (await findLatestResultRun(db, hunt))?.startedAt ?? null;
+}
+
+function runsStartedInLastMinute(tx: Tx, tenantId: string, now: Date): Promise<number> {
+  return tx.$count(huntRuns, and(eq(huntRuns.tenantId, tenantId), gt(huntRuns.startedAt, new Date(now.getTime() - 60_000))));
+}
+
+/** Writes the run's row as it starts: `finishedAt` null, no result yet. */
+async function insertRun(db: Executor, hunt: HuntToRun, trigger: RunTrigger, now: Date): Promise<HuntRun> {
+  const [run] = await db
+    .insert(huntRuns)
+    .values({
+      huntId: hunt.id,
+      tenantId: hunt.tenantId,
+      startedAt: now,
+      queryVersion: hunt.version,
+      query: hunt.query ?? {},
+      sampleDetectionIds: [],
+      trigger,
+    })
+    .returning();
+  return run;
+}
+
+/** Runs the started run's query and records its result, or its failure, on its row. */
+async function finishRun(db: Db, hunt: HuntToRun, started: HuntRun, now: Date, previous: Date | null, options: RunOptions): Promise<HuntRun> {
   try {
     // Validated here, inside the try, so one hunt whose stored query no longer parses
     // is a failed run in its history and not an error that stops the cron's batch.
-    const data = await executeRun(prisma, hunt, now, previous?.startedAt ?? null, options);
-    const run = await prisma.huntRun.update({ where: { id: started.id }, data: { finishedAt: new Date(), ...data } });
+    const data = await executeRun(db, hunt, now, previous, options);
+    const run = await completeRun(db, started.id, data);
     // After the run is recorded. `notifyHuntNewMatches` does not throw: a notification problem
     // is logged, never a second (failed) run row for the same run (#863).
-    await notifyHuntNewMatches(prisma, hunt, run);
+    await notifyHuntNewMatches(db, hunt, run);
     return run;
   } catch (error) {
     console.error("Hunt run failed:", hunt.id, error);
-    return prisma.huntRun.update({
-      where: { id: started.id },
-      data: { finishedAt: new Date(), sampleDetectionIds: [], sampleEvents: [], error: describeRunError(error) },
-    });
+    return completeRun(db, started.id, { sampleDetectionIds: [], sampleEvents: [], error: describeRunError(error) });
   }
+}
+
+/** Marks the run finished now, with `result` written alongside. */
+async function completeRun(db: Db, runId: string, result: Partial<typeof huntRuns.$inferInsert>): Promise<HuntRun> {
+  const [run] = await db
+    .update(huntRuns)
+    .set({ finishedAt: new Date(), ...result })
+    .where(eq(huntRuns.id, runId))
+    .returning();
+  if (!run) throw new Error(`hunt run ${runId} was deleted before it finished`);
+  return run;
 }
 
 /**
@@ -143,13 +160,13 @@ async function startAndExecute(
  * run that hold its result. Validated here, so one hunt whose stored query no longer parses is a
  * failed run in its history; an archive that cannot be read is a `RunUnavailableError`.
  */
-async function executeRun(prisma: PrismaClient, hunt: HuntToRun, now: Date, newSince: Date | null, options: RunOptions) {
+async function executeRun(db: Db, hunt: HuntToRun, now: Date, newSince: Date | null, options: RunOptions) {
   const query = parseSavedHuntQuery(hunt.query);
   if (!isEventQuery(query)) {
-    const result = await executeHunt(prisma, hunt.tenantId, query, now, newSince, options);
+    const result = await executeHunt(db, hunt.tenantId, query, now, newSince, options);
     return { matchCount: result.matchCount, newMatchCount: result.newMatchCount, sampleDetectionIds: result.sample };
   }
-  const outcome = await runEventHuntWithinLimit(prisma, options.archive ?? eventArchiveFromEnv(), hunt.tenantId, query, now, newSince, {
+  const outcome = await runEventHuntWithinLimit(db, options.archive ?? eventArchiveFromEnv(), hunt.tenantId, query, now, newSince, {
     timeoutMs: options.eventTimeoutMs,
     beforeRead: options.beforeQuery,
   });
@@ -158,26 +175,27 @@ async function executeRun(prisma: PrismaClient, hunt: HuntToRun, now: Date, newS
   return {
     matchCount: r.matchCount,
     newMatchCount: r.newMatchCount,
-    sampleEvents: r.sample as unknown as Prisma.InputJsonValue,
+    sampleEvents: r.sample,
     truncated: r.truncated,
     incomplete: r.incomplete,
   };
 }
 
 /** Active scheduled hunts whose last run (any outcome) is older than their schedule, or that never ran. */
-export async function dueHunts(prisma: PrismaClient, now: Date = new Date()) {
-  const scheduled = await prisma.hunt.findMany({
-    where: { active: true, scheduleMinutes: { not: null } },
-    orderBy: { createdAt: "asc" },
-  });
+export async function dueHunts(db: Executor, now: Date = new Date()): Promise<Hunt[]> {
+  const scheduled = await db
+    .select()
+    .from(hunts)
+    .where(and(eq(hunts.active, true), isNotNull(hunts.scheduleMinutes)))
+    .orderBy(asc(hunts.createdAt));
   if (scheduled.length === 0) return [];
   // One grouped query for every hunt's last run, not one per hunt.
-  const lastRuns = await prisma.huntRun.groupBy({
-    by: ["huntId"],
-    where: { huntId: { in: scheduled.map((h) => h.id) } },
-    _max: { startedAt: true },
-  });
-  const last = new Map(lastRuns.map((r) => [r.huntId, r._max.startedAt]));
+  const lastRuns = await db
+    .select({ huntId: huntRuns.huntId, lastStart: max(huntRuns.startedAt) })
+    .from(huntRuns)
+    .where(inArray(huntRuns.huntId, scheduled.map((h) => h.id)))
+    .groupBy(huntRuns.huntId);
+  const last = new Map(lastRuns.map((r) => [r.huntId, r.lastStart]));
   return scheduled.filter((hunt) => {
     const lastStart = last.get(hunt.id);
     const intervalMs = (hunt.scheduleMinutes as number) * 60_000;
@@ -185,14 +203,23 @@ export async function dueHunts(prisma: PrismaClient, now: Date = new Date()) {
   });
 }
 
-/** Deletes all but the newest `keep` runs of every hunt; returns how many went. */
-export async function pruneHuntRuns(prisma: PrismaClient, keep: number = HUNT_RUNS_KEPT): Promise<number> {
-  const result = await prisma.$executeRaw`
-    DELETE FROM hunt_runs WHERE id IN (
-      SELECT id FROM (
-        SELECT id, ROW_NUMBER() OVER (PARTITION BY hunt_id ORDER BY started_at DESC, id) AS rn
-        FROM hunt_runs
-      ) ranked WHERE rn > ${keep}
-    )`;
-  return Number(result);
+/** Builds the ranking subquery `pruneHuntRuns` deletes from; it runs as part of the delete. */
+const subquery = new QueryBuilder();
+
+/**
+ * Deletes all but the newest `keep` runs of every hunt; returns how many went. The ranking is
+ * `row_number()`, a window function the query builder has no call for.
+ */
+export async function pruneHuntRuns(db: Executor, keep: number = HUNT_RUNS_KEPT): Promise<number> {
+  const ranked = subquery
+    .select({
+      id: huntRuns.id,
+      rank: sql<number>`row_number() over (partition by ${huntRuns.huntId} order by ${huntRuns.startedAt} desc, ${huntRuns.id})`.as("rank"),
+    })
+    .from(huntRuns)
+    .as("ranked");
+  const pruned = await db
+    .delete(huntRuns)
+    .where(inArray(huntRuns.id, subquery.select({ id: ranked.id }).from(ranked).where(gt(ranked.rank, keep))));
+  return pruned.rowCount ?? 0;
 }

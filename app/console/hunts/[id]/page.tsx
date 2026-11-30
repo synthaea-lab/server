@@ -1,9 +1,10 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import type { Hunt, Prisma } from "@prisma/client";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
-import { HUNT_RUN_HISTORY_SELECT, HUNT_RUNS_KEPT } from "@/lib/hunt/hunt";
+import { HUNT_RUNS_KEPT } from "@/lib/hunt/hunt";
+import { findRunHistory, findRunSampleEvents, type HistoryRun } from "@/lib/hunt/runs";
+import { findTenantHunt, type Hunt } from "@/lib/hunt/store";
 import { describeQuery, describeSchedule, formatDuration, ownerLabel, runState, STATE_LABEL, STATE_TONE } from "@/lib/hunt/view";
 import { countFloorLabel, isEventHunt, latestSampledRun, runCountLabel, sampleEventRows } from "@/lib/hunt/run-view";
 import type { EventRow } from "@/lib/hunt/events-search";
@@ -21,8 +22,6 @@ import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Hunt" };
 
-type HistoryRun = Prisma.HuntRunGetPayload<{ select: typeof HUNT_RUN_HISTORY_SELECT }>;
-
 /** The latest run's sampled events, with the run they came from. */
 type RunSample = { run: HistoryRun; events: EventRow[] };
 
@@ -32,7 +31,7 @@ export default async function HuntPage({ params }: { params: { id: string } }) {
   const { tenantId, userId } = caller;
 
   // Scoped to the session's tenant: another tenant's hunt is a 404, never its contents.
-  const hunt = await prisma.hunt.findFirst({ where: { id: params.id, tenantId } });
+  const hunt = await findTenantHunt(db, tenantId, params.id);
   if (!hunt) notFound();
   const runs = await loadRunHistory(hunt.id, tenantId);
   const eventHunt = isEventHunt(hunt.query);
@@ -58,20 +57,14 @@ export default async function HuntPage({ params }: { params: { id: string } }) {
 }
 
 function loadRunHistory(huntId: string, tenantId: string): Promise<HistoryRun[]> {
-  return prisma.huntRun.findMany({
-    where: { huntId, tenantId },
-    orderBy: { startedAt: "desc" },
-    take: HUNT_RUNS_KEPT,
-    // The table shows counts only; the one sample the page shows is read by `loadLatestSample`.
-    select: HUNT_RUN_HISTORY_SELECT,
-  });
+  // The table shows counts only; the one sample the page shows is read by `loadLatestSample`.
+  return findRunHistory(db, tenantId, huntId, HUNT_RUNS_KEPT);
 }
 
 /** The events an event hunt's latest run sampled, so the page says what the run saw; none is no sample. */
 async function loadLatestSample(run: HistoryRun | null, tenantId: string): Promise<RunSample | null> {
   if (!run) return null;
-  const stored = await prisma.huntRun.findFirst({ where: { id: run.id, tenantId }, select: { sampleEvents: true } });
-  const events = sampleEventRows(stored?.sampleEvents);
+  const events = sampleEventRows(await findRunSampleEvents(db, tenantId, run.id));
   return events.length > 0 ? { run, events } : null;
 }
 

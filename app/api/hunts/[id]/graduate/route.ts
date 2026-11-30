@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import type { Hunt } from "@prisma/client";
-import { prisma } from "@/lib/prisma";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { db } from "@/lib/db";
+import { detections } from "@/lib/db/schema";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { HuntValidationError } from "@/lib/hunt/hunt";
 import { isEventQuery, parseSavedHuntQuery } from "@/lib/hunt/input";
@@ -14,6 +14,8 @@ import {
   type GraduationResult,
 } from "@/lib/hunt/graduation";
 import { draftIocSetFromHunt, graduationKind, iocObservations, parseIocGraduationRequest } from "@/lib/hunt/ioc-draft";
+import { findLatestResultRun } from "@/lib/hunt/runs";
+import { findTenantHunt, type Hunt } from "@/lib/hunt/store";
 import { countReportingHosts, getPrevalenceBatch, lookedUpKeys, prevalenceKey } from "@/lib/prevalence/prevalence";
 
 /** The draft a request asks for: a Sigma rule with its request, or an IOC set (no options). */
@@ -42,7 +44,7 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     if ("response" in authed) return authed.response;
     const { tenantId } = authed;
     const draftRequest = parseDraftRequest(await req.json().catch(() => null));
-    const hunt = await prisma.hunt.findFirst({ where: { id: params.id, tenantId } });
+    const hunt = await findTenantHunt(db, tenantId, params.id);
     if (!hunt) return NextResponse.json({ error: "Hunt not found" }, { status: 404 });
 
     const source = await loadGraduationSource(tenantId, hunt);
@@ -76,10 +78,7 @@ function ungraduatable(error: string, problem: string): NextResponse {
 
 /** The hunt's query and its newest finished run's detections, or why the hunt cannot be graduated. */
 async function loadGraduationSource(tenantId: string, hunt: Hunt): Promise<GraduationSource | NextResponse> {
-  const run = await prisma.huntRun.findFirst({
-    where: { huntId: hunt.id, tenantId, finishedAt: { not: null }, error: null },
-    orderBy: { startedAt: "desc" },
-  });
+  const run = await findLatestResultRun(db, hunt);
   if (!run) return ungraduatable("This hunt has no finished run to graduate from; run it first", "no finished run");
   // A stored query that no longer parses is the hunt's fault, not the request's.
   let query;
@@ -94,22 +93,27 @@ async function loadGraduationSource(tenantId: string, hunt: Hunt): Promise<Gradu
   if (isEventQuery(query)) {
     return ungraduatable("A hunt over the event archive cannot be graduated: drafts are made from detections", "event hunt");
   }
-  const detections = await prisma.detection.findMany({
-    where: { tenantId, id: { in: sampledDetectionIds(run.sampleDetectionIds) } },
-    select: { id: true, technique: true, severity: true, event: true, timestamp: true },
-    orderBy: { timestamp: "desc" },
-  });
   return {
     hunt: { id: hunt.id, name: hunt.name, description: hunt.description, version: hunt.version, query },
-    detections,
+    detections: await findSampledDetections(tenantId, sampledDetectionIds(run.sampleDetectionIds)),
   };
 }
 
-async function draft(tenantId: string, { hunt, detections }: GraduationSource, draftRequest: DraftRequest): Promise<GraduationResult> {
-  if (draftRequest.kind === "sigma") return draftRuleFromHunt(hunt, detections, draftRequest.request);
+/** The tenant's detections among `ids`, newest first. */
+async function findSampledDetections(tenantId: string, ids: string[]): Promise<GraduationDetection[]> {
+  if (ids.length === 0) return [];
+  return db
+    .select({ id: detections.id, technique: detections.technique, severity: detections.severity, event: detections.event, timestamp: detections.timestamp })
+    .from(detections)
+    .where(and(eq(detections.tenantId, tenantId), inArray(detections.id, ids)))
+    .orderBy(desc(detections.timestamp));
+}
+
+async function draft(tenantId: string, { hunt, detections: sampled }: GraduationSource, draftRequest: DraftRequest): Promise<GraduationResult> {
+  if (draftRequest.kind === "sigma") return draftRuleFromHunt(hunt, sampled, draftRequest.request);
   // How the fleet has seen the draft's hashes and domains goes into the file as comments.
-  const observations = iocObservations(detections);
+  const observations = iocObservations(sampled);
   const [hosts, found] = await Promise.all([countReportingHosts(db, tenantId), getPrevalenceBatch(db, tenantId, observations)]);
   const lookedUp = new Set(lookedUpKeys(observations).map((o) => prevalenceKey(o.kind, o.key)));
-  return draftIocSetFromHunt(hunt, detections, { hosts, found, lookedUp });
+  return draftIocSetFromHunt(hunt, sampled, { hosts, found, lookedUp });
 }

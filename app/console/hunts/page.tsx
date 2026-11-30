@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import type { Hunt } from "@prisma/client";
-import { prisma } from "@/lib/prisma";
+import { desc, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { hunts } from "@/lib/db/schema";
+import type { Hunt } from "@/lib/hunt/store";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { describeQuery, describeSchedule, runState, STATE_LABEL, STATE_TONE, type RunLike } from "@/lib/hunt/view";
 import { newestRunsByHunt, type HuntRunSummary } from "@/lib/hunt/runs";
@@ -47,20 +49,16 @@ export default async function HuntsPage() {
 }
 
 async function loadHuntList(tenantId: string): Promise<HuntList> {
-  const found = await prisma.hunt.findMany({
-    where: { tenantId },
-    orderBy: { createdAt: "desc" },
-    take: LIST_LIMIT + 1,
-  });
-  const hunts = found.slice(0, LIST_LIMIT);
+  const found = await db.select().from(hunts).where(eq(hunts.tenantId, tenantId)).orderBy(desc(hunts.createdAt)).limit(LIST_LIMIT + 1);
+  const listed = found.slice(0, LIST_LIMIT);
   // The newest run of each hunt says what is happening; the newest one with a result has the
   // numbers (they may be older than the newest run, which is then running or failed).
   const runs = await newestRunsByHunt(
-    prisma,
+    db,
     tenantId,
-    hunts.map((hunt) => hunt.id)
+    listed.map((hunt) => hunt.id)
   );
-  return { hunts, truncated: found.length > LIST_LIMIT, runs };
+  return { hunts: listed, truncated: found.length > LIST_LIMIT, runs };
 }
 
 function NewHuntButton() {

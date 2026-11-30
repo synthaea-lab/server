@@ -4,8 +4,8 @@ import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../hel
 import { db } from "@/lib/db";
 import { agentHealth, cases, commonSetSnapshots, tenants } from "@/lib/db/schema";
 import { recordAudit } from "@/lib/audit";
-import { limitTransactionTime, tryTransactionLock } from "@/lib/db/locks";
-import { containsPattern, isForeignKeyViolation, isUniqueViolation } from "@/lib/db/errors";
+import { limitTransactionTime, takeTransactionLock, tryTransactionLock } from "@/lib/db/locks";
+import { containsPattern, isForeignKeyViolation, isStatementTimeout, isUniqueViolation } from "@/lib/db/errors";
 import { ilike } from "drizzle-orm";
 
 /**
@@ -108,6 +108,7 @@ describe("the Drizzle client and Prisma agree on the rows", () => {
       .catch((error: Error) => error);
     // Drizzle wraps the database's error; the cause is PostgreSQL's own.
     expect(String((failure as Error).cause)).toMatch(/statement timeout/);
+    expect(isStatementTimeout(failure)).toBe(true);
 
     // Idle between two statements past the limit (the server busy elsewhere, a lock held): the
     // database ends the transaction, as Prisma's whole-transaction timeout did.
@@ -119,6 +120,24 @@ describe("the Drizzle client and Prisma agree on the rows", () => {
       })
       .catch((error: Error) => error);
     expect(idle).toBeInstanceOf(Error);
+  });
+
+  it("waits for a transaction lock another transaction holds, up to the time limit", async () => {
+    const waited = await db.transaction(async (outer) => {
+      await takeTransactionLock(outer, 42, "tenant-b");
+      return db
+        .transaction(async (inner) => {
+          await limitTransactionTime(inner, 100);
+          await takeTransactionLock(inner, 42, "tenant-b");
+        })
+        .catch((error: unknown) => error);
+    });
+    expect(isStatementTimeout(waited)).toBe(true);
+    const free = await db.transaction(async (tx) => {
+      await takeTransactionLock(tx, 42, "tenant-b");
+      return tryTransactionLock(tx, 42, "tenant-c");
+    });
+    expect(free).toBe(true);
   });
 
   it("reads a unique and a foreign-key refusal through Drizzle's wrapper", async () => {

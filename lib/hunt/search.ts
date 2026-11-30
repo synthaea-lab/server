@@ -1,12 +1,11 @@
-import { Prisma, type PrismaClient } from "@prisma/client";
-import {
-  HUNT_STATEMENT_TIMEOUT_MS,
-  HUNT_TRANSACTION_TIMEOUT_MS,
-  escapeLike,
-  huntConditions,
-  parseHuntQuery,
-  type HuntQuery,
-} from "@/lib/hunt/hunt";
+import { and, desc, eq, exists, gte, ilike, inArray, lt, or, type SQL } from "drizzle-orm";
+import { QueryBuilder, type PgColumn } from "drizzle-orm/pg-core";
+import type { Db, Tx } from "@/lib/db";
+import { containsPattern, isStatementTimeout } from "@/lib/db/errors";
+import { limitTransactionTime, tryTransactionLock } from "@/lib/db/locks";
+import { cases, detections } from "@/lib/db/schema";
+import { HUNT_STATEMENT_TIMEOUT_MS, parseHuntQuery, type HuntQuery } from "@/lib/hunt/hunt";
+import { huntConditions, matchesAnyTechnique, type ExecuteOptions } from "@/lib/hunt/detection-hunt";
 import {
   HuntValidationError,
   enumListField,
@@ -173,36 +172,40 @@ export function decodeCursor(cursor: string): { at: Date; id: string } {
   return { at, id };
 }
 
-function techniqueClause(column: Prisma.Sql, technique: string): Prisma.Sql {
-  return technique.includes(".")
-    ? Prisma.sql`${column} = ${technique}`
-    : Prisma.sql`(${column} = ${technique} OR ${column} LIKE ${technique + ".%"})`;
-}
+/** The advisory lock key of a tenant's search slots (`admitSearch`). */
+const SEARCH_SLOT_LOCK_KEY = 61_000_002;
+
+/** Builds the subqueries a statement embeds; they run as part of that statement, on its client. */
+const subquery = new QueryBuilder();
 
 /** The WHERE conditions of a case query, always including the tenant and the window. */
-export function caseConditions(tenantId: string, query: CaseQuery, now: Date): Prisma.Sql[] {
+export function caseConditions(tenantId: string, query: CaseQuery, now: Date): SQL[] {
   const since = new Date(now.getTime() - query.lastHours * 3_600_000);
-  const conditions = [Prisma.sql`c.tenant_id = ${tenantId}`, Prisma.sql`c.created_at >= ${since}`];
-  if (query.severities) conditions.push(Prisma.sql`c.severity IN (${Prisma.join(query.severities)})`);
-  if (query.statuses) conditions.push(Prisma.sql`c.status IN (${Prisma.join(query.statuses)})`);
-  if (query.techniques) {
-    const clauses = query.techniques.map((t) => techniqueClause(Prisma.sql`d.technique`, t));
-    conditions.push(
-      Prisma.sql`EXISTS (SELECT 1 FROM detections d WHERE d.case_id = c.id AND d.tenant_id = ${tenantId} AND (${Prisma.join(clauses, " OR ")}))`
-    );
-  }
-  if (query.text) {
-    const like = "%" + escapeLike(query.text) + "%";
-    conditions.push(Prisma.sql`(c.title ILIKE ${like} ESCAPE '\\' OR c.description ILIKE ${like} ESCAPE '\\')`);
-  }
+  const conditions = [eq(cases.tenantId, tenantId), gte(cases.createdAt, since)];
+  if (query.severities) conditions.push(inArray(cases.severity, query.severities));
+  if (query.statuses) conditions.push(inArray(cases.status, query.statuses));
+  if (query.techniques) conditions.push(exists(caseDetectionsOf(tenantId, query.techniques)));
+  if (query.text) conditions.push(textInTitleOrDescription(query.text));
   return conditions;
 }
 
+/** The case's detections of one of `techniques`. */
+function caseDetectionsOf(tenantId: string, techniques: readonly string[]) {
+  return subquery
+    .select({ id: detections.id })
+    .from(detections)
+    .where(and(eq(detections.caseId, cases.id), eq(detections.tenantId, tenantId), matchesAnyTechnique(detections.technique, techniques)));
+}
+
+function textInTitleOrDescription(text: string): SQL {
+  const pattern = containsPattern(text);
+  const clause = or(ilike(cases.title, pattern), ilike(cases.description, pattern));
+  if (!clause) throw new RangeError("a text filter has two columns to match");
+  return clause;
+}
+
 /** Test seams, as for `executeHunt`: a shorter statement timeout, and SQL to run first. */
-export type SearchOptions = {
-  statementTimeoutMs?: number;
-  beforeQuery?: (tx: Prisma.TransactionClient) => Promise<unknown>;
-};
+export type SearchOptions = ExecuteOptions;
 
 export type SearchOutcome = { status: "ok"; page: SearchPage } | { status: "busy" };
 
@@ -212,12 +215,9 @@ export type SearchOutcome = { status: "ok"; page: SearchPage } | { status: "busy
  * itself when the transaction ends, however it ends. False when none is free. Every source takes
  * its slot here, so an archive scan counts against the same two as a detection search.
  */
-export async function admitSearch(tx: Prisma.TransactionClient, tenantId: string): Promise<boolean> {
+export async function admitSearch(tx: Tx, tenantId: string): Promise<boolean> {
   for (let slot = 0; slot < MAX_CONCURRENT_SEARCHES_PER_TENANT; slot++) {
-    const [{ ok }] = await tx.$queryRaw<{ ok: boolean }[]>(
-      Prisma.sql`SELECT pg_try_advisory_xact_lock(hashtext(${`hunt_search:${tenantId}:${slot}`})) AS ok`
-    );
-    if (ok) return true;
+    if (await tryTransactionLock(tx, SEARCH_SLOT_LOCK_KEY, `${tenantId}:${slot}`)) return true;
   }
   return false;
 }
@@ -233,104 +233,106 @@ export async function admitSearch(tx: Prisma.TransactionClient, tenantId: string
  * first page is part of the same search, not a second one.
  */
 export async function searchWithinLimit(
-  prisma: PrismaClient,
+  db: Db,
   tenantId: string,
   request: SearchRequest,
   now: Date = new Date(),
   options: SearchOptions = {}
 ): Promise<SearchOutcome> {
-  const statementTimeoutMs = options.statementTimeoutMs ?? HUNT_STATEMENT_TIMEOUT_MS;
   const after = request.cursor ? decodeCursor(request.cursor) : null;
-  return prisma.$transaction(
-    async (tx) => {
-      await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${statementTimeoutMs}`);
-      if (!(await admitSearch(tx, tenantId))) return { status: "busy" } as const;
-      await options.beforeQuery?.(tx);
-      const page =
-        request.source === "detections"
-          ? await detectionPage(tx, tenantId, request.query, now, after)
-          : await casePage(tx, tenantId, request.query, now, after);
-      return { status: "ok", page } as const;
-    },
-    { timeout: statementTimeoutMs + (HUNT_TRANSACTION_TIMEOUT_MS - HUNT_STATEMENT_TIMEOUT_MS) }
-  );
+  return db.transaction(async (tx) => {
+    await limitTransactionTime(tx, options.statementTimeoutMs ?? HUNT_STATEMENT_TIMEOUT_MS);
+    if (!(await admitSearch(tx, tenantId))) return { status: "busy" } as const;
+    await options.beforeQuery?.(tx);
+    const page =
+      request.source === "detections"
+        ? await detectionPage(tx, tenantId, request.query, now, after)
+        : await casePage(tx, tenantId, request.query, now, after);
+    return { status: "ok", page } as const;
+  });
 }
 
 type Cursor = { at: Date; id: string } | null;
 
-async function detectionPage(
-  tx: Prisma.TransactionClient,
-  tenantId: string,
-  query: HuntQuery,
-  now: Date,
-  after: Cursor
-): Promise<SearchPage> {
-  const where = Prisma.join(huntConditions(tenantId, query, now), " AND ");
-  let total: number | null = null;
-  if (!after) {
-    const [{ count }] = await tx.$queryRaw<{ count: bigint }[]>(
-      Prisma.sql`SELECT COUNT(*) AS count FROM detections WHERE ${where}`
-    );
-    total = Number(count);
-  }
-  const keyset = after ? Prisma.sql` AND ("timestamp", id) < (${after.at}, ${after.id})` : Prisma.empty;
-  const found = await tx.$queryRaw<
-    { id: string; timestamp: Date; technique: string; severity: string; agentId: string; caseId: string | null; title: unknown }[]
-  >(Prisma.sql`
-    SELECT id, "timestamp", technique, severity, agent_id AS "agentId", case_id AS "caseId",
-           CASE WHEN jsonb_typeof(meta::jsonb -> 'title') = 'string' THEN meta::jsonb ->> 'title' END AS title
-    FROM detections WHERE ${where}${keyset}
-    ORDER BY "timestamp" DESC, id DESC LIMIT ${SEARCH_PAGE_SIZE + 1}
-  `);
+/** The rows after `cursor` in `(at desc, id desc)` order: `(at, id) < (cursor.at, cursor.id)`. */
+function before(at: PgColumn, id: PgColumn, cursor: Cursor): SQL | undefined {
+  return cursor ? or(lt(at, cursor.at), and(eq(at, cursor.at), lt(id, cursor.id))) : undefined;
+}
+
+/** The rule title a detection's `meta` carries, when it is a string. */
+function titleOf(meta: unknown): string | null {
+  if (typeof meta !== "object" || meta === null || !("title" in meta)) return null;
+  return typeof meta.title === "string" ? meta.title : null;
+}
+
+async function detectionPage(tx: Tx, tenantId: string, query: HuntQuery, now: Date, after: Cursor): Promise<SearchPage> {
+  const matching = and(...huntConditions(tenantId, query, now));
+  const total = after ? null : await tx.$count(detections, matching);
+  const found = await tx
+    .select({
+      id: detections.id,
+      timestamp: detections.timestamp,
+      technique: detections.technique,
+      severity: detections.severity,
+      agentId: detections.agentId,
+      caseId: detections.caseId,
+      meta: detections.meta,
+    })
+    .from(detections)
+    .where(and(matching, before(detections.timestamp, detections.id, after)))
+    .orderBy(desc(detections.timestamp), desc(detections.id))
+    .limit(SEARCH_PAGE_SIZE + 1);
   const more = found.length > SEARCH_PAGE_SIZE;
   const rows = found.slice(0, SEARCH_PAGE_SIZE);
-  const caseIds = Array.from(new Set(rows.map((r) => r.caseId).filter((id): id is string => id !== null)));
-  const cases = caseIds.length
-    ? await tx.case.findMany({ where: { id: { in: caseIds }, tenantId }, select: { id: true, title: true } })
-    : [];
-  const titles = new Map(cases.map((c) => [c.id, c.title]));
+  const titles = await caseTitles(tx, tenantId, rows.map((r) => r.caseId));
   const last = rows[rows.length - 1];
   return {
     source: "detections",
     total,
     nextCursor: more && last ? encodeCursor(last.timestamp, last.id) : null,
-    rows: rows.map((r) => ({
-      id: r.id,
-      timestamp: r.timestamp.toISOString(),
-      technique: r.technique,
-      severity: r.severity,
-      agentId: r.agentId,
-      caseId: r.caseId,
-      caseTitle: r.caseId ? (titles.get(r.caseId) ?? null) : null,
-      title: typeof r.title === "string" && r.title ? r.title.slice(0, DETECTION_TITLE_MAX) : null,
-    })),
+    rows: rows.map((r) => {
+      const title = titleOf(r.meta);
+      return {
+        id: r.id,
+        timestamp: r.timestamp.toISOString(),
+        technique: r.technique,
+        severity: r.severity,
+        agentId: r.agentId,
+        caseId: r.caseId,
+        caseTitle: r.caseId ? (titles.get(r.caseId) ?? null) : null,
+        title: title ? title.slice(0, DETECTION_TITLE_MAX) : null,
+      };
+    }),
   };
 }
 
-async function casePage(
-  tx: Prisma.TransactionClient,
-  tenantId: string,
-  query: CaseQuery,
-  now: Date,
-  after: Cursor
-): Promise<SearchPage> {
-  const where = Prisma.join(caseConditions(tenantId, query, now), " AND ");
-  let total: number | null = null;
-  if (!after) {
-    const [{ count }] = await tx.$queryRaw<{ count: bigint }[]>(
-      Prisma.sql`SELECT COUNT(*) AS count FROM cases c WHERE ${where}`
-    );
-    total = Number(count);
-  }
-  const keyset = after ? Prisma.sql` AND (c.created_at, c.id) < (${after.at}, ${after.id})` : Prisma.empty;
-  const found = await tx.$queryRaw<
-    { id: string; title: string; severity: string; status: string; createdAt: Date; detectionCount: bigint }[]
-  >(Prisma.sql`
-    SELECT c.id, c.title, c.severity, c.status, c.created_at AS "createdAt",
-           (SELECT COUNT(*) FROM detections d WHERE d.case_id = c.id AND d.tenant_id = ${tenantId}) AS "detectionCount"
-    FROM cases c WHERE ${where}${keyset}
-    ORDER BY c.created_at DESC, c.id DESC LIMIT ${SEARCH_PAGE_SIZE + 1}
-  `);
+/** The titles of the tenant's cases among `caseIds`, by id. */
+async function caseTitles(tx: Tx, tenantId: string, caseIds: (string | null)[]): Promise<Map<string, string>> {
+  const ids = Array.from(new Set(caseIds.filter((id): id is string => id !== null)));
+  if (ids.length === 0) return new Map();
+  const found = await tx
+    .select({ id: cases.id, title: cases.title })
+    .from(cases)
+    .where(and(inArray(cases.id, ids), eq(cases.tenantId, tenantId)));
+  return new Map(found.map((c) => [c.id, c.title]));
+}
+
+async function casePage(tx: Tx, tenantId: string, query: CaseQuery, now: Date, after: Cursor): Promise<SearchPage> {
+  const matching = and(...caseConditions(tenantId, query, now));
+  const total = after ? null : await tx.$count(cases, matching);
+  const found = await tx
+    .select({
+      id: cases.id,
+      title: cases.title,
+      severity: cases.severity,
+      status: cases.status,
+      createdAt: cases.createdAt,
+      detectionCount: tx.$count(detections, and(eq(detections.caseId, cases.id), eq(detections.tenantId, tenantId))),
+    })
+    .from(cases)
+    .where(and(matching, before(cases.createdAt, cases.id, after)))
+    .orderBy(desc(cases.createdAt), desc(cases.id))
+    .limit(SEARCH_PAGE_SIZE + 1);
   const more = found.length > SEARCH_PAGE_SIZE;
   const rows = found.slice(0, SEARCH_PAGE_SIZE);
   const last = rows[rows.length - 1];
@@ -344,7 +346,7 @@ async function casePage(
       severity: r.severity,
       status: r.status,
       createdAt: r.createdAt.toISOString(),
-      detectionCount: Number(r.detectionCount),
+      detectionCount: r.detectionCount,
     })),
   };
 }
@@ -352,9 +354,8 @@ async function casePage(
 /** The HTTP status and message a failed search maps to; only messages this module wrote reach the client. */
 export function searchFailure(error: unknown): { status: number; message: string } {
   if (error instanceof HuntValidationError) return { status: 400, message: error.message };
-  const text = error instanceof Error ? error.message : "";
   // The archive search has no statement to cancel: its deadline is an AbortSignal, whose reason is a TimeoutError.
-  if (/statement timeout/i.test(text) || (error instanceof Error && error.name === "TimeoutError")) {
+  if (isStatementTimeout(error) || (error instanceof Error && error.name === "TimeoutError")) {
     return { status: 504, message: "the search exceeded its time limit and was cancelled" };
   }
   return { status: 500, message: "Internal server error" };

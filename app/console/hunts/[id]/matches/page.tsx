@@ -1,4 +1,5 @@
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { findTenantHunt } from "@/lib/hunt/store";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { NoOrganization } from "@/components/NoOrganization";
 import { HuntValidationError } from "@/lib/hunt/hunt";
@@ -28,7 +29,7 @@ export default async function HuntMatchesPage({ params, searchParams }: { params
   const { tenantId } = caller;
 
   // Scoped to the session's tenant: another tenant's hunt is a 404, never its contents.
-  const hunt = await prisma.hunt.findFirst({ where: { id: params.id, tenantId } });
+  const hunt = await findTenantHunt(db, tenantId, params.id);
   if (!hunt) notFound();
   const matches = await loadHuntMatches(tenantId, hunt.query, requestedCursor(searchParams));
 
@@ -64,8 +65,8 @@ async function loadHuntMatches(tenantId: string, storedQuery: unknown, cursor: s
   }
   try {
     const outcome = isEventQuery(query)
-      ? await searchEventsWithinLimit(prisma, eventArchiveFromEnv(), tenantId, query)
-      : await searchWithinLimit(prisma, tenantId, { source: "detections", query, cursor });
+      ? await searchEventsWithinLimit(db, eventArchiveFromEnv(), tenantId, query)
+      : await searchWithinLimit(db, tenantId, { source: "detections", query, cursor });
     return huntMatchesFromOutcome(outcome);
   } catch (error) {
     if (isUnexpectedSearchError(error)) console.error("Hunt matches page error:", error);

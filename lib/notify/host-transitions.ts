@@ -1,6 +1,10 @@
-import type { NotificationChannel, Prisma, PrismaClient } from "@prisma/client";
+import { and, arrayOverlaps, eq, inArray } from "drizzle-orm";
+import type { Db } from "@/lib/db";
+import { agentHealth, agents, notificationChannels, notificationStates } from "@/lib/db/schema";
 import { fleetStatus, sensorsOf, lostRecently, type FleetStatus, type SensorState } from "@/lib/fleet/health";
-import { enqueueForChannel, type NotifyEvent } from "./outbox";
+import { prisma } from "@/lib/prisma";
+import type { NotificationChannel } from "./channels";
+import { enqueueForChannel, type JsonObject, type NotifyEvent } from "./outbox";
 import { consoleUrl } from "./urls";
 import { findActiveSilentCases } from "@/lib/cases/silent-agent-case";
 
@@ -51,14 +55,20 @@ type Tally = { evaluated: number; baselined: number; enqueued: number };
 
 /** What one tick works with: the same for every tenant and host it looks at. */
 interface Run {
-  db: PrismaClient;
+  db: Db;
   now: Date;
   env: Record<string, string | undefined>;
   tally: Tally;
 }
 
+/** An agent, and its last beacon's health when it has sent one. */
+interface AgentWithHealth {
+  agent: typeof agents.$inferSelect;
+  health: Pick<typeof agentHealth.$inferSelect, "sensors" | "lossObservedAt"> | null;
+}
+
 interface Host {
-  agent: Prisma.AgentGetPayload<{ include: { health: true } }>;
+  agent: AgentWithHealth["agent"];
   health: { sensors: SensorState[]; lossObservedAt: Date | null } | null;
   current: NotifyState;
 }
@@ -82,14 +92,21 @@ interface TenantView {
  * - The first time a channel sees a host it records the state and sends nothing.
  */
 export async function evaluateHostTransitions(
-  db: PrismaClient,
+  db: Db,
   now = new Date(),
   env: Record<string, string | undefined> = process.env
 ): Promise<Tally> {
   const run: Run = { db, now, env, tally: { evaluated: 0, baselined: 0, enqueued: 0 } };
-  const channels = await db.notificationChannel.findMany({
-    where: { kind: "webhook", status: { in: ["active", "paused"] }, events: { hasSome: HOST_EVENTS } },
-  });
+  const channels = await db
+    .select()
+    .from(notificationChannels)
+    .where(
+      and(
+        eq(notificationChannels.kind, "webhook"),
+        inArray(notificationChannels.status, ["active", "paused"]),
+        arrayOverlaps(notificationChannels.events, HOST_EVENTS)
+      )
+    );
   for (const [tenantId, tenantChannels] of Array.from(groupByTenant(channels).entries())) {
     await evaluateTenant(run, tenantId, tenantChannels);
   }
@@ -103,12 +120,17 @@ function groupByTenant<T extends { tenantId: string }>(channels: T[]): Map<strin
 }
 
 async function evaluateTenant(run: Run, tenantId: string, channels: HostChannel[]): Promise<void> {
-  const agents = await run.db.agent.findMany({ where: { tenantId }, include: { health: true } });
-  const states = await run.db.notificationState.findMany({
-    where: { channelId: { in: channels.map((c) => c.id) } },
-  });
+  const tenantAgents = await run.db
+    .select({ agent: agents, health: { sensors: agentHealth.sensors, lossObservedAt: agentHealth.lossObservedAt } })
+    .from(agents)
+    .leftJoin(agentHealth, eq(agentHealth.agentId, agents.id))
+    .where(eq(agents.tenantId, tenantId));
+  const states = await run.db
+    .select()
+    .from(notificationStates)
+    .where(inArray(notificationStates.channelId, channels.map((c) => c.id)));
   const view: TenantView = { tenantId, channels, told: new Map(states.map((s) => [`${s.channelId}|${s.subject}`, s.state])) };
-  const hosts = agents.map((agent) => hostOf(agent, run.now));
+  const hosts = tenantAgents.map((row) => hostOf(row, run.now));
   const caseLinkOf = silentCaseLinker(run, tenantId, hosts);
 
   for (const host of hosts) {
@@ -119,10 +141,8 @@ async function evaluateTenant(run: Run, tenantId: string, channels: HostChannel[
   }
 }
 
-function hostOf(agent: Host["agent"], now: Date): Host {
-  const health = agent.health
-    ? { sensors: sensorsOf(agent.health.sensors), lossObservedAt: agent.health.lossObservedAt }
-    : null;
+function hostOf({ agent, health: beacon }: AgentWithHealth, now: Date): Host {
+  const health = beacon ? { sensors: sensorsOf(beacon.sensors), lossObservedAt: beacon.lossObservedAt } : null;
   return { agent, health, current: notifyState(fleetStatus(agent, health, now)) };
 }
 
@@ -133,8 +153,10 @@ function hostOf(agent: Host["agent"], now: Date): Host {
  */
 function silentCaseLinker(run: Run, tenantId: string, hosts: Host[]): (enrollmentId: string) => Promise<string | null> {
   const silentCases = once(() =>
+    // lib/cases has not moved to Drizzle yet: this read, outside any transaction, stays on Prisma
+    // until it does.
     findActiveSilentCases(
-      run.db,
+      prisma,
       tenantId,
       hosts.filter((h) => h.current === "silent").map((h) => h.agent.enrollmentId)
     )
@@ -165,18 +187,20 @@ async function evaluateChannel(
   if (t.kind === "none") return;
 
   const advance = () =>
-    run.db.notificationState.upsert({
-      where: { channelId_subject: { channelId: channel.id, subject: agent.id } },
-      create: { channelId: channel.id, subject: agent.id, state: current },
-      update: { state: current },
-    });
+    run.db
+      .insert(notificationStates)
+      .values({ channelId: channel.id, subject: agent.id, state: current })
+      .onConflictDoUpdate({
+        target: [notificationStates.channelId, notificationStates.subject],
+        set: { state: current, updatedAt: new Date() },
+      });
 
   if (t.kind === "baseline") {
     await advance();
     run.tally.baselined++;
     return;
   }
-  if (!channel.events.includes(t.event)) {
+  if (!(channel.events ?? []).includes(t.event)) {
     await advance(); // nothing to tell this channel about this change
     return;
   }
@@ -201,7 +225,7 @@ function messageData(
   host: Host,
   notified: NotifyState | null,
   caseUrl: string | null
-): Prisma.InputJsonObject {
+): JsonObject {
   const { agent, current } = host;
   return {
     subject: { id: agent.id, hostname: agent.hostname ?? null, console_url: consoleUrl(run.env, `/console/hosts/${agent.id}`) },
@@ -209,7 +233,7 @@ function messageData(
   };
 }
 
-function changeDetails(event: HostEvent, host: Host, now: Date, caseUrl: string | null): Prisma.InputJsonObject {
+function changeDetails(event: HostEvent, host: Host, now: Date, caseUrl: string | null): JsonObject {
   if (event === "host.degraded") {
     const silentSensors = host.health ? host.health.sensors.filter((s) => s.silent).map((s) => s.name) : [];
     return { silent_sensors: silentSensors, telemetry_loss: lostRecently(host.health?.lossObservedAt, now) };

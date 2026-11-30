@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { deliverDue, purge } from "@/lib/notify/outbox";
 import { evaluateHostTransitions } from "@/lib/notify/host-transitions";
 
@@ -23,9 +23,9 @@ export async function GET(req: NextRequest) {
         return null;
       }
     };
-    const transitions = await phase("evaluation", () => evaluateHostTransitions(prisma));
-    const delivery = await phase("delivery", () => deliverDue(prisma));
-    const housekeeping = await phase("housekeeping", () => purge(prisma, new Date()));
+    const transitions = await phase("evaluation", () => evaluateHostTransitions(db));
+    const delivery = await phase("delivery", () => deliverDue(db));
+    const housekeeping = await phase("housekeeping", () => purge(db, new Date()));
     return NextResponse.json({ ...(delivery ?? {}), transitions, housekeeping, failed }, { status: failed.length ? 500 : 200 });
   } catch (error) {
     console.error("Notification delivery error:", error);

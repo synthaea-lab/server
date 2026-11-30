@@ -125,9 +125,13 @@ both clients run on the same database. These rules keep every move alike:
   Examples are `row_number() over (…)`, `hashtext(…)` and a column-to-column comparison. Typed as
   `sql<T>`, they sit inside a builder query. The pull request that adds one says why.
 - **Advisory locks and transaction time limits** use [`lib/db/locks.ts`](../lib/db/locks.ts)
-  (`tryTransactionLock`, `limitTransactionTime`), the stand-in for Prisma's `timeout` option.
-- **Refusals read the SQLSTATE**: `isUniqueViolation` (P2002) and `isForeignKeyViolation`
-  (P2003), in `lib/db/errors.ts`.
+  (`tryTransactionLock`, `takeTransactionLock` to wait for it, `limitTransactionTime`, the
+  stand-in for Prisma's `timeout` option). A lock is `(key, hashtext(name))`, `key` a fixed number
+  of the module that takes it; moving a lock from Prisma's one-argument `hashtext(name)` form to it
+  changes its key, so every taker of a lock moves in the same change.
+- **Refusals read the SQLSTATE**: `isUniqueViolation` (P2002), `isForeignKeyViolation` (P2003)
+  and `isStatementTimeout` (a statement past `limitTransactionTime`; Drizzle's message is the failed
+  query, so a test on the message no longer finds "statement timeout"), in `lib/db/errors.ts`.
 - **Values keep their types.** Timestamps are `Date`, 64-bit counters `bigint` and `bytea` a
   `Buffer`, as Prisma returned them. The schema sets uuid ids and `updated_at` the way Prisma did.
 - **The tests stay.** The integration suite is the safety net for each move, and its fixtures

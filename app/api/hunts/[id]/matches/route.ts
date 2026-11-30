@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { HuntValidationError } from "@/lib/hunt/hunt";
+import { findTenantHunt } from "@/lib/hunt/store";
 import { isEventQuery, parseSavedHuntQuery, type SavedQuery } from "@/lib/hunt/input";
 import { searchEventsWithinLimit, type EventSearchOutcome } from "@/lib/hunt/events-search";
 import { eventArchiveFromEnv } from "@/lib/lake/env";
@@ -21,7 +22,7 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
     const authed = requireTenantMember(req);
     if ("response" in authed) return authed.response;
     const { tenantId } = authed;
-    const hunt = await prisma.hunt.findFirst({ where: { id: params.id, tenantId } });
+    const hunt = await findTenantHunt(db, tenantId, params.id);
     if (!hunt) return NextResponse.json({ error: "Hunt not found" }, { status: 404 });
     let query;
     try {
@@ -42,8 +43,8 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
 /** One page of what `query` matches now: events from the archive for an event hunt, else detections. */
 function searchMatches(tenantId: string, query: SavedQuery, cursor: string | undefined): Promise<SearchOutcome | EventSearchOutcome> {
   return isEventQuery(query)
-    ? searchEventsWithinLimit(prisma, eventArchiveFromEnv(), tenantId, query)
-    : searchWithinLimit(prisma, tenantId, { source: "detections", query, cursor });
+    ? searchEventsWithinLimit(db, eventArchiveFromEnv(), tenantId, query)
+    : searchWithinLimit(db, tenantId, { source: "detections", query, cursor });
 }
 
 function matchesResponse(outcome: SearchOutcome | EventSearchOutcome): NextResponse {

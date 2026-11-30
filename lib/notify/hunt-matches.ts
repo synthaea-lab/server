@@ -1,4 +1,5 @@
-import type { PrismaClient } from "@prisma/client";
+import type { Db } from "@/lib/db";
+import { findTenantHunt } from "@/lib/hunt/store";
 import { enqueue } from "./outbox";
 import { consoleUrl } from "./urls";
 
@@ -13,14 +14,14 @@ import { consoleUrl } from "./urls";
  * has new matches on every run to one message per cooldown and channel.
  */
 export async function notifyHuntNewMatches(
-  db: PrismaClient,
+  db: Db,
   hunt: { id: string; tenantId: string; version: number },
   run: { id: string; newMatchCount: number; matchCount: number; startedAt: Date },
   env: Record<string, string | undefined> = process.env
 ): Promise<number> {
   if (run.newMatchCount <= 0) return 0;
   try {
-    const row = await db.hunt.findFirst({ where: { id: hunt.id, tenantId: hunt.tenantId }, select: { name: true } });
+    const row = await findTenantHunt(db, hunt.tenantId, hunt.id);
     return await enqueue(
       db,
       {

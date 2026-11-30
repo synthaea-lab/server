@@ -1,4 +1,4 @@
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { NoOrganization } from "@/components/NoOrganization";
 import { SEVERITIES } from "@/lib/hunt/hunt";
@@ -53,7 +53,7 @@ async function loadSearchResult(tenantId: string, searchParams: SearchParams): P
   if (asked.kind === "none") return asked;
   if (asked.kind === "invalid") return { kind: "problem", message: asked.error };
   try {
-    const outcome = await searchWithinLimit(prisma, tenantId, asked.request);
+    const outcome = await searchWithinLimit(db, tenantId, asked.request);
     return outcome.status === "ok" ? { kind: "results", page: outcome.page } : unavailableSearchProblem(outcome);
   } catch (error) {
     if (isUnexpectedSearchError(error)) console.error("Hunt search page error:", error);

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { notifications } from "@/lib/db/schema";
 import { requireTenantAdmin, requireTenantMember } from "@/lib/access/admin-auth";
 import { recordAudit } from "@/lib/audit";
 import { invalidRequest } from "@/lib/http/handler";
@@ -9,7 +10,7 @@ import { EVENTS, CHANNELS_PER_TENANT, CRON_PERIOD_SECONDS } from "@/lib/notify/o
 import { guardOptionsFromEnv, NotifyBlockedError, resolvePublicTarget } from "@/lib/notify/guard";
 import { currentKey, sealSecret, sealUrl } from "@/lib/notify/secret";
 import { channelView, newSigningSecret } from "@/lib/notify/channels";
-import { createChannelUnderCap, ownsEveryHunt } from "@/lib/notify/channel-store";
+import { createChannelUnderCap, listTenantChannels, ownsEveryHunt, undeliveredOf } from "@/lib/notify/channel-store";
 
 const CreateSchema = z.object({
   url: z.string().url().max(2048),
@@ -29,13 +30,8 @@ export async function GET(req: NextRequest) {
     const authed = requireTenantMember(req);
     if ("response" in authed) return authed.response;
     const { tenantId } = authed;
-    const channels = await prisma.notificationChannel.findMany({
-      where: { tenantId },
-      orderBy: { createdAt: "asc" },
-    });
-    const backlog = await prisma.notification.count({
-      where: { tenantId, deliveredAt: null, failedAt: null },
-    });
+    const channels = await listTenantChannels(db, tenantId);
+    const backlog = await db.$count(notifications, undeliveredOf(tenantId));
     return NextResponse.json({ channels: channels.map(channelView), backlog });
   } catch (error) {
     console.error("List notification channels error:", error);
@@ -65,7 +61,7 @@ export async function POST(req: NextRequest) {
       // Coarse on purpose: the finer reason is not a port-scan oracle.
       return NextResponse.json({ error: "This URL cannot be used as a notification target" }, { status: 400 });
     }
-    if (!(await ownsEveryHunt(prisma, tenantId, request.huntIds))) {
+    if (!(await ownsEveryHunt(db, tenantId, request.huntIds))) {
       return NextResponse.json({ error: "Unknown hunt" }, { status: 400 });
     }
     return await createChannel({ tenantId, userId }, request);
@@ -102,7 +98,7 @@ async function createChannel(
   if (!sealedSecret || !sealedUrl) return notConfigured();
   const host = new URL(url).host;
 
-  const created = await prisma.$transaction(async (tx) => {
+  const created = await db.transaction(async (tx) => {
     const creation = await createChannelUnderCap(tx, {
       id,
       tenantId: caller.tenantId,

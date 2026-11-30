@@ -2,7 +2,7 @@
  * The row changes of the admin actions on a channel (`PATCH /api/notify/channels/{id}`). Pure:
  * the clock and the sealed secret come from the caller.
  */
-import type { NotificationChannel, Prisma } from "@prisma/client";
+import type { ChannelChanges, NotificationChannel } from "@/lib/notify/channels";
 import type { SealedSecret } from "@/lib/notify/secret";
 
 /**
@@ -13,11 +13,11 @@ import type { SealedSecret } from "@/lib/notify/secret";
 export const PREVIOUS_SECRET_GRACE_MS = 24 * 3_600_000;
 
 /** Re-activates a paused or disabled channel and restarts its count of consecutive failures. */
-export function enabledChannel(now: Date): Prisma.NotificationChannelUpdateInput {
+export function enabledChannel(now: Date): ChannelChanges {
   return { status: "active", pauseCountFrom: now };
 }
 
-export const DISABLED_CHANNEL: Prisma.NotificationChannelUpdateInput = { status: "disabled" };
+export const DISABLED_CHANNEL: ChannelChanges = { status: "disabled" };
 
 /** Signs with `sealed` from now on, keeping the current secret as the previous one for the grace period. */
 export function rotatedSecret(
@@ -37,7 +37,7 @@ export function rotatedSecret(
 export type SubscriptionUpdate = { events?: string[]; huntIds?: string[]; cooldownSeconds?: number };
 
 /** The subscription fields an `update` names; the others keep their value. */
-export function updatedSubscription({ events, huntIds, cooldownSeconds }: SubscriptionUpdate): Prisma.NotificationChannelUpdateInput {
+export function updatedSubscription({ events, huntIds, cooldownSeconds }: SubscriptionUpdate): ChannelChanges {
   return {
     ...(events ? { events } : {}),
     ...(huntIds ? { huntIds } : {}),

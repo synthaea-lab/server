@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { MAX_CONCURRENT_SEARCHES_PER_TENANT, parseSearchRequest, searchFailure, searchWithinLimit } from "@/lib/hunt/search";
 import { searchEventsWithinLimit } from "@/lib/hunt/events-search";
@@ -31,8 +31,8 @@ export async function POST(req: NextRequest) {
     const request = parseSearchRequest(await req.json().catch(() => null));
     const outcome =
       request.source === "events"
-        ? await searchEventsWithinLimit(prisma, eventArchiveFromEnv(), tenantId, request.query)
-        : await searchWithinLimit(prisma, tenantId, request);
+        ? await searchEventsWithinLimit(db, eventArchiveFromEnv(), tenantId, request.query)
+        : await searchWithinLimit(db, tenantId, request);
     if (isArchiveUnavailable(outcome)) return archiveUnavailableResponse(outcome);
     if (outcome.status === "busy") {
       return NextResponse.json(

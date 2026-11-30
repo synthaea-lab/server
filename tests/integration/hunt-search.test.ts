@@ -1,7 +1,10 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
 import { Prisma } from "@prisma/client";
+import { sql } from "drizzle-orm";
 import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
+import { isStatementTimeout } from "@/lib/db/errors";
 import { createTenantHeaders } from "../helpers/http";
 import { POST as searchRoute } from "@/app/api/hunts/search/route";
 import { GET as matchesRoute } from "@/app/api/hunts/[id]/matches/route";
@@ -28,7 +31,7 @@ const ids = (page: SearchPage) => page.rows.map((r) => r.id);
 const detectionRows = (page: SearchPage) => page.rows as DetectionRow[];
 
 async function run(tenantId: string, request: SearchRequest): Promise<SearchPage> {
-  const outcome = await searchWithinLimit(prisma, tenantId, request);
+  const outcome = await searchWithinLimit(db, tenantId, request);
   if (outcome.status !== "ok") throw new Error("busy");
   return outcome.page;
 }
@@ -232,33 +235,33 @@ describe("ad-hoc search over detections and cases (real database)", () => {
     const tenant = await createTestTenant();
     const other = await createTestTenant();
     const slow = (t: string) =>
-      searchWithinLimit(prisma, t, { source: "detections", query: huntQuery }, new Date(), {
-        beforeQuery: (tx) => tx.$executeRaw(Prisma.sql`SELECT pg_sleep(1.5)`),
+      searchWithinLimit(db, t, { source: "detections", query: huntQuery }, new Date(), {
+        beforeQuery: (tx) => tx.execute(sql`SELECT pg_sleep(1.5)`),
       });
 
     const inFlight = Array.from({ length: MAX_CONCURRENT_SEARCHES_PER_TENANT }, () => slow(tenant.id));
     // Let both take their lock before the next one asks.
     await new Promise((resolve) => setTimeout(resolve, 600));
 
-    expect(await searchWithinLimit(prisma, tenant.id, { source: "detections", query: huntQuery })).toEqual({ status: "busy" });
+    expect(await searchWithinLimit(db, tenant.id, { source: "detections", query: huntQuery })).toEqual({ status: "busy" });
     const res = await searchRoute(post(tenant.id, { query: huntQuery }));
     expect(res.status).toBe(429);
     expect(res.headers.get("Retry-After")).toBe("5");
-    expect((await searchWithinLimit(prisma, other.id, { source: "detections", query: huntQuery })).status).toBe("ok");
+    expect((await searchWithinLimit(db, other.id, { source: "detections", query: huntQuery })).status).toBe("ok");
 
     for (const outcome of await Promise.all(inFlight)) expect(outcome.status).toBe("ok");
-    expect((await searchWithinLimit(prisma, tenant.id, { source: "detections", query: huntQuery })).status).toBe("ok");
+    expect((await searchWithinLimit(db, tenant.id, { source: "detections", query: huntQuery })).status).toBe("ok");
   });
 
   it("cancels a search over its time limit, frees its slot, and answers 504 over the API", async () => {
     const tenant = await createTestTenant();
     await expect(
-      searchWithinLimit(prisma, tenant.id, { source: "detections", query: huntQuery }, new Date(), {
+      searchWithinLimit(db, tenant.id, { source: "detections", query: huntQuery }, new Date(), {
         statementTimeoutMs: 100,
-        beforeQuery: (tx) => tx.$executeRaw(Prisma.sql`SELECT pg_sleep(2)`),
+        beforeQuery: (tx) => tx.execute(sql`SELECT pg_sleep(2)`),
       })
-    ).rejects.toThrow(/statement timeout/i);
-    expect((await searchWithinLimit(prisma, tenant.id, { source: "detections", query: huntQuery })).status).toBe("ok");
+    ).rejects.toSatisfy(isStatementTimeout);
+    expect((await searchWithinLimit(db, tenant.id, { source: "detections", query: huntQuery })).status).toBe("ok");
   });
 
   describe("GET /api/hunts/[id]/matches", () => {

@@ -1,14 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
-import type { NotificationChannel, Prisma } from "@prisma/client";
+import { eq } from "drizzle-orm";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { db, type Tx } from "@/lib/db";
+import { notificationChannels } from "@/lib/db/schema";
 import { requireTenantAdmin } from "@/lib/access/admin-auth";
 import { recordAudit } from "@/lib/audit";
 import { invalidRequest } from "@/lib/http/handler";
 import { EVENTS, CRON_PERIOD_SECONDS, resendFailed } from "@/lib/notify/outbox";
 import { sealSecret } from "@/lib/notify/secret";
-import { channelView, newSigningSecret } from "@/lib/notify/channels";
-import { ownsEveryHunt } from "@/lib/notify/channel-store";
+import { channelView, newSigningSecret, type ChannelChanges, type NotificationChannel } from "@/lib/notify/channels";
+import { findTenantChannel, ownsEveryHunt } from "@/lib/notify/channel-store";
 import { DISABLED_CHANNEL, enabledChannel, rotatedSecret, updatedSubscription } from "@/lib/notify/channel-changes";
 
 const PatchSchema = z
@@ -27,7 +28,7 @@ type PatchRequest = z.infer<typeof PatchSchema>;
  * once (`rotate_secret`), or how many rows went back in the queue (`resend_failed`).
  */
 type ChannelChange = {
-  data: Prisma.NotificationChannelUpdateInput;
+  data: ChannelChanges;
   rotation?: { secret: string; previousSecretValidUntil: Date };
   resent?: number;
 };
@@ -50,15 +51,15 @@ export async function PATCH(req: NextRequest, { params }: Ctx) {
     if (!parsed.success) return invalidRequest(parsed.error);
     const { action } = parsed.data;
 
-    const channel = await prisma.notificationChannel.findFirst({ where: { id: params.id, tenantId } });
+    const channel = await findTenantChannel(db, tenantId, params.id);
     if (!channel) return NextResponse.json({ error: "Channel not found" }, { status: 404 });
 
     // The change (including a resend's requeue) and its audit row commit together or not at all.
-    return await prisma.$transaction(async (tx) => {
+    return await db.transaction(async (tx) => {
       const change = await channelChange(tx, channel, parsed.data, tenantId);
       if (change instanceof NextResponse) return change;
 
-      const updated = await tx.notificationChannel.update({ where: { id: channel.id }, data: change.data });
+      const updated = await updateChannel(tx, channel.id, change.data);
       await recordAudit(tx, {
         tenantId,
         userId,
@@ -82,11 +83,11 @@ export async function DELETE(req: NextRequest, { params }: Ctx) {
     if ("response" in authed) return authed.response;
     const { tenantId, userId } = authed;
 
-    const channel = await prisma.notificationChannel.findFirst({ where: { id: params.id, tenantId } });
+    const channel = await findTenantChannel(db, tenantId, params.id);
     if (!channel) return NextResponse.json({ error: "Channel not found" }, { status: 404 });
 
-    await prisma.$transaction(async (tx) => {
-      await tx.notificationChannel.delete({ where: { id: channel.id } });
+    await db.transaction(async (tx) => {
+      await tx.delete(notificationChannels).where(eq(notificationChannels.id, channel.id));
       await recordAudit(tx, {
         tenantId,
         userId,
@@ -103,8 +104,21 @@ export async function DELETE(req: NextRequest, { params }: Ctx) {
 }
 
 /** The change `request.action` makes to `channel`, or the refusal to make it. */
+/**
+ * Writes `data` to the channel and returns it as it now is. A change that names no column (a
+ * resend) writes nothing and reads the channel back, as Prisma's update with no data did.
+ */
+async function updateChannel(tx: Tx, channelId: string, data: ChannelChanges): Promise<NotificationChannel> {
+  const byId = eq(notificationChannels.id, channelId);
+  const [updated] = Object.keys(data).length === 0
+    ? await tx.select().from(notificationChannels).where(byId)
+    : await tx.update(notificationChannels).set(data).where(byId).returning();
+  if (!updated) throw new Error(`notification channel ${channelId} was deleted while it was being changed`);
+  return updated;
+}
+
 async function channelChange(
-  tx: Prisma.TransactionClient,
+  tx: Tx,
   channel: NotificationChannel,
   request: PatchRequest,
   tenantId: string
