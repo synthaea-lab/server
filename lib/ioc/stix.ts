@@ -28,14 +28,15 @@
  */
 
 import {
+  assertFeedSource,
   buildFeedFromLines,
-  isValidFeedName,
-  MAX_FEED_TEXT_BYTES,
+  refusedLine,
   type FeedInput,
   type FeedResult,
-  type RejectReason,
+  type Refusal,
   type SourceLine,
 } from "@/lib/ioc/feed";
+import { isRecord, parseJsonSource } from "@/lib/ioc/json-source";
 
 export interface StixFeedInput extends Omit<FeedInput, "text" | "defaultKind"> {
   /** The bundle's JSON text. */
@@ -54,87 +55,88 @@ const KIND_OF: Record<string, "sha256" | "ip" | "domain"> = {
   "domain-name:value": "domain",
 };
 
+/** The lifetime fields, in the order they are judged, and when an instant falls outside each. */
+const LIFETIME_BOUNDS = [
+  { field: "valid_until", reason: "expired", isOutside: (at: number, now: number) => at <= now },
+  { field: "valid_from", reason: "not_yet_valid", isOutside: (at: number, now: number) => at > now },
+] as const;
+
+type Indicator = Record<string, unknown>;
+
 /** STIX string escapes: only `\'` and `\\` mean anything inside a quoted value. */
 function unescapeStix(value: string): string {
   return value.replace(/\\(['\\])/g, "$1");
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /**
- * Builds one feed file from a STIX bundle.
+ * The `objects` of a bundle.
  *
- * @throws RangeError for an invalid feed name, a source over {@link MAX_FEED_TEXT_BYTES}, or text
- *   that is not a bundle (not JSON, or no `objects` array).
+ * @throws RangeError for text that is not a bundle (not JSON, no `objects` array, another `type`).
  */
-export function buildFeedFromStix(input: StixFeedInput): FeedResult {
-  if (!isValidFeedName(input.feed)) throw new RangeError(`invalid feed name: ${JSON.stringify(input.feed)}`);
-  if (Buffer.byteLength(input.json) > MAX_FEED_TEXT_BYTES) throw new RangeError("feed text too large");
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(input.json);
-  } catch {
-    throw new RangeError("the source is not JSON");
-  }
+function bundleObjects(json: string): unknown[] {
+  const parsed = parseJsonSource(json);
   if (!isRecord(parsed) || !Array.isArray(parsed.objects)) {
     throw new RangeError("the source is not a STIX bundle (no `objects` array)");
   }
   if (parsed.type !== undefined && parsed.type !== "bundle") {
     throw new RangeError(`the source is a ${JSON.stringify(parsed.type)}, not a STIX bundle`);
   }
+  return parsed.objects;
+}
 
-  const lines: SourceLine[] = [];
-  parsed.objects.forEach((object: unknown, index: number) => {
-    const line = index + 1;
-    if (!isRecord(object) || object.type !== "indicator") return;
-    const refuse = (reason: RejectReason, value: string): SourceLine => ({ line, refuse: { reason, value } });
+function isIndicator(object: unknown): object is Indicator {
+  return isRecord(object) && object.type === "indicator";
+}
 
-    const pattern = object.pattern;
-    if (typeof pattern !== "string") {
-      lines.push(refuse("bad_stix", String(object.id ?? "indicator without a pattern")));
-      return;
-    }
-    if (object.pattern_type !== undefined && object.pattern_type !== "stix") {
-      lines.push(refuse("unsupported_pattern", pattern));
-      return;
-    }
-    if (object.revoked === true) {
-      lines.push(refuse("revoked", pattern));
-      return;
-    }
-    for (const [field, reason, outside] of [
-      ["valid_until", "expired", (at: number) => at <= input.now.getTime()],
-      ["valid_from", "not_yet_valid", (at: number) => at > input.now.getTime()],
-    ] as const) {
-      const raw = object[field];
-      if (raw === undefined) continue;
-      const at = typeof raw === "string" ? Date.parse(raw) : NaN;
-      if (Number.isNaN(at)) {
-        lines.push(refuse("bad_stix", `${field}: ${String(raw)}`));
-        return;
-      }
-      if (outside(at)) {
-        lines.push(refuse(reason, pattern));
-        return;
-      }
-    }
+/** One indicator as a source line: `kind:value`, or why it was refused. */
+function indicatorLine(line: number, indicator: Indicator, now: Date): SourceLine {
+  const pattern = indicator.pattern;
+  if (typeof pattern !== "string") return refusedLine(line, "bad_stix", String(indicator.id ?? "indicator without a pattern"));
+  const refusal = indicatorRefusal(indicator, pattern, now);
+  if (refusal !== null) return refusedLine(line, refusal.reason, refusal.value);
+  return patternLine(line, pattern);
+}
 
-    const match = PATTERN.exec(pattern.trim());
-    if (match === null) {
-      lines.push(refuse("unsupported_pattern", pattern));
-      return;
-    }
-    const value = unescapeStix(match[2]).trim();
-    // A CIDR range is a different indicator from its network address: never narrow it silently.
-    if (KIND_OF[match[1]] === "ip" && value.includes("/")) {
-      lines.push(refuse("unsupported_pattern", pattern));
-      return;
-    }
-    lines.push({ line, text: `${KIND_OF[match[1]]}:${value}` });
-  });
+/** Why an indicator is not taken whatever its pattern says (its language, revocation, lifetime), or null. */
+function indicatorRefusal(indicator: Indicator, pattern: string, now: Date): Refusal | null {
+  if (indicator.pattern_type !== undefined && indicator.pattern_type !== "stix") return { reason: "unsupported_pattern", value: pattern };
+  if (indicator.revoked === true) return { reason: "revoked", value: pattern };
+  return lifetimeRefusal(indicator, pattern, now);
+}
 
+/** The first lifetime field that cannot be read, or that `now` falls outside of, or null. */
+function lifetimeRefusal(indicator: Indicator, pattern: string, now: Date): Refusal | null {
+  for (const bound of LIFETIME_BOUNDS) {
+    const raw = indicator[bound.field];
+    if (raw === undefined) continue;
+    const at = typeof raw === "string" ? Date.parse(raw) : NaN;
+    if (Number.isNaN(at)) return { reason: "bad_stix", value: `${bound.field}: ${String(raw)}` };
+    if (bound.isOutside(at, now.getTime())) return { reason: bound.reason, value: pattern };
+  }
+  return null;
+}
+
+/** The `kind:value` a single-comparison pattern stands for, or its refusal. */
+function patternLine(line: number, pattern: string): SourceLine {
+  const match = PATTERN.exec(pattern.trim());
+  if (match === null) return refusedLine(line, "unsupported_pattern", pattern);
+  const kind = KIND_OF[match[1]];
+  const value = unescapeStix(match[2]).trim();
+  // A CIDR range is a different indicator from its network address: never narrow it silently.
+  if (kind === "ip" && value.includes("/")) return refusedLine(line, "unsupported_pattern", pattern);
+  return { line, text: `${kind}:${value}` };
+}
+
+/**
+ * Builds one feed file from a STIX bundle.
+ *
+ * @throws RangeError for an invalid feed name, a source over `MAX_FEED_TEXT_BYTES`, or text
+ *   that is not a bundle (not JSON, or no `objects` array).
+ */
+export function buildFeedFromStix(input: StixFeedInput): FeedResult {
+  assertFeedSource(input.feed, input.json);
+  const lines = bundleObjects(input.json).flatMap((object, index) =>
+    isIndicator(object) ? [indicatorLine(index + 1, object, input.now)] : [],
+  );
   return buildFeedFromLines({ ...input, defaultKind: undefined }, lines);
 }

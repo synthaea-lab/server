@@ -29,15 +29,15 @@
  */
 
 import {
+  assertFeedSource,
   buildFeedFromLines,
-  isValidFeedName,
-  MAX_FEED_TEXT_BYTES,
+  refusedLine,
   type FeedInput,
   type FeedResult,
   type IocKind,
-  type RejectReason,
   type SourceLine,
 } from "@/lib/ioc/feed";
+import { isRecord, parseJsonSource } from "@/lib/ioc/json-source";
 
 export interface MispFeedInput extends Omit<FeedInput, "text" | "defaultKind"> {
   /** The export's JSON text. */
@@ -51,10 +51,6 @@ const KIND_OF: Record<string, IocKind> = {
   domain: "domain",
   hostname: "domain",
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /** MISP serialises booleans as `true`/`false` or as `"1"`/`"0"`, depending on the endpoint. */
 function truthy(value: unknown): boolean {
@@ -71,54 +67,54 @@ function eventsOf(parsed: unknown): Record<string, unknown>[] | null {
   return null;
 }
 
+/** An attribute as read, and whether the object it sits in is deleted. */
+interface ReadAttribute {
+  attribute: unknown;
+  inDeletedObject: boolean;
+}
+
+function listOf(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+/** Every attribute of the events in the order read: each event's own, then its objects'. */
+function attributesInOrder(events: Record<string, unknown>[]): ReadAttribute[] {
+  return events.flatMap((event) => [
+    ...listOf(event.Attribute).map((attribute) => ({ attribute, inDeletedObject: false })),
+    ...listOf(event.Object)
+      .filter(isRecord)
+      .flatMap((object) => {
+        const inDeletedObject = truthy(object.deleted);
+        return listOf(object.Attribute).map((attribute) => ({ attribute, inDeletedObject }));
+      }),
+  ]);
+}
+
+/** One attribute as a source line: `kind:value`, or why it was refused. */
+function attributeLine(line: number, { attribute, inDeletedObject }: ReadAttribute): SourceLine {
+  if (!isRecord(attribute) || typeof attribute.type !== "string" || typeof attribute.value !== "string") {
+    return refusedLine(line, "bad_misp", "attribute without a type and a value");
+  }
+  const { type, value } = attribute;
+  if (inDeletedObject || truthy(attribute.deleted)) return refusedLine(line, "deleted", value);
+  const kind: IocKind | undefined = KIND_OF[type];
+  if (kind === undefined) return refusedLine(line, "unknown_kind", `${type}: ${value}`);
+  if (!truthy(attribute.to_ids)) return refusedLine(line, "not_for_detection", value);
+  return { line, text: `${kind}:${value.trim()}` };
+}
+
 /**
  * Builds one feed file from a MISP export.
  *
- * @throws RangeError for an invalid feed name, a source over {@link MAX_FEED_TEXT_BYTES}, or text
+ * @throws RangeError for an invalid feed name, a source over `MAX_FEED_TEXT_BYTES`, or text
  *   that holds no MISP event (not JSON, or no `Event`/`response` envelope).
  */
 export function buildFeedFromMisp(input: MispFeedInput): FeedResult {
-  if (!isValidFeedName(input.feed)) throw new RangeError(`invalid feed name: ${JSON.stringify(input.feed)}`);
-  if (Buffer.byteLength(input.json) > MAX_FEED_TEXT_BYTES) throw new RangeError("feed text too large");
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(input.json);
-  } catch {
-    throw new RangeError("the source is not JSON");
-  }
-  const events = eventsOf(parsed);
+  assertFeedSource(input.feed, input.json);
+  const events = eventsOf(parseJsonSource(input.json));
   if (events === null || events.length === 0) {
     throw new RangeError("the source holds no MISP event (expected `response`, `Event` or an event with `Attribute`)");
   }
-
-  const lines: SourceLine[] = [];
-  let line = 0;
-  const read = (attribute: unknown, inDeletedObject = false) => {
-    line++;
-    const refuse = (reason: RejectReason, value: string): void => {
-      lines.push({ line, refuse: { reason, value } });
-    };
-    if (!isRecord(attribute) || typeof attribute.type !== "string" || typeof attribute.value !== "string") {
-      refuse("bad_misp", "attribute without a type and a value");
-      return;
-    }
-    const { type, value } = attribute;
-    if (inDeletedObject || truthy(attribute.deleted)) return refuse("deleted", value);
-    const kind = KIND_OF[type];
-    if (kind === undefined) return refuse("unknown_kind", `${type}: ${value}`);
-    if (!truthy(attribute.to_ids)) return refuse("not_for_detection", value);
-    lines.push({ line, text: `${kind}:${value.trim()}` });
-  };
-
-  for (const event of events) {
-    for (const attribute of Array.isArray(event.Attribute) ? event.Attribute : []) read(attribute);
-    for (const object of Array.isArray(event.Object) ? event.Object : []) {
-      if (!isRecord(object)) continue;
-      const deleted = truthy(object.deleted);
-      for (const attribute of Array.isArray(object.Attribute) ? object.Attribute : []) read(attribute, deleted);
-    }
-  }
-
+  const lines = attributesInOrder(events).map((read, index) => attributeLine(index + 1, read));
   return buildFeedFromLines({ ...input, defaultKind: undefined }, lines);
 }
