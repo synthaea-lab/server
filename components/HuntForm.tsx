@@ -10,11 +10,11 @@ import {
   saveResponseMessage,
   type HuntFormValues,
 } from "@/lib/hunt/form";
-import { isSignInRedirect, SESSION_EXPIRED_MESSAGE } from "@/lib/hunt/view";
-
-const INPUT = "mt-1 block w-full rounded-md border border-gray-300 px-3 py-1.5 text-sm text-gray-900";
-const LABEL = "block text-sm font-medium text-gray-700";
-const HINT = "mt-1 text-xs text-gray-500";
+import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { Button, LinkButton } from "@/components/ui/Button";
+import { Callout } from "@/components/ui/Callout";
+import { Check, CheckGroup, Field, INPUT_CLASS } from "@/components/ui/Field";
+import { Panel } from "@/components/ui/Page";
 
 /**
  * Creates a hunt (`huntId` absent) or changes one (`huntId` set). `queryInvalid` is a stored query
@@ -54,7 +54,7 @@ export function HuntForm({
         body: JSON.stringify(result.body),
       });
       if (isSignInRedirect(res)) {
-        setError(SESSION_EXPIRED_MESSAGE);
+        setError(SESSION_ENDED_MESSAGE);
         return;
       }
       const body = await res.json().catch(() => ({}));
@@ -73,131 +73,146 @@ export function HuntForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="max-w-2xl space-y-5">
+    <form onSubmit={handleSubmit} className="max-w-3xl space-y-6">
       {queryInvalid && (
-        <p className="rounded-md border border-yellow-200 bg-yellow-50 p-3 text-sm text-yellow-800" role="alert">
+        <Callout tone="caution" role="alert">
           The stored query of this hunt no longer parses, so the form shows the default query (last 7 days,
           no filter). Saving replaces the stored query: set the one you want before you save.
-        </p>
+        </Callout>
       )}
-      <div>
-        <label className={LABEL} htmlFor="hunt-name">Name</label>
-        <input id="hunt-name" className={INPUT} value={values.name} maxLength={120} required
-          onChange={(e) => set("name", e.target.value)} />
-      </div>
-      <div>
-        <label className={LABEL} htmlFor="hunt-description">Description (optional)</label>
-        <textarea id="hunt-description" className={INPUT} rows={2} value={values.description} maxLength={2000}
-          onChange={(e) => set("description", e.target.value)} />
-      </div>
+      <FormPanel title="About" description="How the hunt appears in the list and in notifications.">
+        <Field label="Name" htmlFor="hunt-name">
+          <input id="hunt-name" className={INPUT_CLASS} value={values.name} maxLength={120} required
+            onChange={(e) => set("name", e.target.value)} />
+        </Field>
+        <Field label="Description (optional)" htmlFor="hunt-description">
+          <textarea id="hunt-description" className={INPUT_CLASS} rows={2} value={values.description} maxLength={2000}
+            onChange={(e) => set("description", e.target.value)} />
+        </Field>
+      </FormPanel>
 
-      <fieldset className="space-y-4 rounded-lg border border-gray-200 p-4">
-        <legend className="px-1 text-sm font-semibold text-gray-900">Query</legend>
-        <div>
-          <label className={LABEL} htmlFor="hunt-source">Search in</label>
-          <select id="hunt-source" className={INPUT} value={values.source}
+      <FormPanel title="Query" description="What each run looks for, counted back from the moment it starts.">
+        <Field
+          label="Search in"
+          htmlFor="hunt-source"
+          hint="The archive holds every event the agents sent, for the tenant's retention. It is read when the hunt runs; it is off when the telemetry lake is not configured."
+        >
+          <select id="hunt-source" className={INPUT_CLASS} value={values.source}
             onChange={(e) => set("source", e.target.value === "events" ? "events" : "detections")}>
             <option value="detections">Detections</option>
             <option value="events">Event archive (telemetry lake)</option>
           </select>
-          <p className={HINT}>The archive holds every event the agents sent, for the tenant&apos;s retention. It is read when the hunt runs; it is off when the telemetry lake is not configured.</p>
-        </div>
-        {values.source === "events" ? (
-          <>
-        <div>
-          <label className={LABEL} htmlFor="hunt-days">Look back (UTC days)</label>
-          <input id="hunt-days" className={INPUT} inputMode="numeric" value={values.lastDays}
-            onChange={(e) => set("lastDays", e.target.value)} />
-          <p className={HINT}>Whole UTC days including today (1 is today only), from the start of each run. 1 to 90.</p>
-        </div>
-        <div>
-          <label className={LABEL} htmlFor="hunt-types">Event types</label>
-          <input id="hunt-types" className={INPUT} placeholder="exec, dns_query" value={values.types}
-            onChange={(e) => set("types", e.target.value)} />
-          <p className={HINT}>Lowercase names as the archive stores them. Empty: every type.</p>
-        </div>
-        {EVENT_FILTERS.map((name) => (
-          <div key={name}>
-            <label className={LABEL} htmlFor={`hunt-where-${name}`}>{name}</label>
-            <input id={`hunt-where-${name}`} className={`${INPUT} font-mono`} value={values.where[name]}
-              onChange={(e) => set("where", { ...values.where, [name]: e.target.value })} />
-          </div>
-        ))}
-        <p className={HINT}>Exact matches on the event&apos;s typed columns, all of which must hold. Empty: no filter. A run counts up to 1000 events and keeps the newest 50.</p>
-          </>
-        ) : (
-          <>
-        <div>
-          <label className={LABEL} htmlFor="hunt-hours">Look back (hours)</label>
-          <input id="hunt-hours" className={INPUT} inputMode="numeric" value={values.lastHours}
-            onChange={(e) => set("lastHours", e.target.value)} />
-          <p className={HINT}>From the start of each run, so a scheduled hunt keeps meaning “recently”. 1 to 2160 (90 days).</p>
-        </div>
-        <div>
-          <label className={LABEL} htmlFor="hunt-techniques">ATT&amp;CK techniques</label>
-          <input id="hunt-techniques" className={INPUT} placeholder="T1059, T1003.001" value={values.techniques}
-            onChange={(e) => set("techniques", e.target.value)} />
-          <p className={HINT}>T1059 also matches its sub-techniques; T1059.001 only itself. Empty: any.</p>
-        </div>
-        <div>
-          <span className={LABEL}>Severities</span>
-          <div className="mt-1 flex gap-4">
-            {SEVERITIES.map((severity) => (
-              <label key={severity} className="flex items-center gap-1.5 text-sm text-gray-700">
-                <input type="checkbox" checked={values.severities.includes(severity)}
-                  onChange={(e) =>
-                    set("severities", e.target.checked
-                      ? SEVERITIES.filter((s) => s === severity || values.severities.includes(s))
-                      : values.severities.filter((s) => s !== severity))
-                  } />
-                {severity}
-              </label>
-            ))}
-          </div>
-          <p className={HINT}>None ticked: any severity.</p>
-        </div>
-        <div>
-          <label className={LABEL} htmlFor="hunt-agents">Hosts (agent ids)</label>
-          <textarea id="hunt-agents" className={`${INPUT} font-mono`} rows={2} value={values.agentIds}
-            onChange={(e) => set("agentIds", e.target.value)} />
-          <p className={HINT}>One per line or separated by commas. Empty: every host.</p>
-        </div>
-        <div>
-          <label className={LABEL} htmlFor="hunt-text">Text</label>
-          <input id="hunt-text" className={INPUT} value={values.text} maxLength={256}
-            onChange={(e) => set("text", e.target.value)} />
-          <p className={HINT}>A literal, case-insensitive substring of the detection’s event, 3 to 256 characters. Empty: no text filter.</p>
-        </div>
-          </>
-        )}
-      </fieldset>
+        </Field>
+        {values.source === "events" ? <EventQueryFields values={values} set={set} /> : <DetectionQueryFields values={values} set={set} />}
+      </FormPanel>
 
-      <div>
-        <label className={LABEL} htmlFor="hunt-schedule">Run every (minutes)</label>
-        <input id="hunt-schedule" className={INPUT} inputMode="numeric" value={values.scheduleMinutes}
-          onChange={(e) => set("scheduleMinutes", e.target.value)} />
-        <p className={HINT}>5 to 10080 (a week). Empty: manual only.</p>
-      </div>
-      <label className="flex items-center gap-2 text-sm text-gray-700">
-        <input type="checkbox" checked={values.active} onChange={(e) => set("active", e.target.checked)} />
-        Active (a paused hunt keeps its history and is not run on its schedule)
-      </label>
+      <FormPanel title="Schedule" description="A scheduled hunt runs on its own and can notify a webhook when it finds something new.">
+        <Field label="Run every (minutes)" htmlFor="hunt-schedule" hint="5 to 10080 (a week). Empty: manual only.">
+          <input id="hunt-schedule" className={INPUT_CLASS} inputMode="numeric" value={values.scheduleMinutes}
+            onChange={(e) => set("scheduleMinutes", e.target.value)} />
+        </Field>
+        <Check checked={values.active} onChange={(e) => set("active", e.target.checked)}>
+          <span className="text-sm text-fg-muted">Active (a paused hunt keeps its history and is not run on its schedule)</span>
+        </Check>
+      </FormPanel>
 
       {huntId && (
-        <p className="text-xs text-gray-500">
+        <p className="text-xs text-fg-subtle">
           Changing the query starts a new query version; past runs keep the query they ran.
         </p>
       )}
-      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
-      <div className="flex items-center gap-3">
-        <button type="submit" disabled={pending}
-          className="px-3 py-1.5 text-sm font-medium rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed">
-          {pending ? "Saving…" : huntId ? "Save changes" : "Create hunt"}
-        </button>
-        <a href={huntId ? `/console/hunts/${huntId}` : "/console/hunts"} className="text-sm text-gray-600 hover:underline">
+      {error && (
+        <Callout tone="danger" role="alert">
+          {error}
+        </Callout>
+      )}
+      <div className="flex items-center justify-end gap-2">
+        <LinkButton href={huntId ? `/console/hunts/${huntId}` : "/console/hunts"} variant="ghost">
           Cancel
-        </a>
+        </LinkButton>
+        <Button type="submit" variant="primary" disabled={pending}>
+          {pending ? "Saving…" : huntId ? "Save changes" : "Create hunt"}
+        </Button>
       </div>
     </form>
+  );
+}
+
+type FieldsProps = {
+  values: HuntFormValues;
+  set: <K extends keyof HuntFormValues>(key: K, value: HuntFormValues[K]) => void;
+};
+
+/** One titled group of the form. */
+function FormPanel({ title, description, children }: { title: string; description: string; children: React.ReactNode }) {
+  return (
+    <Panel className="grid gap-6 p-5 md:grid-cols-[180px_1fr]">
+      <div>
+        <h2 className="text-sm font-semibold text-fg">{title}</h2>
+        <p className="mt-1 text-xs leading-5 text-fg-subtle">{description}</p>
+      </div>
+      <div className="space-y-5">{children}</div>
+    </Panel>
+  );
+}
+
+/** The window and the exact-match filters of a hunt over the event archive. */
+function EventQueryFields({ values, set }: FieldsProps) {
+  return (
+    <>
+      <Field label="Look back (UTC days)" htmlFor="hunt-days" hint="Whole UTC days including today (1 is today only), from the start of each run. 1 to 90.">
+        <input id="hunt-days" className={INPUT_CLASS} inputMode="numeric" value={values.lastDays}
+          onChange={(e) => set("lastDays", e.target.value)} />
+      </Field>
+      <Field label="Event types" htmlFor="hunt-types" hint="Lowercase names as the archive stores them. Empty: every type.">
+        <input id="hunt-types" className={`${INPUT_CLASS} font-mono`} placeholder="exec, dns_query" value={values.types}
+          onChange={(e) => set("types", e.target.value)} />
+      </Field>
+      <div className="grid gap-4 sm:grid-cols-2">
+        {EVENT_FILTERS.map((name) => (
+          <Field key={name} label={<span className="font-mono text-xs">{name}</span>} htmlFor={`hunt-where-${name}`}>
+            <input id={`hunt-where-${name}`} className={`${INPUT_CLASS} font-mono`} value={values.where[name]}
+              onChange={(e) => set("where", { ...values.where, [name]: e.target.value })} />
+          </Field>
+        ))}
+      </div>
+      <p className="text-xs leading-5 text-fg-subtle">Exact matches on the event&apos;s typed columns, all of which must hold. Empty: no filter. A run counts up to 1000 events and keeps the newest 50.</p>
+    </>
+  );
+}
+
+/** The window and the filters of a hunt over the detection store. */
+function DetectionQueryFields({ values, set }: FieldsProps) {
+  return (
+    <>
+      <Field label="Look back (hours)" htmlFor="hunt-hours" hint="From the start of each run, so a scheduled hunt keeps meaning “recently”. 1 to 2160 (90 days).">
+        <input id="hunt-hours" className={INPUT_CLASS} inputMode="numeric" value={values.lastHours}
+          onChange={(e) => set("lastHours", e.target.value)} />
+      </Field>
+      <Field label="ATT&CK techniques" htmlFor="hunt-techniques" hint="T1059 also matches its sub-techniques; T1059.001 only itself. Empty: any.">
+        <input id="hunt-techniques" className={`${INPUT_CLASS} font-mono`} placeholder="T1059, T1003.001" value={values.techniques}
+          onChange={(e) => set("techniques", e.target.value)} />
+      </Field>
+      <CheckGroup legend="Severities" hint="None ticked: any severity.">
+        {SEVERITIES.map((severity) => (
+          <Check key={severity} checked={values.severities.includes(severity)}
+            onChange={(e) =>
+              set("severities", e.target.checked
+                ? SEVERITIES.filter((s) => s === severity || values.severities.includes(s))
+                : values.severities.filter((s) => s !== severity))
+            }>
+            {severity}
+          </Check>
+        ))}
+      </CheckGroup>
+      <Field label="Hosts (agent ids)" htmlFor="hunt-agents" hint="One per line or separated by commas. Empty: every host.">
+        <textarea id="hunt-agents" className={`${INPUT_CLASS} font-mono`} rows={2} value={values.agentIds}
+          onChange={(e) => set("agentIds", e.target.value)} />
+      </Field>
+      <Field label="Text" htmlFor="hunt-text" hint="A literal, case-insensitive substring of the detection’s event, 3 to 256 characters. Empty: no text filter.">
+        <input id="hunt-text" className={INPUT_CLASS} value={values.text} maxLength={256}
+          onChange={(e) => set("text", e.target.value)} />
+      </Field>
+    </>
   );
 }

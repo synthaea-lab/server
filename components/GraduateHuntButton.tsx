@@ -6,11 +6,15 @@ import {
   graduationBody,
   graduationResult,
   IOC_GRADUATION_BODY,
-  isSignInRedirect,
-  SESSION_EXPIRED_MESSAGE,
+  type DraftFile,
   type GraduationForm,
   type GraduationResult,
 } from "@/lib/hunt/view";
+import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { Button } from "@/components/ui/Button";
+import { Callout } from "@/components/ui/Callout";
+import { Field, INPUT_CLASS } from "@/components/ui/Field";
+import { Panel } from "@/components/ui/Page";
 
 const PLATFORMS: GraduationForm["platform"][] = ["linux", "windows", "macos"];
 
@@ -46,7 +50,7 @@ export function GraduateHuntButton({ huntId }: { huntId: string }) {
         body: JSON.stringify(request.body),
       });
       if (isSignInRedirect(res)) {
-        setResult({ ok: false, message: SESSION_EXPIRED_MESSAGE, problems: [] });
+        setResult({ ok: false, message: SESSION_ENDED_MESSAGE, problems: [] });
         return;
       }
       setResult(graduationResult(res.status, await res.json().catch(() => null)));
@@ -57,7 +61,7 @@ export function GraduateHuntButton({ huntId }: { huntId: string }) {
     }
   }
 
-  function download(file: { path: string; content: string }) {
+  function download(file: DraftFile) {
     const url = URL.createObjectURL(new Blob([file.content], { type: "text/plain" }));
     const link = document.createElement("a");
     link.href = url;
@@ -66,105 +70,100 @@ export function GraduateHuntButton({ huntId }: { huntId: string }) {
     URL.revokeObjectURL(url);
   }
 
-  const input = "mt-1 w-full rounded-md border border-gray-300 px-2 py-1 text-sm";
   return (
-    <section className="mb-6 rounded-lg border border-gray-200 bg-white p-4" aria-label="Draft a rule">
-      <h3 className="text-lg font-semibold text-gray-900">Graduate to content</h3>
-      <p className="mt-1 text-sm text-gray-600">
-        A draft Sigma rule and its samples, or a draft IOC set of the hashes, addresses and domains the
-        matches carry, from this hunt&apos;s newest finished run. Nothing is saved or shipped:
-        review the files and open a pull request.
-      </p>
-      <div className="mt-3 flex flex-wrap items-end gap-3">
-        <label className="text-sm text-gray-700">
-          Platform
-          <select
-            className={`${input} block`}
-            value={form.platform}
-            onChange={(e) => set({ platform: e.target.value as GraduationForm["platform"] })}
-          >
-            {PLATFORMS.map((p) => (
-              <option key={p} value={p}>
-                {p}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button
-          onClick={() => handleClick("sigma")}
-          disabled={pending}
-          className="px-3 py-1.5 text-sm font-medium rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          {pending ? "Drafting…" : "Draft Sigma rule"}
-        </button>
-        <button
-          onClick={() => handleClick("ioc")}
-          disabled={pending}
-          className="px-3 py-1.5 text-sm font-medium rounded-md border border-indigo-600 text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          {pending ? "Drafting…" : "Draft IOC set"}
-        </button>
-      </div>
-      <details className="mt-3 text-sm text-gray-700">
-        <summary className="cursor-pointer">A benign lookalike that must not fire (optional)</summary>
-        <p className="mt-1 text-xs text-gray-500">
-          Needed when the hunt has no text to derive one from. Give both fields or neither.
+    <Panel className="p-5">
+      <section aria-label="Draft a rule">
+        <p className="text-sm leading-6 text-fg-muted">
+          A draft Sigma rule and its samples, or a draft IOC set of the hashes, addresses and domains the
+          matches carry, from this hunt&apos;s newest finished run. Nothing is saved or shipped:
+          review the files and open a pull request.
         </p>
-        <label className="mt-2 block">
-          Image
-          <input className={input} value={form.negativeImage} onChange={(e) => set({ negativeImage: e.target.value })} />
-        </label>
-        <label className="mt-2 block">
-          Command line
-          <input className={input} value={form.negativeCmdline} onChange={(e) => set({ negativeCmdline: e.target.value })} />
-        </label>
-        <label className="mt-2 block">
-          Note
-          <input className={input} value={form.negativeNote} onChange={(e) => set({ negativeNote: e.target.value })} />
-        </label>
-      </details>
-      {result && !result.ok && (
-        <div className="mt-3 text-sm text-red-600" role="alert">
-          <p>{result.message}</p>
-          {result.problems.length > 0 && (
-            <ul className="mt-1 list-disc pl-5">
-              {result.problems.map((p) => (
-                <li key={p}>{p}</li>
+        <div className="mt-4 flex flex-wrap items-end gap-3">
+          <Field label="Platform" htmlFor="graduate-platform">
+            <select
+              id="graduate-platform"
+              className={INPUT_CLASS}
+              value={form.platform}
+              onChange={(e) => set({ platform: e.target.value as GraduationForm["platform"] })}
+            >
+              {PLATFORMS.map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
               ))}
-            </ul>
-          )}
+            </select>
+          </Field>
+          <Button variant="primary" onClick={() => handleClick("sigma")} disabled={pending}>
+            {pending ? "Drafting…" : "Draft Sigma rule"}
+          </Button>
+          <Button onClick={() => handleClick("ioc")} disabled={pending}>
+            {pending ? "Drafting…" : "Draft IOC set"}
+          </Button>
         </div>
-      )}
-      {result?.ok && (
-        <div className="mt-3">
-          {result.files.map((file) => (
-            <div key={file.path} className="mb-3">
-              <div className="flex items-center justify-between gap-3">
-                <code className="text-xs text-gray-800">{file.path}</code>
-                <span className="flex gap-3 text-xs">
-                  <button className="text-indigo-700 hover:underline" onClick={() => navigator.clipboard?.writeText(file.content)}>
-                    Copy
-                  </button>
-                  <button className="text-indigo-700 hover:underline" onClick={() => download(file)}>
-                    Download
-                  </button>
-                </span>
-              </div>
-              <pre className="mt-1 overflow-x-auto rounded bg-gray-50 p-2 text-xs text-gray-700">{file.content}</pre>
-            </div>
-          ))}
-          {result.todo.length > 0 && (
-            <>
-              <p className="text-sm font-medium text-gray-900">Still to do by a person</p>
-              <ul className="mt-1 list-disc pl-5 text-sm text-gray-700">
-                {result.todo.map((t) => (
-                  <li key={t}>{t}</li>
-                ))}
-              </ul>
-            </>
-          )}
+        <details className="mt-4 text-sm text-fg-muted">
+          <summary className="cursor-pointer select-none text-xs font-medium text-fg-subtle hover:text-fg">A benign lookalike that must not fire (optional)</summary>
+          <p className="mt-2 text-xs text-fg-subtle">Needed when the hunt has no text to derive one from. Give both fields or neither.</p>
+          <div className="mt-3 grid gap-4 sm:grid-cols-3">
+            <Field label="Image" htmlFor="graduate-image">
+              <input id="graduate-image" className={`${INPUT_CLASS} font-mono`} value={form.negativeImage} onChange={(e) => set({ negativeImage: e.target.value })} />
+            </Field>
+            <Field label="Command line" htmlFor="graduate-cmdline">
+              <input id="graduate-cmdline" className={`${INPUT_CLASS} font-mono`} value={form.negativeCmdline} onChange={(e) => set({ negativeCmdline: e.target.value })} />
+            </Field>
+            <Field label="Note" htmlFor="graduate-note">
+              <input id="graduate-note" className={INPUT_CLASS} value={form.negativeNote} onChange={(e) => set({ negativeNote: e.target.value })} />
+            </Field>
+          </div>
+        </details>
+        {result && !result.ok && (
+          <div className="mt-4">
+            <Callout tone="danger" role="alert">
+              <p>{result.message}</p>
+              {result.problems.length > 0 && (
+                <ul className="mt-1 list-disc pl-5">
+                  {result.problems.map((p) => (
+                    <li key={p}>{p}</li>
+                  ))}
+                </ul>
+              )}
+            </Callout>
+          </div>
+        )}
+        {result?.ok && <DraftFiles files={result.files} todo={result.todo} onDownload={download} />}
+      </section>
+    </Panel>
+  );
+}
+
+/** The draft's files, each to copy or download, and what a person still has to do. */
+function DraftFiles({ files, todo, onDownload }: { files: DraftFile[]; todo: string[]; onDownload: (file: DraftFile) => void }) {
+  return (
+    <div className="mt-5 space-y-4">
+      {files.map((file) => (
+        <div key={file.path} className="overflow-hidden rounded-lg border border-line">
+          <div className="flex items-center justify-between gap-3 border-b border-line bg-raised/60 px-3 py-2">
+            <code className="truncate font-mono text-xs text-fg">{file.path}</code>
+            <span className="flex gap-1">
+              <Button size="sm" variant="ghost" onClick={() => navigator.clipboard?.writeText(file.content)}>
+                Copy
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => onDownload(file)}>
+                Download
+              </Button>
+            </span>
+          </div>
+          <pre className="max-h-80 overflow-auto bg-canvas p-3 font-mono text-xs leading-5 text-fg-muted">{file.content}</pre>
         </div>
+      ))}
+      {todo.length > 0 && (
+        <Callout tone="info" title="Still to do by a person">
+          <ul className="list-disc pl-5">
+            {todo.map((t) => (
+              <li key={t}>{t}</li>
+            ))}
+          </ul>
+        </Callout>
       )}
-    </section>
+    </div>
   );
 }

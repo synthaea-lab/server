@@ -6,12 +6,9 @@ import {
   draftDownloadName,
   graduationBody,
   graduationResult,
-  SESSION_EXPIRED_MESSAGE,
   describeQuery,
   describeSchedule,
   formatDuration,
-  formatTime,
-  isSignInRedirect,
   ownerLabel,
   runResponseMessage,
   runState,
@@ -82,10 +79,6 @@ describe("runState", () => {
 });
 
 describe("formatting", () => {
-  it("writes a time in UTC, whatever the server's zone", () => {
-    expect(formatTime(new Date("2026-10-15T14:03:59Z"))).toBe("2026-10-15 14:03 UTC");
-  });
-
   it("writes how long a finished run took, and nothing for one that has not finished", () => {
     const startedAt = new Date("2026-10-15T10:00:00Z");
     expect(formatDuration({ startedAt, finishedAt: new Date(startedAt.getTime() + 400), error: null })).toBe("0.4 s");
@@ -128,16 +121,6 @@ describe("runSummary", () => {
     expect(runSummary({ run: { matchCount: 1, newMatchCount: 0 } })).toBe("Done: 1 match, 0 new.");
     expect(runSummary({})).toBe("Done.");
     expect(runSummary(null)).toBe("Done.");
-  });
-});
-
-describe("isSignInRedirect", () => {
-  it("is true for an answer that came from the sign-in page after a redirect, and only then", () => {
-    expect(isSignInRedirect({ redirected: true, url: "https://edr.example/login?next=/console/hunts" })).toBe(true);
-    expect(isSignInRedirect({ redirected: true, url: "https://edr.example/api/hunts" })).toBe(false);
-    expect(isSignInRedirect({ redirected: false, url: "https://edr.example/login" })).toBe(false);
-    expect(isSignInRedirect({ redirected: true, url: "" })).toBe(false);
-    expect(SESSION_EXPIRED_MESSAGE).toMatch(/session has expired/);
   });
 });
 

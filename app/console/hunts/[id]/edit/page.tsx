@@ -3,6 +3,7 @@ import { requireConsoleTenant } from "@/lib/access/console-session";
 import { NoOrganization } from "@/components/NoOrganization";
 import { huntQueryIsValid, huntToFormValues } from "@/lib/hunt/form";
 import { HuntForm } from "@/components/HuntForm";
+import { PageHeader } from "@/components/ui/Page";
 import { notFound } from "next/navigation";
 
 export const dynamic = "force-dynamic";
@@ -18,10 +19,7 @@ export default async function EditHuntPage({ params }: { params: { id: string } 
 
   return (
     <div>
-      <a href={`/console/hunts/${hunt.id}`} className="text-sm text-indigo-700 hover:underline">
-        ← {hunt.name}
-      </a>
-      <h2 className="mt-2 mb-6 text-2xl font-bold text-gray-900">Edit hunt</h2>
+      <PageHeader back={{ href: `/console/hunts/${hunt.id}`, label: hunt.name }} title="Edit hunt" />
       <HuntForm huntId={hunt.id} initial={huntToFormValues(hunt)} queryInvalid={!huntQueryIsValid(hunt.query)} />
     </div>
   );

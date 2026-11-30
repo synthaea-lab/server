@@ -2,12 +2,9 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import {
-  deleteConfirmation,
-  deleteResponseMessage,
-  isSignInRedirect,
-  SESSION_EXPIRED_MESSAGE,
-} from "@/lib/hunt/view";
+import { deleteConfirmation, deleteResponseMessage } from "@/lib/hunt/view";
+import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { Button } from "@/components/ui/Button";
 
 /** Deletes a saved hunt and its run history after a confirmation (#61), then refreshes the list. */
 export function DeleteHuntButton({ huntId, name }: { huntId: string; name: string }) {
@@ -22,7 +19,7 @@ export function DeleteHuntButton({ huntId, name }: { huntId: string; name: strin
     try {
       const res = await fetch(`/api/hunts/${huntId}`, { method: "DELETE" });
       if (isSignInRedirect(res)) {
-        setProblem(SESSION_EXPIRED_MESSAGE);
+        setProblem(SESSION_ENDED_MESSAGE);
         return;
       }
       const message = deleteResponseMessage(res.status, await res.json().catch(() => null));
@@ -36,16 +33,15 @@ export function DeleteHuntButton({ huntId, name }: { huntId: string; name: strin
   }
 
   return (
-    <span>
-      <button
-        onClick={handleClick}
-        disabled={pending}
-        aria-label={`Delete ${name}`}
-        className="text-sm text-red-700 hover:underline disabled:opacity-50 disabled:cursor-not-allowed"
-      >
+    <span className="inline-flex items-center gap-2">
+      {problem && (
+        <span role="alert" className="text-xs text-danger">
+          {problem}
+        </span>
+      )}
+      <Button size="sm" variant="ghost" onClick={handleClick} disabled={pending} aria-label={`Delete ${name}`} className="hover:text-danger">
         {pending ? "Deleting…" : "Delete"}
-      </button>
-      {problem && <span className="ml-2 text-xs text-red-600">{problem}</span>}
+      </Button>
     </span>
   );
 }

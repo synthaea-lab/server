@@ -2,6 +2,7 @@ import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { FLEET_PAGE_SIZE, loadFleet, type FleetAgent } from "@/lib/fleet/fleet";
 import type { FleetStatus } from "@/lib/fleet/health";
+import { countByStatus } from "@/lib/fleet/view";
 
 /** The rings a release reaches before prod, in rollout order. */
 export const CANARY_RINGS = ["canary_0", "canary_1", "canary_2"] as const;
@@ -43,12 +44,6 @@ function rolloutState(status: string | undefined): RolloutState {
   if (status === "halted") return "halted";
   if (status === "rolled_back") return "rolled_back";
   return "no_release";
-}
-
-function countByStatus(agents: FleetAgent[]): Record<FleetStatus, number> {
-  const counts: Record<FleetStatus, number> = { silent: 0, degraded: 0, no_beacon: 0, healthy: 0 };
-  for (const a of agents) counts[a.status] += 1;
-  return counts;
 }
 
 /**

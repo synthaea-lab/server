@@ -1,60 +1,49 @@
-import { ReactNode } from "react";
+import type { ReactNode } from "react";
+import Link from "next/link";
+import { Wordmark } from "@/components/brand/Logo";
+import { SidebarNav } from "@/components/shell/SidebarNav";
+import { SignOutButton } from "@/components/shell/SignOutButton";
+import { loadConsoleIdentity } from "@/lib/access/console-session";
 
-export default function ConsoleLayout({ children }: { children: ReactNode }) {
+// Read per request: the session needs a database, which does not exist at build time.
+export const dynamic = "force-dynamic";
+
+export default async function ConsoleLayout({ children }: { children: ReactNode }) {
+  const identity = await loadConsoleIdentity();
   return (
-    <div className="min-h-screen bg-gray-50">
-      {/* Header */}
-      <header className="bg-white shadow-sm border-b">
-        <div className="mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex h-16 items-center justify-between">
-            <div className="flex items-center">
-              <h1 className="text-xl font-bold">Synthaea</h1>
-              <nav className="ml-10 flex space-x-4">
-                <a
-                  href="/console/cases"
-                  className="px-3 py-2 text-sm font-medium text-gray-700 hover:text-gray-900"
-                >
-                  Cases
-                </a>
-                <a
-                  href="/console/fleet-cases"
-                  className="px-3 py-2 text-sm font-medium text-gray-700 hover:text-gray-900"
-                >
-                  Fleet cases
-                </a>
-                <a
-                  href="/console/agents"
-                  className="px-3 py-2 text-sm font-medium text-gray-700 hover:text-gray-900"
-                >
-                  Agents
-                </a>
-                <a
-                  href="/console/ops"
-                  className="px-3 py-2 text-sm font-medium text-gray-700 hover:text-gray-900"
-                >
-                  Fleet health
-                </a>
-                <a
-                  href="/console/hunts"
-                  className="px-3 py-2 text-sm font-medium text-gray-700 hover:text-gray-900"
-                >
-                  Hunts
-                </a>
-                <a
-                  href="/console/detections"
-                  className="px-3 py-2 text-sm font-medium text-gray-700 hover:text-gray-900"
-                >
-                  Detections
-                </a>
-              </nav>
-            </div>
-          </div>
+    <div className="min-h-screen md:flex">
+      <aside className="border-b border-line bg-surface/60 md:fixed md:inset-y-0 md:flex md:w-60 md:flex-col md:border-b-0 md:border-r">
+        <div className="flex h-14 items-center justify-between px-4">
+          <Link href="/console" aria-label="Synthaea overview">
+            <Wordmark />
+          </Link>
+          {identity && (
+            <span className="md:hidden">
+              <SignOutButton />
+            </span>
+          )}
         </div>
-      </header>
-
-      {/* Main content */}
-      <main className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8">
-        {children}
+        {identity?.organization && (
+          <div className="mx-3 mb-4 hidden rounded-md border border-line bg-canvas px-2.5 py-2 md:block">
+            <p className="text-2xs font-medium uppercase tracking-wider text-fg-subtle">Organization</p>
+            <p className="mt-0.5 truncate text-sm font-medium text-fg">{identity.organization}</p>
+          </div>
+        )}
+        <div className="px-3 pb-3 md:flex-1 md:overflow-y-auto">
+          <SidebarNav />
+        </div>
+        {identity && (
+          <div className="hidden items-center justify-between gap-2 border-t border-line px-4 py-3 md:flex">
+            <div className="min-w-0">
+              <p className="truncate text-sm font-medium text-fg">{identity.name}</p>
+              <p className="truncate text-xs text-fg-subtle">{identity.email}</p>
+            </div>
+            <SignOutButton />
+          </div>
+        )}
+      </aside>
+      <main className="min-w-0 flex-1 md:pl-60">
+        <div className="mx-auto max-w-6xl px-5 py-8 sm:px-8 lg:py-10">{children}</div>
       </main>
     </div>
   );

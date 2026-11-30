@@ -1,25 +1,24 @@
+import type { Metadata } from "next";
+import { notFound } from "next/navigation";
 import { prisma } from "@/lib/prisma";
 import { requireConsoleTenant } from "@/lib/access/console-session";
-import { NoOrganization } from "@/components/NoOrganization";
 import { HUNT_RUN_HISTORY_SELECT, HUNT_RUNS_KEPT } from "@/lib/hunt/hunt";
-import {
-  describeQuery,
-  describeSchedule,
-  formatDuration,
-  formatTime,
-  ownerLabel,
-  runState,
-  STATE_LABEL,
-  STATE_STYLE,
-} from "@/lib/hunt/view";
+import { describeQuery, describeSchedule, formatDuration, ownerLabel, runState, STATE_LABEL, STATE_TONE } from "@/lib/hunt/view";
+import { isEventQuery, parseSavedHuntQuery } from "@/lib/hunt/input";
+import type { EventRow } from "@/lib/hunt/events-search";
+import { formatTime } from "@/lib/ui/time";
+import { NoOrganization } from "@/components/NoOrganization";
 import { RunHuntButton } from "@/components/RunHuntButton";
 import { GraduateHuntButton } from "@/components/GraduateHuntButton";
 import { EventTable } from "@/components/EventTable";
-import { isEventQuery, parseSavedHuntQuery } from "@/lib/hunt/input";
-import type { EventRow } from "@/lib/hunt/events-search";
-import { notFound } from "next/navigation";
+import { Badge } from "@/components/ui/Badge";
+import { LinkButton } from "@/components/ui/Button";
+import { DefinitionList } from "@/components/ui/DefinitionList";
+import { EmptyState, Footnote, PageHeader, Panel, Section } from "@/components/ui/Page";
+import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Hunt" };
 
 export default async function HuntPage({ params }: { params: { id: string } }) {
   const caller = await requireConsoleTenant();
@@ -54,118 +53,103 @@ export default async function HuntPage({ params }: { params: { id: string } }) {
 
   return (
     <div>
-      <a href="/console/hunts" className="text-sm text-indigo-700 hover:underline">
-        ← Hunts
-      </a>
-      <div className="mt-2 mb-6 flex items-start justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold text-gray-900">{hunt.name}</h2>
-          {hunt.description && <p className="mt-1 text-sm text-gray-600">{hunt.description}</p>}
-        </div>
-        <div className="flex shrink-0 items-start gap-3">
-          <a
-            href={`/console/hunts/${hunt.id}/matches`}
-            className="px-3 py-1.5 text-sm font-medium rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50"
-          >
-            Matches
-          </a>
-          <a
-            href={`/console/hunts/${hunt.id}/edit`}
-            className="px-3 py-1.5 text-sm font-medium rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50"
-          >
-            Edit
-          </a>
-          <RunHuntButton huntId={hunt.id} />
-        </div>
-      </div>
+      <PageHeader
+        back={{ href: "/console/hunts", label: "Hunts" }}
+        title={hunt.name}
+        description={hunt.description}
+        meta={<Badge tone={hunt.active ? "success" : "neutral"} dot>{describeSchedule(hunt.scheduleMinutes, hunt.active)}</Badge>}
+        actions={
+          <>
+            <LinkButton href={`/console/hunts/${hunt.id}/matches`}>Matches now</LinkButton>
+            <LinkButton href={`/console/hunts/${hunt.id}/edit`}>Edit</LinkButton>
+            <RunHuntButton huntId={hunt.id} />
+          </>
+        }
+      />
 
-      <dl className="mb-6 grid grid-cols-1 gap-4 rounded-lg border border-gray-200 bg-white p-4 text-sm sm:grid-cols-2">
-        <div>
-          <dt className="text-xs uppercase text-gray-500">Query (version {hunt.version})</dt>
-          <dd className="mt-1 text-gray-900">{describeQuery(hunt.query)}</dd>
-          <dd className="mt-1">
-            <pre className="overflow-x-auto rounded bg-gray-50 p-2 text-xs text-gray-700">
-              {JSON.stringify(hunt.query, null, 2)}
-            </pre>
-          </dd>
-        </div>
-        <div>
-          <dt className="text-xs uppercase text-gray-500">Schedule</dt>
-          <dd className="mt-1 text-gray-900">{describeSchedule(hunt.scheduleMinutes, hunt.active)}</dd>
-          <dt className="mt-3 text-xs uppercase text-gray-500">Created</dt>
-          <dd className="mt-1 text-gray-900">
-            {formatTime(hunt.createdAt)} by <span title={hunt.ownerId}>{ownerLabel(hunt.ownerId, userId)}</span>
-          </dd>
-        </div>
-      </dl>
+      <DefinitionList
+        items={[
+          { term: `Query · version ${hunt.version}`, value: <span className="font-mono text-xs">{describeQuery(hunt.query)}</span> },
+          { term: "Schedule", value: describeSchedule(hunt.scheduleMinutes, hunt.active) },
+          {
+            term: "Created",
+            value: (
+              <>
+                {formatTime(hunt.createdAt)} by <span title={hunt.ownerId}>{ownerLabel(hunt.ownerId, userId)}</span>
+              </>
+            ),
+          },
+        ]}
+      />
+      <details className="group mt-3">
+        <summary className="cursor-pointer select-none text-xs font-medium text-fg-subtle hover:text-fg">Stored query (JSON)</summary>
+        <Panel className="mt-2">
+          <pre className="overflow-x-auto p-4 font-mono text-xs leading-5 text-fg-muted">{JSON.stringify(hunt.query, null, 2)}</pre>
+        </Panel>
+      </details>
 
-      {isEventHunt ? (
-        <p className="mb-6 text-xs text-gray-500">A hunt over the event archive cannot be graduated: rule and IOC drafts are made from detections.</p>
-      ) : (
-        <GraduateHuntButton huntId={hunt.id} />
-      )}
-
-      <h3 className="mb-2 text-lg font-semibold text-gray-900">History</h3>
-      {runs.length === 0 ? (
-        <p className="text-sm text-gray-600">This hunt has not run yet.</p>
-      ) : (
-        <div className="overflow-x-auto rounded-lg border border-gray-200 bg-white">
-          <table className="min-w-full text-sm">
-            <thead className="bg-gray-50 text-left text-xs uppercase text-gray-500">
-              <tr>
-                <th className="px-4 py-2">Started</th>
-                <th className="px-4 py-2">Result</th>
-                <th className="px-4 py-2">Trigger</th>
-                <th className="px-4 py-2">Query</th>
-                <th className="px-4 py-2">Took</th>
-                <th className="px-4 py-2 text-right">Matches</th>
-                <th className="px-4 py-2 text-right">New</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100">
+      <Section title="History" description={`The newest ${HUNT_RUNS_KEPT} runs are kept. A run that never finished (the server stopped while it ran) stays in the list as "Did not finish".`}>
+        {runs.length === 0 ? (
+          <EmptyState title="This hunt has not run yet">Run it now, or wait for its schedule.</EmptyState>
+        ) : (
+          <Table label="Run history">
+            <THead>
+              <Th>Started</Th>
+              <Th>Result</Th>
+              <Th>Trigger</Th>
+              <Th>Query</Th>
+              <Th>Took</Th>
+              <Th align="right">Matches</Th>
+              <Th align="right">New</Th>
+            </THead>
+            <TBody>
               {runs.map((run) => {
                 const state = runState(run, now);
                 return (
-                  <tr key={run.id}>
-                    <td className="px-4 py-2 text-gray-700">{formatTime(run.startedAt)}</td>
-                    <td className="px-4 py-2">
-                      <span className={`rounded border px-2 py-0.5 text-xs ${STATE_STYLE[state]}`}>
+                  <Tr key={run.id}>
+                    <Td className="whitespace-nowrap text-xs">{formatTime(run.startedAt)}</Td>
+                    <Td>
+                      <Badge tone={STATE_TONE[state]} dot>
                         {STATE_LABEL[state]}
-                      </span>
-                      {run.error && <span className="ml-2 text-red-700">{run.error}</span>}
-                    </td>
-                    <td className="px-4 py-2 text-gray-700">{run.trigger}</td>
-                    <td className="px-4 py-2 text-gray-700">v{run.queryVersion}</td>
-                    <td className="px-4 py-2 text-gray-700">{formatDuration(run) ?? "–"}</td>
-                    <td className="px-4 py-2 text-right text-gray-900" title={run.incomplete ? "The oldest days were not read" : undefined}>
+                      </Badge>
+                      {run.error && <span className="ml-2 text-xs text-danger">{run.error}</span>}
+                    </Td>
+                    <Td>{run.trigger}</Td>
+                    <Td mono>v{run.queryVersion}</Td>
+                    <Td className="whitespace-nowrap">{formatDuration(run) ?? "–"}</Td>
+                    <Td numeric title={run.incomplete ? "The oldest days were not read" : undefined}>
                       {state === "ok" ? `${run.matchCount}${run.truncated ? "+" : ""}${run.incomplete ? " *" : ""}` : "–"}
-                    </td>
-                    <td className="px-4 py-2 text-right text-gray-900" title={run.incomplete ? "The oldest days were not read, so late-archived events there are not counted" : undefined}>
+                    </Td>
+                    <Td numeric title={run.incomplete ? "The oldest days were not read, so late-archived events there are not counted" : undefined}>
                       {state === "ok" ? `${run.newMatchCount}${run.truncated ? "+" : ""}${run.incomplete ? " *" : ""}` : "–"}
-                    </td>
-                  </tr>
+                    </Td>
+                  </Tr>
                 );
               })}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {sampleEvents.length > 0 && (
-        <div className="mt-6">
-          <h3 className="mb-2 text-lg font-semibold text-gray-900">Events of the latest run</h3>
-          <p className="mb-2 text-xs text-gray-500">
-            Run started {formatTime(sampled!.startedAt)}, query v{sampled!.queryVersion}.
-            The newest {sampleEvents.length} of {sampled?.matchCount}{sampled?.truncated ? "+" : ""} events, typed columns only.
+            </TBody>
+          </Table>
+        )}
+      </Section>
+
+      {sampled && sampleEvents.length > 0 && (
+        <Section title="Events of the latest run" description={`Run started ${formatTime(sampled.startedAt)}, query v${sampled.queryVersion}. The newest ${sampleEvents.length} of ${sampled.matchCount}${sampled.truncated ? "+" : ""} events, typed columns only.`}>
+          <Table label="Sampled events">
+            <EventTable rows={sampleEvents} />
+          </Table>
+          <Footnote>
             A count with + is a floor (a run counts up to 1000); * means the archive had more files than one run reads, so the oldest days were not read.
             New counts events written to the archive after the previous run started; with + it is a floor too, since the rows a truncated run cuts are the oldest stamps.
-          </p>
-          <div className="overflow-x-auto rounded-lg border border-gray-200 bg-white"><EventTable rows={sampleEvents} /></div>
-        </div>
+          </Footnote>
+        </Section>
       )}
-      <p className="mt-3 text-xs text-gray-500">
-        The newest {HUNT_RUNS_KEPT} runs are kept. A run that never finished (the server stopped
-        while it ran) stays in the list as &quot;Did not finish&quot;.
-      </p>
+
+      <Section title="Graduate to content">
+        {isEventHunt ? (
+          <Footnote>A hunt over the event archive cannot be graduated: rule and IOC drafts are made from detections.</Footnote>
+        ) : (
+          <GraduateHuntButton huntId={hunt.id} />
+        )}
+      </Section>
     </div>
   );
 }

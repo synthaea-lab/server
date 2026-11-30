@@ -2,7 +2,11 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { isSignInRedirect } from "@/lib/notify/sign-in-redirect";
+import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { Button } from "@/components/ui/Button";
+import { Callout } from "@/components/ui/Callout";
+import { Check, CheckGroup, Field, INPUT_CLASS } from "@/components/ui/Field";
+import { Panel } from "@/components/ui/Page";
 
 type Props = {
   mode: "create" | "row";
@@ -39,7 +43,7 @@ export default function NotificationChannelActions({ mode, channelId, status, fa
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       if (isSignInRedirect(res)) {
-        setMessage("Your session has ended: sign in again, then retry.");
+        setMessage(SESSION_ENDED_MESSAGE);
         return { ok: false, json: {} };
       }
       const json = await res.json().catch(() => ({}));
@@ -53,56 +57,64 @@ export default function NotificationChannelActions({ mode, channelId, status, fa
   if (mode === "create") {
     const toggle = (list: string[], v: string) => (list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
     return (
-      <form
-        className="space-y-3 rounded-lg border border-gray-200 bg-white p-4"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          const r = await call("/api/notify/channels", "POST", { url, events, huntIds });
-          if (r.ok) {
-            setSecret(r.json.secret);
-            setUrl("");
-            router.refresh();
-          }
-        }}
-      >
-        <h3 className="text-sm font-semibold text-gray-900">Add a webhook</h3>
-        <input
-          type="url"
-          required
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          placeholder="https://receiver.example.com/hook"
-          className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
-        />
-        <fieldset className="flex flex-wrap gap-4 text-sm text-gray-700">
-          {Object.entries(EVENT_LABELS).map(([ev, label]) => (
-            <label key={ev} className="flex items-center gap-1">
-              <input type="checkbox" checked={events.includes(ev)} onChange={() => setEvents(toggle(events, ev))} />
-              {label}
-            </label>
-          ))}
-        </fieldset>
-        {events.includes("hunt.new_matches") && (
-          <div className="text-sm text-gray-700">
-            <p className="mb-1">Hunts this webhook receives:</p>
-            {hunts.length === 0 ? (
-              <p className="text-gray-500">No saved hunt yet.</p>
-            ) : (
-              hunts.map((h) => (
-                <label key={h.id} className="mr-4 inline-flex items-center gap-1">
-                  <input type="checkbox" checked={huntIds.includes(h.id)} onChange={() => setHuntIds(toggle(huntIds, h.id))} />
-                  {h.name}
-                </label>
-              ))
-            )}
+      <Panel className="p-5">
+        <form
+          className="space-y-5"
+          aria-label="Add a webhook"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const r = await call("/api/notify/channels", "POST", { url, events, huntIds });
+            if (r.ok) {
+              setSecret(r.json.secret);
+              setUrl("");
+              router.refresh();
+            }
+          }}
+        >
+          <Field label="Receiver URL" htmlFor="webhook-url" hint="HTTPS. The path is sealed at rest and never shown again; the list shows the host only.">
+            <input
+              id="webhook-url"
+              type="url"
+              required
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder="https://receiver.example.com/hook"
+              className={`${INPUT_CLASS} font-mono`}
+            />
+          </Field>
+          <CheckGroup legend="Events">
+            {Object.entries(EVENT_LABELS).map(([ev, label]) => (
+              <Check key={ev} checked={events.includes(ev)} onChange={() => setEvents(toggle(events, ev))}>
+                {label}
+              </Check>
+            ))}
+          </CheckGroup>
+          {events.includes("hunt.new_matches") && (
+            <CheckGroup legend="Hunts this webhook receives">
+              {hunts.length === 0 ? (
+                <span className="text-fg-subtle">No saved hunt yet.</span>
+              ) : (
+                hunts.map((h) => (
+                  <Check key={h.id} checked={huntIds.includes(h.id)} onChange={() => setHuntIds(toggle(huntIds, h.id))}>
+                    {h.name}
+                  </Check>
+                ))
+              )}
+            </CheckGroup>
+          )}
+          {message && (
+            <Callout tone="danger" role="alert">
+              {message}
+            </Callout>
+          )}
+          {secret && <SecretNotice secret={secret} />}
+          <div className="flex justify-end border-t border-line pt-4">
+            <Button type="submit" variant="primary" disabled={busy}>
+              Add webhook
+            </Button>
           </div>
-        )}
-        <button disabled={busy} className="rounded bg-gray-900 px-3 py-2 text-sm font-medium text-white disabled:opacity-50">
-          Add webhook
-        </button>
-        {message && <p className="text-sm text-red-700">{message}</p>}
-        {secret && <SecretNotice secret={secret} />}
-      </form>
+        </form>
+      </Panel>
     );
   }
 
@@ -114,12 +126,11 @@ export default function NotificationChannelActions({ mode, channelId, status, fa
       router.refresh();
     }
   };
-  const btn = "rounded border border-gray-300 px-2 py-1 text-xs text-gray-700 hover:bg-gray-50 disabled:opacity-50";
   return (
     <div className="space-y-2">
-      <div className="flex flex-wrap gap-2">
-        <button
-          className={btn}
+      <div className="flex flex-wrap gap-1.5">
+        <Button
+          size="sm"
           disabled={busy}
           onClick={async () => {
             const r = await call(`${path}/test`, "POST");
@@ -127,20 +138,21 @@ export default function NotificationChannelActions({ mode, channelId, status, fa
           }}
         >
           Send test
-        </button>
+        </Button>
         {status === "active" ? (
-          <button className={btn} disabled={busy} onClick={() => act("disable")}>Disable</button>
+          <Button size="sm" disabled={busy} onClick={() => act("disable")}>Disable</Button>
         ) : (
-          <button className={btn} disabled={busy} onClick={() => act("enable")}>Re-enable</button>
+          <Button size="sm" disabled={busy} onClick={() => act("enable")}>Re-enable</Button>
         )}
         {failedRows > 0 && (
-          <button className={btn} disabled={busy} onClick={() => act("resend_failed")}>
+          <Button size="sm" disabled={busy} onClick={() => act("resend_failed")}>
             Send {failedRows} failed again
-          </button>
+          </Button>
         )}
-        <button className={btn} disabled={busy} onClick={() => act("rotate_secret")}>Rotate secret</button>
-        <button
-          className={`${btn} text-red-700`}
+        <Button size="sm" disabled={busy} onClick={() => act("rotate_secret")}>Rotate secret</Button>
+        <Button
+          size="sm"
+          variant="danger"
           disabled={busy}
           onClick={async () => {
             if (!confirm("Delete this webhook and its queued notifications?")) return;
@@ -149,9 +161,9 @@ export default function NotificationChannelActions({ mode, channelId, status, fa
           }}
         >
           Delete
-        </button>
+        </Button>
       </div>
-      {message && <p className="text-xs text-gray-700">{message}</p>}
+      {message && <p role="status" className="text-xs text-fg-muted">{message}</p>}
       {secret && <SecretNotice secret={secret} />}
     </div>
   );
@@ -159,8 +171,8 @@ export default function NotificationChannelActions({ mode, channelId, status, fa
 
 function SecretNotice({ secret }: { secret: string }) {
   return (
-    <div className="rounded border border-yellow-300 bg-yellow-50 p-2 text-xs text-yellow-900">
-      Signing secret, shown once: <code className="break-all font-mono">{secret}</code>
-    </div>
+    <Callout tone="caution" title="Signing secret, shown once" role="status">
+      <code className="break-all font-mono text-xs">{secret}</code>
+    </Callout>
   );
 }

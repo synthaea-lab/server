@@ -38,3 +38,20 @@ export async function requireConsoleTenant(
   if (!options.withRole) return tenant;
   return { ...tenant, isAdmin: isAdminRole(await memberRole(prisma, tenantId, tenant.userId)) };
 }
+
+/** Who is signed in and into which organization, as the console's navigation shows it. */
+export type ConsoleIdentity = { name: string; email: string; organization: string | null };
+
+/**
+ * The signed-in user and their active organization's name, or null without a session (the
+ * page's own guard redirects then). Read for the navigation only: never a basis for access.
+ */
+export async function loadConsoleIdentity(): Promise<ConsoleIdentity | null> {
+  const session = await auth.api.getSession({ headers: await headers() });
+  if (!session) return null;
+  const organizationId = session.session.activeOrganizationId;
+  const organization = organizationId
+    ? await prisma.organization.findUnique({ where: { id: organizationId }, select: { name: true } })
+    : null;
+  return { name: session.user.name, email: session.user.email, organization: organization?.name ?? null };
+}

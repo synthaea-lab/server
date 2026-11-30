@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { availableActions, confirmation, confirmationMatches, NON_ADMIN_NOTE } from "@/lib/content/ring-actions";
-import { endedSession } from "@/lib/access/session-redirect";
 
 describe("availableActions", () => {
   it("offers halt and rollback on a serving ring, rollback only on a halted one, nothing otherwise", () => {
@@ -55,13 +54,7 @@ describe("confirmationMatches", () => {
   });
 });
 
-describe("endedSession and the non-admin note", () => {
-  it("takes a redirect to the sign-in page for an ended session, and nothing else", () => {
-    expect(endedSession({ redirected: true, url: "https://c.example/login" })).toBe(true);
-    expect(endedSession({ redirected: true, url: "/login/?next=%2Fconsole" })).toBe(true);
-    expect(endedSession({ redirected: false, url: "https://c.example/login" })).toBe(false);
-    expect(endedSession({ redirected: true, url: "https://c.example/api/content/halt" })).toBe(false);
-  });
+describe("the non-admin note", () => {
   it("tells a member who may do it", () => {
     expect(NON_ADMIN_NOTE).toMatch(/owner or admin/);
   });

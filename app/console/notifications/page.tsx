@@ -5,13 +5,21 @@ import { channelView } from "@/lib/notify/channels";
 import { currentKey } from "@/lib/notify/secret";
 import { CHANNELS_PER_TENANT, failedCounts } from "@/lib/notify/outbox";
 import NotificationChannelActions from "@/components/NotificationChannelActions";
+import type { Tone } from "@/lib/ui/tone";
+import { formatTime } from "@/lib/ui/time";
+import { Badge } from "@/components/ui/Badge";
+import { Callout } from "@/components/ui/Callout";
+import { EmptyState, Footnote, PageHeader, Panel, Section } from "@/components/ui/Page";
+import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
+import type { Metadata } from "next";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Notifications" };
 
-const STATUS_STYLE: Record<string, string> = {
-  active: "bg-green-100 text-green-800 border-green-200",
-  paused: "bg-orange-100 text-orange-800 border-orange-200",
-  disabled: "bg-gray-100 text-gray-700 border-gray-200",
+const CHANNEL_STATUS_TONE: Record<string, Tone> = {
+  active: "success",
+  paused: "warning",
+  disabled: "neutral",
 };
 
 /** Rows that have waited this long without a first attempt mean the outbox is backed up. */
@@ -35,91 +43,115 @@ export default async function NotificationsPage() {
   const configured = currentKey() !== null;
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h2 className="text-2xl font-bold text-gray-900">Notifications</h2>
-        <p className="mt-1 text-sm text-gray-600">
-          Signed webhooks that tell a person when a host goes degraded or silent, recovers, or when a saved hunt has new
-          matches. A message points to the console and carries no detection contents. Delivery is at least once: a
-          receiver should check the signature and de-duplicate on the event id. A host or a hunt sends at most one
-          message per webhook per cooldown (30 minutes by default): a hunt that finds new matches on every run is
-          not announced again until the cooldown has passed, and what it found meanwhile is not sent later.
-        </p>
-        {waiting > 0 && (
-          <p className={`mt-2 text-sm ${stuck > 0 ? "text-orange-800" : "text-gray-600"}`}>
+    <div>
+      <PageHeader
+        title="Notifications"
+        description="Signed webhooks that tell a person when a host goes degraded or silent, recovers, or when a saved hunt has new matches. A message points to the console and carries no detection contents."
+      />
+      {waiting > 0 && (
+        <div className="mb-6">
+          <Callout tone={stuck > 0 ? "warning" : "neutral"} role="status">
             {waiting} notification{waiting === 1 ? "" : "s"} waiting to be sent
             {stuck > 0 ? `; ${stuck} not yet attempted for over 5 minutes, so the outbox is backed up.` : "."}
-          </p>
-        )}
-      </div>
+          </Callout>
+        </div>
+      )}
 
-      {channels.length === 0 ? (
-        <p className="text-sm text-gray-600">No webhook registered.</p>
-      ) : (
-        <div className="overflow-x-auto rounded-lg border border-gray-200 bg-white">
-          <table className="min-w-full text-sm">
-            <thead className="bg-gray-50 text-left text-xs uppercase text-gray-500">
-              <tr>
-                <th className="px-4 py-2">Receiver</th>
-                <th className="px-4 py-2">Status</th>
-                <th className="px-4 py-2">Events</th>
-                <th className="px-4 py-2">Last result</th>
-                {isAdmin && <th className="px-4 py-2">Actions</th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100">
+      <Section title="Webhooks" aside={<span className="text-xs text-fg-subtle">{channels.length} of {CHANNELS_PER_TENANT}</span>}>
+        {channels.length === 0 ? (
+          <EmptyState title="No webhook registered.">Add one to be told when a host stops reporting or a hunt finds something new.</EmptyState>
+        ) : (
+          <Table label="Webhooks">
+            <THead>
+              <Th>Receiver</Th>
+              <Th>Status</Th>
+              <Th>Events</Th>
+              <Th>Last result</Th>
+              {isAdmin && <Th>Actions</Th>}
+            </THead>
+            <TBody>
               {channels.map((c) => {
                 const v = channelView(c);
                 const { resendable: failedRows, superseded } = failed.get(c.id) ?? { resendable: 0, superseded: 0 };
                 return (
-                  <tr key={c.id} className="align-top">
-                    <td className="px-4 py-2 font-mono text-xs">{v.host}</td>
-                    <td className="px-4 py-2">
-                      <span className={`rounded border px-2 py-0.5 text-xs ${STATUS_STYLE[v.status] ?? STATUS_STYLE.disabled}`}>
+                  <Tr key={c.id} className="align-top">
+                    <Td mono className="text-fg">{v.host}</Td>
+                    <Td className="max-w-xs">
+                      <Badge tone={CHANNEL_STATUS_TONE[v.status] ?? "neutral"} dot>
                         {v.status}
-                      </span>
+                      </Badge>
                       {v.status === "paused" && (
-                        <p className="mt-1 text-xs text-orange-800">
+                        <p className="mt-1.5 text-xs text-warning">
                           Paused after five failed deliveries. New messages are kept and sent, oldest first, when it is re-enabled.
                         </p>
                       )}
-                      {failedRows > 0 && <p className="mt-1 text-xs text-gray-600">{failedRows} failed</p>}
+                      {failedRows > 0 && <p className="mt-1.5 text-xs text-fg-muted">{failedRows} failed</p>}
                       {superseded > 0 && (
-                        <p className="mt-1 text-xs text-gray-500">
+                        <p className="mt-1.5 text-xs text-fg-subtle">
                           {superseded} failed, superseded by a later message of the same host (not sent again)
                         </p>
                       )}
-                    </td>
-                    <td className="px-4 py-2 text-xs text-gray-700">{v.events.join(", ") || "none"}</td>
-                    <td className="px-4 py-2 text-xs text-gray-700">
-                      {v.lastError
-                        ? `${v.lastError}${v.lastStatusCode ? ` (HTTP ${v.lastStatusCode})` : ""}`
-                        : v.lastDeliveredAt
-                          ? `delivered ${v.lastDeliveredAt.toISOString()}`
-                          : "nothing sent yet"}
-                    </td>
+                    </Td>
+                    <Td className="text-xs">
+                      {v.events.length ? (
+                        <span className="flex flex-wrap gap-1">
+                          {v.events.map((event) => (
+                            <Badge key={event}>
+                              <span className="font-mono">{event}</span>
+                            </Badge>
+                          ))}
+                        </span>
+                      ) : (
+                        "none"
+                      )}
+                    </Td>
+                    <Td className="text-xs">
+                      {v.lastError ? (
+                        <span className="text-danger">
+                          {v.lastError}
+                          {v.lastStatusCode ? ` (HTTP ${v.lastStatusCode})` : ""}
+                        </span>
+                      ) : v.lastDeliveredAt ? (
+                        `delivered ${formatTime(v.lastDeliveredAt)}`
+                      ) : (
+                        "nothing sent yet"
+                      )}
+                    </Td>
                     {isAdmin && (
-                      <td className="px-4 py-2">
+                      <Td>
                         <NotificationChannelActions mode="row" channelId={c.id} status={v.status} failedRows={failedRows} />
-                      </td>
+                      </Td>
                     )}
-                  </tr>
+                  </Tr>
                 );
               })}
-            </tbody>
-          </table>
-        </div>
+            </TBody>
+          </Table>
+        )}
+        {!isAdmin && <Footnote>Only an organization owner or admin can change webhooks.</Footnote>}
+      </Section>
+
+      {isAdmin && (
+        <Section title="Add a webhook" description="The receiver gets a signing secret, shown once, to check every message.">
+          {!configured ? (
+            <Callout tone="caution" role="status">
+              Webhooks are not configured on this server (NOTIFY_SECRET_KEY is unset).
+            </Callout>
+          ) : channels.length >= CHANNELS_PER_TENANT ? (
+            <Footnote>This organization has the maximum of {CHANNELS_PER_TENANT} webhooks.</Footnote>
+          ) : (
+            <NotificationChannelActions mode="create" hunts={hunts} />
+          )}
+        </Section>
       )}
 
-      {isAdmin &&
-        (!configured ? (
-          <p className="text-sm text-gray-600">Webhooks are not configured on this server (NOTIFY_SECRET_KEY is unset).</p>
-        ) : channels.length >= CHANNELS_PER_TENANT ? (
-          <p className="text-sm text-gray-600">This organization has the maximum of {CHANNELS_PER_TENANT} webhooks.</p>
-        ) : (
-          <NotificationChannelActions mode="create" hunts={hunts} />
-        ))}
-      {!isAdmin && <p className="text-xs text-gray-500">Only an organization owner or admin can change webhooks.</p>}
+      <Section title="How delivery works">
+        <Panel className="p-4 text-sm leading-6 text-fg-muted">
+          Delivery is at least once: a receiver should check the signature and de-duplicate on the event id. A host or a
+          hunt sends at most one message per webhook per cooldown (30 minutes by default): a hunt that finds new matches on
+          every run is not announced again until the cooldown has passed, and what it found meanwhile is not sent later.
+        </Panel>
+      </Section>
     </div>
   );
 }
