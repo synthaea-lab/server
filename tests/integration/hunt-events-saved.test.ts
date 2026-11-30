@@ -17,6 +17,7 @@ import { parquetWriteBuffer } from "hyparquet-writer";
 import { drainLakeQueue, enqueueLakeBatch, lakeKey } from "@/lib/lake/writer";
 import { MAX_CONCURRENT_SEARCHES_PER_TENANT } from "@/lib/hunt/search";
 import { runHunt } from "@/lib/hunt/runner";
+import { db } from "@/lib/db";
 
 const HOUR = 3_600_000;
 const NOW = new Date(Date.UTC(2026, 10, 18, 12, 0, 0));
@@ -44,14 +45,14 @@ afterAll(async () => {
 /** Uploads `n` events at `at` through the real queue and writer. */
 async function upload(tenantId: string, agentId: string, at: Date, n: number, event: object = { type: "exec", image_path: "/tmp/dropper" }) {
   const events = Array.from({ length: n }, (_, i) => ({ ...event, meta: { comm: "bash", timestamp_ns: (at.getTime() + i) * 1_000_000 } }));
-  await enqueueLakeBatch(prisma, { tenantId, agentId, events, receivedAt: at });
-  await drainLakeQueue(prisma, store, { now: at });
+  await enqueueLakeBatch(db, { tenantId, agentId, events, receivedAt: at });
+  await drainLakeQueue(db, store, { now: at });
 }
 
 /** Queues `n` events stamped `stamped` by the agent, received at `receivedAt`; nothing is written to the archive yet. */
 async function enqueueStamped(tenantId: string, agentId: string, stamped: Date, receivedAt: Date, n = 1) {
   const events = Array.from({ length: n }, (_, i) => ({ type: "exec", image_path: "/tmp/dropper", meta: { comm: "bash", timestamp_ns: (stamped.getTime() + i) * 1_000_000 } }));
-  await enqueueLakeBatch(prisma, { tenantId, agentId, events, receivedAt });
+  await enqueueLakeBatch(db, { tenantId, agentId, events, receivedAt });
 }
 const minutes = (n: number) => new Date(NOW.getTime() + n * 60_000);
 
@@ -130,7 +131,7 @@ describe("saved hunts over the event archive: runs", () => {
 
     const run1 = await runHunt(prisma, row, "schedule", NOW, { archive: ready() });
     expect(run1).toMatchObject({ error: null, matchCount: 0, newMatchCount: 0 });
-    await drainLakeQueue(prisma, store, { now: minutes(3) });
+    await drainLakeQueue(db, store, { now: minutes(3) });
     const run2 = await runHunt(prisma, row, "schedule", minutes(5), { archive: ready() });
     expect(run2).toMatchObject({ error: null, matchCount: 1, newMatchCount: 1 });
     const run3 = await runHunt(prisma, row, "schedule", minutes(10), { archive: ready() });
@@ -145,7 +146,7 @@ describe("saved hunts over the event archive: runs", () => {
     const row = await prisma.hunt.findUniqueOrThrow({ where: { id: (await create(tenant.id)).id } });
     await runHunt(prisma, row, "schedule", minutes(-5), { archive: ready() });
     await enqueueStamped(tenant.id, agent.id, new Date(NOW.getTime() + 6 * HOUR), NOW);
-    await drainLakeQueue(prisma, store, { now: NOW });
+    await drainLakeQueue(db, store, { now: NOW });
 
     const counts: number[] = [];
     for (const at of [5, 10, 15]) counts.push((await runHunt(prisma, row, "schedule", minutes(at), { archive: ready() })).newMatchCount);
@@ -162,11 +163,11 @@ describe("saved hunts over the event archive: runs", () => {
     await runHunt(prisma, row, "schedule", minutes(-5), { archive: ready() });
     await enqueueStamped(tenant.id, agent.id, minutes(-1), minutes(-0.5));
     const writesThenFails = { put: async (key: string, body: Uint8Array) => { await store.put(key, body); throw new Error("lost after put"); }, list: (prefix: string) => store.list(prefix) };
-    await expect(drainLakeQueue(prisma, writesThenFails, { now: minutes(1) })).rejects.toThrow("lost after put");
+    await expect(drainLakeQueue(db, writesThenFails, { now: minutes(1) })).rejects.toThrow("lost after put");
 
     const counts: number[] = [];
     counts.push((await runHunt(prisma, row, "schedule", minutes(2), { archive: ready() })).newMatchCount);
-    await drainLakeQueue(prisma, store, { now: minutes(3) });
+    await drainLakeQueue(db, store, { now: minutes(3) });
     for (const at of [5, 10]) counts.push((await runHunt(prisma, row, "schedule", minutes(at), { archive: ready() })).newMatchCount);
     expect(counts.reduce((a, b) => a + b, 0)).toBe(1);
   });
@@ -178,9 +179,9 @@ describe("saved hunts over the event archive: runs", () => {
     await runHunt(prisma, row, "schedule", minutes(-5), { archive: ready() });
     await enqueueStamped(tenant.id, agent.id, minutes(-1), minutes(-0.5));
     const full = { put: async () => { throw new Error("disk full"); }, list: (prefix: string) => store.list(prefix) };
-    await expect(drainLakeQueue(prisma, full, { now: minutes(1) })).rejects.toThrow("disk full");
+    await expect(drainLakeQueue(db, full, { now: minutes(1) })).rejects.toThrow("disk full");
     expect(await runHunt(prisma, row, "schedule", minutes(2), { archive: ready() })).toMatchObject({ matchCount: 0, newMatchCount: 0 });
-    await drainLakeQueue(prisma, store, { now: minutes(3) });
+    await drainLakeQueue(db, store, { now: minutes(3) });
     expect(await runHunt(prisma, row, "schedule", minutes(5), { archive: ready() })).toMatchObject({ matchCount: 1, newMatchCount: 1 });
   });
 
@@ -191,10 +192,10 @@ describe("saved hunts over the event archive: runs", () => {
     await runHunt(prisma, row, "schedule", minutes(-5), { archive: ready() });
     await enqueueStamped(tenant.id, agent.id, minutes(-1), minutes(-0.5));
     const down = { put: async () => { throw new Error("store down"); }, list: async () => { throw new Error("store down"); } };
-    await expect(drainLakeQueue(prisma, down, { now: minutes(1) })).rejects.toThrow("store down");
+    await expect(drainLakeQueue(db, down, { now: minutes(1) })).rejects.toThrow("store down");
     const counts: number[] = [];
     for (const at of [2, 30]) counts.push((await runHunt(prisma, row, "schedule", minutes(at), { archive: ready() })).newMatchCount);
-    await drainLakeQueue(prisma, store, { now: minutes(60) });
+    await drainLakeQueue(db, store, { now: minutes(60) });
     for (const at of [65, 70]) counts.push((await runHunt(prisma, row, "schedule", minutes(at), { archive: ready() })).newMatchCount);
     expect(counts).toEqual([0, 0, 1, 0]);
   });
@@ -208,7 +209,7 @@ describe("saved hunts over the event archive: runs", () => {
     // A first attempt that stamped, then died: the batches hold a flush id and a stamp, the store holds nothing.
     await prisma.lakeBatch.updateMany({ data: { flushId: "00000000-0000-4000-8000-000000000001", archivedAt: minutes(1) } });
     await runHunt(prisma, row, "schedule", minutes(30), { archive: ready() });
-    await drainLakeQueue(prisma, store, { now: minutes(60) });
+    await drainLakeQueue(db, store, { now: minutes(60) });
     expect(await runHunt(prisma, row, "schedule", minutes(65), { archive: ready() })).toMatchObject({ matchCount: 1, newMatchCount: 1 });
   });
 

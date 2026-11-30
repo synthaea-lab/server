@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { lakeCompactionIoFromEnv } from "@/lib/lake/env";
 import { compactLake } from "@/lib/lake/compaction";
 
@@ -23,7 +23,7 @@ export async function GET(req: NextRequest) {
     if (!io) {
       return NextResponse.json({ error: "The telemetry lake is off (LAKE_DIR is not set)" }, { status: 503 });
     }
-    const result = await compactLake(prisma, io, new Date());
+    const result = await compactLake(db, io, new Date());
     return NextResponse.json(result, { status: result.failedPartitions > 0 ? 500 : 200 });
   } catch (error) {
     console.error("Lake compaction error:", error);

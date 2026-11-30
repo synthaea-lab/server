@@ -4,6 +4,7 @@ import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../hel
 import { createMtlsHeaders } from "../helpers/http";
 import { getPrevalence } from "@/lib/prevalence/prevalence";
 import { POST } from "@/app/api/v1/ingest/events/route";
+import { db } from "@/lib/db";
 
 const SECRET = "test-proxy-secret";
 const SHA = "d".repeat(64);
@@ -46,14 +47,14 @@ describe("event ingest (real database)", () => {
     expect(res.status).toBe(200);
     expect((await res.json()).accepted).toBe(1);
 
-    const p = await getPrevalence(prisma, tenant.id, "sha256", SHA);
+    const p = await getPrevalence(db, tenant.id, "sha256", SHA);
     expect(p).toMatchObject({
       hostCount: 2,
       eventCount: 3,
       firstSeen: new Date(Date.UTC(2026, 8, 2)),
       lastSeen: new Date(Date.UTC(2026, 8, 20)),
     });
-    const transition = await getPrevalence(prisma, tenant.id, "transition", "bash -> /usr/bin/curl");
+    const transition = await getPrevalence(db, tenant.id, "transition", "bash -> /usr/bin/curl");
     expect(transition?.hostCount).toBe(2);
   });
 
@@ -66,7 +67,7 @@ describe("event ingest (real database)", () => {
 
     await upload(a.enrollmentId, [exec()]);
 
-    expect(await getPrevalence(prisma, t2.id, "sha256", SHA)).toBeNull();
+    expect(await getPrevalence(db, t2.id, "sha256", SHA)).toBeNull();
     const after = await prisma.agent.findUnique({ where: { id: a.id } });
     expect(after!.lastSeen.getTime()).toBeGreaterThan(before.getTime());
   });

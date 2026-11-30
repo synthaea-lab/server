@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { lakeStoreFromEnv } from "@/lib/lake/env";
 import { positiveIntFromEnv } from "@/lib/env";
 import { DEFAULT_MAX_BATCHES, drainLakeQueue } from "@/lib/lake/writer";
@@ -25,7 +25,7 @@ export async function GET(req: NextRequest) {
     }
 
     const maxBatches = positiveIntFromEnv(process.env, "LAKE_WRITER_MAX_BATCHES", DEFAULT_MAX_BATCHES);
-    const result = await drainLakeQueue(prisma, store, { maxBatches });
+    const result = await drainLakeQueue(db, store, { maxBatches });
     return NextResponse.json({ ...result, maxBatches });
   } catch (error) {
     console.error("Lake writer error:", error);

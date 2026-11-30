@@ -10,6 +10,7 @@ import { pruneLake } from "@/lib/lake/retention";
 import { compactLake } from "@/lib/lake/compaction";
 import { lakeCompactionIoFromEnv } from "@/lib/lake/env";
 import { queryLake } from "@/lib/lake/query";
+import { db } from "@/lib/db";
 
 /**
  * Against a real S3-compatible server. Skipped unless LAKE_S3_TEST_ENDPOINT is set (for example
@@ -110,10 +111,10 @@ describe.skipIf(!ENDPOINT)("the lake on an S3-compatible server", () => {
     const ev = (at: Date, image: string) => ({ type: "exec", meta: { comm: "bash", timestamp_ns: at.getTime() * 1_000_000 }, image_path: image });
     // The writer drops events already past retention at drain time, so the old day is written by a
     // drain at the time it happened, as lake-retention.test.ts does, and the fresh day at NOW.
-    await enqueueLakeBatch(prisma, { tenantId: tenant.id, agentId: agent.id, events: [ev(old, "/old/a")], receivedAt: old });
-    expect(await drainLakeQueue(prisma, store, { now: old })).toMatchObject({ events: 1, files: 1, remaining: 0 });
-    await enqueueLakeBatch(prisma, { tenantId: tenant.id, agentId: agent.id, events: [ev(fresh, "/fresh/a"), ev(fresh, "/fresh/b")], receivedAt: NOW });
-    expect(await drainLakeQueue(prisma, store, { now: NOW })).toMatchObject({ events: 2, files: 1, remaining: 0 });
+    await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [ev(old, "/old/a")], receivedAt: old });
+    expect(await drainLakeQueue(db, store, { now: old })).toMatchObject({ events: 1, files: 1, remaining: 0 });
+    await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [ev(fresh, "/fresh/a"), ev(fresh, "/fresh/b")], receivedAt: NOW });
+    expect(await drainLakeQueue(db, store, { now: NOW })).toMatchObject({ events: 2, files: 1, remaining: 0 });
 
     const listed = await store.list(`tenant=${tenant.id}/`);
     expect(listed).toHaveLength(2);
@@ -124,7 +125,7 @@ describe.skipIf(!ENDPOINT)("the lake on an S3-compatible server", () => {
     const rows = (await parquetReadObjects({ file: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer })) as Record<string, unknown>[];
     expect(rows.map((r) => r.image_path).sort()).toEqual(["/fresh/a", "/fresh/b"]);
 
-    const result = await pruneLake(prisma, store, NOW);
+    const result = await pruneLake(db, store, NOW);
     expect(result).toMatchObject({ partitionsDeleted: 1, filesDeleted: 1, notEmpty: 0 });
     expect((await store.list(`tenant=${tenant.id}/`)).map((f) => f.key)).toEqual([freshFile.key]);
     const record = await prisma.lakeDeletion.findFirstOrThrow();
@@ -145,12 +146,12 @@ describe.skipIf(!ENDPOINT)("the lake on an S3-compatible server", () => {
     const day = new Date(NOW.getTime() - 2 * DAY);
     const ev = (n: number) => ({ type: "exec", meta: { comm: "bash", timestamp_ns: (day.getTime() + n) * 1_000_000 }, image_path: `/p/${n}` });
     for (let i = 0; i < 3; i++) {
-      await enqueueLakeBatch(prisma, { tenantId: tenant.id, agentId: agent.id, events: [ev(i * 2), ev(i * 2 + 1)], receivedAt: day });
-      await drainLakeQueue(prisma, io.store, { now: day });
+      await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [ev(i * 2), ev(i * 2 + 1)], receivedAt: day });
+      await drainLakeQueue(db, io.store, { now: day });
     }
     expect(await io.store.list(`tenant=${tenant.id}/`)).toHaveLength(3);
 
-    const result = await compactLake(prisma, io, NOW, { minFiles: 3 });
+    const result = await compactLake(db, io, NOW, { minFiles: 3 });
 
     expect(result).toMatchObject({ partitionsCompacted: 1, filesMerged: 3, failedPartitions: 0 });
     expect(await io.store.list(`tenant=${tenant.id}/`)).toHaveLength(1);

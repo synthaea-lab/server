@@ -1,4 +1,6 @@
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { and, countDistinct, eq, inArray } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { prevalenceSightings } from "@/lib/db/schema";
 import type { FleetPrevalence } from "@/lib/cases/fleet-case";
 import { countReportingHosts } from "@/lib/prevalence/prevalence";
 
@@ -9,20 +11,18 @@ import { countReportingHosts } from "@/lib/prevalence/prevalence";
  * scoped to the tenant: another tenant's hosts are never counted. A hash with no sighting is absent
  * from the map, which the join reads as "not common".
  */
-export async function loadFleetPrevalence(
-  db: Pick<PrismaClient, "$queryRaw">,
-  tenantId: string,
-  hashes: string[]
-): Promise<FleetPrevalence> {
+export async function loadFleetPrevalence(db: Executor, tenantId: string, hashes: string[]): Promise<FleetPrevalence> {
   const reportingHosts = await countReportingHosts(db, tenantId);
-  const hostsWithHash = new Map<string, number>();
-  if (hashes.length > 0) {
-    const rows = await db.$queryRaw<{ key: string; hosts: bigint }[]>(Prisma.sql`
-      SELECT key, COUNT(DISTINCT agent_id) AS hosts
-      FROM prevalence_sightings
-      WHERE tenant_id = ${tenantId} AND kind = 'sha256' AND key = ANY(${hashes}::text[])
-      GROUP BY key`);
-    for (const row of rows) hostsWithHash.set(row.key, Number(row.hosts));
-  }
+  const hostsWithHash = hashes.length > 0 ? await countHostsWithHashes(db, tenantId, hashes) : new Map<string, number>();
   return { reportingHosts, hostsWithHash };
+}
+
+/** Per candidate hash, how many of the tenant's hosts have run it. */
+async function countHostsWithHashes(db: Executor, tenantId: string, hashes: string[]): Promise<Map<string, number>> {
+  const rows = await db
+    .select({ key: prevalenceSightings.key, hosts: countDistinct(prevalenceSightings.agentId) })
+    .from(prevalenceSightings)
+    .where(and(eq(prevalenceSightings.tenantId, tenantId), eq(prevalenceSightings.kind, "sha256"), inArray(prevalenceSightings.key, hashes)))
+    .groupBy(prevalenceSightings.key);
+  return new Map(rows.map((row) => [row.key, row.hosts]));
 }

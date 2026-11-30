@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import type { Hunt } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { HuntValidationError } from "@/lib/hunt/hunt";
 import { isEventQuery, parseSavedHuntQuery } from "@/lib/hunt/input";
@@ -108,7 +109,7 @@ async function draft(tenantId: string, { hunt, detections }: GraduationSource, d
   if (draftRequest.kind === "sigma") return draftRuleFromHunt(hunt, detections, draftRequest.request);
   // How the fleet has seen the draft's hashes and domains goes into the file as comments.
   const observations = iocObservations(detections);
-  const [hosts, found] = await Promise.all([countReportingHosts(prisma, tenantId), getPrevalenceBatch(prisma, tenantId, observations)]);
+  const [hosts, found] = await Promise.all([countReportingHosts(db, tenantId), getPrevalenceBatch(db, tenantId, observations)]);
   const lookedUp = new Set(lookedUpKeys(observations).map((o) => prevalenceKey(o.kind, o.key)));
   return draftIocSetFromHunt(hunt, detections, { hosts, found, lookedUp });
 }

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
 import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { authenticateAgent, type AuthenticatedAgent } from "@/lib/access/agent-auth";
 import { acceptedOutcome, recordIngest, refusedOutcome, lagOf } from "@/lib/ingest/stats";
 import { acceptWellFormedEvents, parseEventBatch, type AcceptedEvents } from "@/lib/ingest/event-batch";
@@ -46,7 +47,7 @@ export async function POST(req: NextRequest) {
     // Not best effort: a batch that cannot be queued answers 5xx so the agent keeps its segment and
     // retries, instead of dropping events the lake was meant to keep. Off unless LAKE_DIR is set.
     if (lakeEnabled()) {
-      await enqueueLakeBatch(prisma, { tenantId: agent.tenantId, agentId: agent.id, events: accepted.lakeEvents, receivedAt: now });
+      await enqueueLakeBatch(db, { tenantId: agent.tenantId, agentId: agent.id, events: accepted.lakeEvents, receivedAt: now });
     }
     await recordAcceptedBatch(agent, { received: batch.events.length, ...accepted }, now);
     return NextResponse.json({ accepted: accepted.accepted, batch_id: randomUUID() });
@@ -67,7 +68,7 @@ async function recordAcceptedBatch(
 ): Promise<void> {
   // Like the detection route: the agent must not retry a batch over a counter failure.
   try {
-    await recordSightings(prisma, agent.tenantId, agent.id, aggregateSightings(batch.items));
+    await recordSightings(db, agent.tenantId, agent.id, aggregateSightings(batch.items));
   } catch (error) {
     console.error("Prevalence update failed:", error);
   }

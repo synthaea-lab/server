@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { PrismaClient } from "@prisma/client";
+import { eq, inArray } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { lakeDeletions, tenants } from "@/lib/db/schema";
 import type { LakeStore } from "@/lib/lake/store";
 import { isPastRetention } from "@/lib/lake/writer";
 
@@ -70,17 +72,16 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const MAX_ERRORS = 5;
 
 type Listed = { key: string; size: number };
-type RetentionDb = Pick<PrismaClient, "tenant" | "lakeDeletion">;
 
 /** One `date=` partition of one tenant, as the run's listing found it. */
 type Partition = { tenantId: string; date: string; files: Listed[] };
 
-export async function pruneLake(prisma: RetentionDb, store: LakeStore, now: Date = new Date()): Promise<RetentionResult> {
+export async function pruneLake(db: Executor, store: LakeStore, now: Date = new Date()): Promise<RetentionResult> {
   const run = new RetentionRun(randomUUID());
   // Before listing, and so before anything is written or deleted: a store that cannot prove a deletion deletes nothing.
   await store.assertDeletable?.();
   const byTenant = partitionsByTenant(await store.list(""));
-  const retention = await retentionOf(prisma, Array.from(byTenant.keys()));
+  const retention = await retentionOf(db, Array.from(byTenant.keys()));
 
   for (const [tenantId, dates] of Array.from(byTenant)) {
     const days = retention.get(tenantId);
@@ -89,7 +90,7 @@ export async function pruneLake(prisma: RetentionDb, store: LakeStore, now: Date
       continue;
     }
     for (const [date, files] of Array.from(dates)) {
-      if (isExpired(date, days, now)) await deletePartition({ prisma, store, run, now }, { tenantId, date, files });
+      if (isExpired(date, days, now)) await deletePartition({ db, store, run, now }, { tenantId, date, files });
     }
   }
   return run.result;
@@ -111,9 +112,9 @@ function partitionsByTenant(all: Listed[]): Map<string, Map<string, Listed[]>> {
   return byTenant;
 }
 
-async function retentionOf(prisma: RetentionDb, tenantIds: string[]): Promise<Map<string, number>> {
-  const tenants = await prisma.tenant.findMany({ where: { id: { in: tenantIds } }, select: { id: true, lakeRetentionDays: true } });
-  return new Map(tenants.map((t) => [t.id, t.lakeRetentionDays]));
+async function retentionOf(db: Executor, tenantIds: string[]): Promise<Map<string, number>> {
+  const rows = await db.select({ id: tenants.id, lakeRetentionDays: tenants.lakeRetentionDays }).from(tenants).where(inArray(tenants.id, tenantIds));
+  return new Map(rows.map((t) => [t.id, t.lakeRetentionDays]));
 }
 
 /** One run's totals, and its failures, each partition counted once however many things went wrong with it. */
@@ -155,14 +156,14 @@ class RetentionRun {
 }
 
 /** One retention run: where it records, what it deletes from, its totals, and the instant ages are judged at. */
-type PruneContext = { prisma: RetentionDb; store: LakeStore; run: RetentionRun; now: Date };
+type PruneContext = { db: Executor; store: LakeStore; run: RetentionRun; now: Date };
 
-async function deletePartition({ prisma, store, run, now }: PruneContext, partition: Partition): Promise<void> {
+async function deletePartition({ db, store, run, now }: PruneContext, partition: Partition): Promise<void> {
   const where = `tenant=${partition.tenantId}/date=${partition.date}`;
   // Intent first. If this cannot be written nothing has been deleted, and the partition waits for the next run.
   let rowId: string;
   try {
-    rowId = await recordIntent(prisma, run.runId, now, partition);
+    rowId = await recordIntent(db, run.runId, now, partition);
   } catch (e) {
     run.fail(where, "not deleted, the audit row could not be written", e);
     return;
@@ -171,17 +172,17 @@ async function deletePartition({ prisma, store, run, now }: PruneContext, partit
   const remaining = await listRemaining(store, where, partition.files);
   const outcome = deletionOutcome(where, partition.files, attempt, remaining);
   try {
-    await prisma.lakeDeletion.update({
-      where: { id: rowId },
-      data: {
+    await db
+      .update(lakeDeletions)
+      .set({
         completedAt: new Date(),
         deletedCount: outcome.deletedCount,
         failedCount: outcome.failedCount,
         arrivedDuringDeletion: outcome.arrived,
         error: outcome.error,
         verifiedEmpty: outcome.verifiedEmpty,
-      },
-    });
+      })
+      .where(eq(lakeDeletions.id, rowId));
   } catch (e) {
     run.fail(where, "deleted, but the audit row could not be completed", e);
   }
@@ -189,11 +190,12 @@ async function deletePartition({ prisma, store, run, now }: PruneContext, partit
 }
 
 /** Writes the deletion's audit row before anything is deleted; returns its id. */
-async function recordIntent(prisma: RetentionDb, runId: string, now: Date, { tenantId, date, files }: Partition): Promise<string> {
+async function recordIntent(db: Executor, runId: string, now: Date, { tenantId, date, files }: Partition): Promise<string> {
   const bytes = files.reduce((n, f) => n + f.size, 0);
-  const row = await prisma.lakeDeletion.create({
-    data: { tenantId, date, objectCount: files.length, bytes: BigInt(bytes), manifestSha256: manifestHash(files), runId, deletedAt: now },
-  });
+  const [row] = await db
+    .insert(lakeDeletions)
+    .values({ tenantId, date, objectCount: files.length, bytes: BigInt(bytes), manifestSha256: manifestHash(files), runId, deletedAt: now })
+    .returning({ id: lakeDeletions.id });
   return row.id;
 }
 

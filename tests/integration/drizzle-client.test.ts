@@ -108,6 +108,17 @@ describe("the Drizzle client and Prisma agree on the rows", () => {
       .catch((error: Error) => error);
     // Drizzle wraps the database's error; the cause is PostgreSQL's own.
     expect(String((failure as Error).cause)).toMatch(/statement timeout/);
+
+    // Idle between two statements past the limit (the server busy elsewhere, a lock held): the
+    // database ends the transaction, as Prisma's whole-transaction timeout did.
+    const idle = await db
+      .transaction(async (tx) => {
+        await limitTransactionTime(tx, 100);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        await tx.execute(sql`select 1`);
+      })
+      .catch((error: Error) => error);
+    expect(idle).toBeInstanceOf(Error);
   });
 
   it("reads a unique and a foreign-key refusal through Drizzle's wrapper", async () => {

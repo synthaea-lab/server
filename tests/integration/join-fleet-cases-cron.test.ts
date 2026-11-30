@@ -11,6 +11,7 @@ import { MAX_AGENTS_PER_ENTITY } from "@/lib/cases/fleet-case";
 import { GET } from "@/app/api/cron/join-fleet-cases/route";
 import { prisma as routePrisma } from "@/lib/prisma";
 import { recordObservations } from "@/lib/prevalence/prevalence";
+import { db } from "@/lib/db";
 
 const SHA = "a".repeat(64);
 const OTHER_SHA = "b".repeat(64);
@@ -59,11 +60,11 @@ describe("GET /api/cron/join-fleet-cases", () => {
       const agents = [];
       for (let i = 0; i < n; i++) {
         const agent = await createTestAgent(tenant.id, `fleet-${i}`);
-        await recordObservations(prisma, tenant.id, agent.id, at(0), [{ kind: "sha256", key: SHA }]);
+        await recordObservations(db, tenant.id, agent.id, at(0), [{ kind: "sha256", key: SHA }]);
         agents.push(agent);
       }
       for (const agent of agents.slice(0, 2)) {
-        await recordObservations(prisma, tenant.id, agent.id, at(0), [{ kind: "sha256", key: OTHER_SHA }]);
+        await recordObservations(db, tenant.id, agent.id, at(0), [{ kind: "sha256", key: OTHER_SHA }]);
         await createTestDetection(tenant.id, agent.id, { event: exec(SHA), timestamp: at(0) });
         await createTestDetection(tenant.id, agent.id, { event: exec(OTHER_SHA), timestamp: at(1) });
       }
@@ -91,7 +92,7 @@ describe("GET /api/cron/join-fleet-cases", () => {
       const other = await createTestTenant();
       for (let i = 0; i < 8; i++) {
         const agent = await createTestAgent(other.id, `other-${i}`);
-        await recordObservations(prisma, other.id, agent.id, at(0), [{ kind: "sha256", key: SHA }]);
+        await recordObservations(db, other.id, agent.id, at(0), [{ kind: "sha256", key: SHA }]);
       }
       await GET(cronRequest());
       const cases = await prisma.fleetCase.findMany({ where: { tenantId: tenant.id }, include: { entities: true } });

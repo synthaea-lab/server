@@ -1,4 +1,6 @@
-import type { PrismaClient } from "@prisma/client";
+import { and, eq, inArray } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { cases } from "@/lib/db/schema";
 import { positiveIntFromEnv } from "@/lib/env";
 import { ACTIVE_CASE_STATUSES } from "@/lib/hunt/search";
 import type { LakeBacklog } from "@/lib/lake/backlog";
@@ -50,10 +52,16 @@ export function lakeBacklogLimitsFromEnv(env: Record<string, string | undefined>
 }
 
 /** Whether the tenant already has an active (`ACTIVE_CASE_STATUSES`: `open` or `investigating`) lake-backlog case. */
-export async function hasActiveLakeBacklogCase(db: Pick<PrismaClient, "case">, tenantId: string): Promise<boolean> {
-  const active = await db.case.findFirst({
-    where: { tenantId, status: { in: [...ACTIVE_CASE_STATUSES] }, title: LAKE_BACKLOG_CASE_TITLE },
-    select: { id: true },
-  });
-  return active !== null;
+export async function hasActiveLakeBacklogCase(db: Executor, tenantId: string): Promise<boolean> {
+  const [active] = await db
+    .select({ id: cases.id })
+    .from(cases)
+    .where(and(eq(cases.tenantId, tenantId), inArray(cases.status, [...ACTIVE_CASE_STATUSES]), eq(cases.title, LAKE_BACKLOG_CASE_TITLE)))
+    .limit(1);
+  return active !== undefined;
+}
+
+/** Opens the tenant's lake-backlog case: `high`, `open`, saying which limit was crossed and what is queued. */
+export async function openLakeBacklogCase(db: Executor, tenantId: string, description: string): Promise<void> {
+  await db.insert(cases).values({ tenantId, title: LAKE_BACKLOG_CASE_TITLE, description, severity: "high", status: "open" });
 }

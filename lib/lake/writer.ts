@@ -1,10 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { parquetWriteBuffer } from "hyparquet-writer";
-import type { LakeBatch, Prisma, PrismaClient } from "@prisma/client";
+import { asc, count, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import type { Db, Executor, Tx } from "@/lib/db";
+import { limitTransactionTime, tryTransactionLock } from "@/lib/db/locks";
+import { lakeBatches, tenants } from "@/lib/db/schema";
 import { eventTime } from "@/lib/ingest/event-time";
 import type { LakeStore } from "@/lib/lake/store";
 
 export { eventSources } from "@/lib/lake/event-sources";
+
+type LakeBatch = typeof lakeBatches.$inferSelect;
 
 /**
  * The telemetry lake's write path (issue #77, section 3): ingest queues each accepted
@@ -134,19 +139,17 @@ export function encodeParquet(rows: LakeRow[]): Uint8Array {
  * agent retries the segment, so a queue failure delays the lake and loses nothing.
  */
 export async function enqueueLakeBatch(
-  db: Pick<PrismaClient, "lakeBatch">,
+  db: Executor,
   batch: { tenantId: string; agentId: string; events: unknown[]; receivedAt: Date }
 ): Promise<void> {
   if (batch.events.length === 0) return;
-  await db.lakeBatch.create({
-    data: {
-      tenantId: batch.tenantId,
-      agentId: batch.agentId,
-      receivedAt: batch.receivedAt,
-      // Strings of source text (see `eventSources`) or, for a caller without it, parsed objects.
-      events: batch.events as (string | object)[],
-      eventCount: batch.events.length,
-    },
+  await db.insert(lakeBatches).values({
+    tenantId: batch.tenantId,
+    agentId: batch.agentId,
+    receivedAt: batch.receivedAt,
+    // Strings of source text (see `eventSources`) or, for a caller without it, parsed objects.
+    events: batch.events,
+    eventCount: batch.events.length,
   });
 }
 
@@ -198,33 +201,50 @@ function addFlush(total: DrainResult, part: FlushResult): void {
  * that picked one more batch wrote a differently named file holding the first batch's events again.
  */
 export async function drainLakeQueue(
-  prisma: PrismaClient,
+  db: Db,
   store: LakeWriterStore,
   opts: { maxBatches?: number; now?: Date } = {}
 ): Promise<DrainResult> {
   const now = opts.now ?? new Date();
-  await assignNextFlush(prisma, opts.maxBatches ?? DEFAULT_MAX_BATCHES);
+  await assignNextFlush(db, opts.maxBatches ?? DEFAULT_MAX_BATCHES);
 
   const total = emptyDrain();
-  const assigned = await prisma.lakeBatch.findMany({ where: { flushId: { not: null } }, select: { flushId: true }, distinct: ["flushId"] });
-  for (const { flushId } of assigned) {
-    if (flushId === null) continue;
-    const part = await writeFlush({ prisma, store, flushId, now, clock: () => opts.now ?? new Date() });
+  for (const flushId of await assignedFlushes(db)) {
+    const part = await writeFlush({ db, store, flushId, now, clock: () => opts.now ?? new Date() });
     if (part !== null) addFlush(total, part);
   }
-  total.remaining = await prisma.lakeBatch.count();
+  total.remaining = await countQueued(db);
   return total;
 }
 
 /** Gives the oldest `max` unassigned batches one new `flushId`, committed before any file is written. */
-async function assignNextFlush(prisma: PrismaClient, max: number): Promise<void> {
-  await prisma.$transaction(async (tx) => {
+async function assignNextFlush(db: Db, max: number): Promise<void> {
+  await db.transaction(async (tx) => {
     // SKIP LOCKED: two drains at once take different rows instead of waiting on, or repeating, each other.
-    const picked = await tx.$queryRaw<{ id: string }[]>`
-      SELECT id FROM lake_batches WHERE flush_id IS NULL ORDER BY received_at, id LIMIT ${max} FOR UPDATE SKIP LOCKED`;
+    const picked = await tx
+      .select({ id: lakeBatches.id })
+      .from(lakeBatches)
+      .where(isNull(lakeBatches.flushId))
+      .orderBy(asc(lakeBatches.receivedAt), asc(lakeBatches.id))
+      .limit(max)
+      .for("update", { skipLocked: true });
     if (picked.length === 0) return;
-    await tx.lakeBatch.updateMany({ where: { id: { in: picked.map((r) => r.id) } }, data: { flushId: randomUUID() } });
+    await tx
+      .update(lakeBatches)
+      .set({ flushId: randomUUID() })
+      .where(inArray(lakeBatches.id, picked.map((r) => r.id)));
   });
+}
+
+/** Every flush that still has batches in the queue: those assigned by this drain and by any earlier one. */
+async function assignedFlushes(db: Db): Promise<string[]> {
+  const rows = await db.selectDistinct({ flushId: lakeBatches.flushId }).from(lakeBatches).where(isNotNull(lakeBatches.flushId));
+  return rows.flatMap((r) => (r.flushId === null ? [] : [r.flushId]));
+}
+
+async function countQueued(db: Db): Promise<number> {
+  const [row] = await db.select({ batches: count() }).from(lakeBatches);
+  return row?.batches ?? 0;
 }
 
 /** What the writer needs from a store: `put`, and `list` when it can tell whether a flush left a file behind. */
@@ -242,7 +262,7 @@ async function anyKeyExists(store: Pick<LakeStore, "list">, keys: string[]): Pro
 
 /** One flush being written, and the clock its archive stamp is read from. */
 type FlushContext = {
-  prisma: PrismaClient;
+  db: Db;
   store: LakeWriterStore;
   flushId: string;
   /** The instant retention is judged against. */
@@ -256,50 +276,59 @@ type FlushFile = { key: string; rows: LakeRow[] };
 /** The archive time a flush's rows are written with, and whether an earlier attempt gave it. */
 type ArchiveStamp = { at: Date; fromEarlierAttempt: boolean };
 
+/**
+ * The advisory lock class of a flush (#1093): `(FLUSH_LOCK_KEY, hashtext(flushId))`. Before the move
+ * to Drizzle the lock was the one-key `hashtext(flushId)`, which `lib/db/locks.ts` does not take.
+ */
+const FLUSH_LOCK_KEY = 1_093_001;
+
+/** The flush's transaction holds the lock while the files are written; each of its statements is bounded by this. */
+const FLUSH_TIME_LIMIT_MS = 120_000;
+
 /** Writes one assigned flush, or returns null when another drain holds it or it is already gone. */
 async function writeFlush(context: FlushContext): Promise<FlushResult | null> {
-  const { prisma, store, flushId, now, clock } = context;
-  return prisma.$transaction(
-    async (tx) => {
-      // One drain per flush at a time. Two drains writing the same flush would write identical files,
-      // but a flush must not be seen half-locked by row locks, so the whole flush is one advisory lock.
-      const lock = await tx.$queryRaw<{ ok: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtext(${flushId})) AS ok`;
-      if (!lock[0]?.ok) return null;
+  const { db, store, flushId, now, clock } = context;
+  return db.transaction(async (tx) => {
+    await limitTransactionTime(tx, FLUSH_TIME_LIMIT_MS);
+    // One drain per flush at a time. Two drains writing the same flush would write identical files,
+    // but a flush must not be seen half-locked by row locks, so the whole flush is one advisory lock.
+    if (!(await tryTransactionLock(tx, FLUSH_LOCK_KEY, flushId))) return null;
 
-      const batches = await tx.lakeBatch.findMany({ where: { flushId }, orderBy: [{ receivedAt: "asc" }, { id: "asc" }] });
-      if (batches.length === 0) return null;
-      // The flush's archive time: the one an earlier attempt gave it, else the clock now, under the lock
-      // and after the queue read, so it is as late as it can be before the first put. A stamp from an
-      // earlier attempt is only kept when that attempt may have left a file (decided below, before any put).
-      const stamped = batches.find((b) => b.archivedAt !== null)?.archivedAt ?? null;
-      const stamp: ArchiveStamp = { at: stamped ?? clock(), fromEarlierAttempt: stamped !== null };
-      const grouping = new FlushGrouping(await retentionOfTenants(tx, batches), stamp.at, now);
-      for (const batch of batches) grouping.add(batch);
-      const files = grouping.files(flushId);
+    const batches = await tx
+      .select()
+      .from(lakeBatches)
+      .where(eq(lakeBatches.flushId, flushId))
+      .orderBy(asc(lakeBatches.receivedAt), asc(lakeBatches.id));
+    if (batches.length === 0) return null;
+    // The flush's archive time: the one an earlier attempt gave it, else the clock now, under the lock
+    // and after the queue read, so it is as late as it can be before the first put. A stamp from an
+    // earlier attempt is only kept when that attempt may have left a file (decided below, before any put).
+    const stamped = batches.find((b) => b.archivedAt !== null)?.archivedAt ?? null;
+    const stamp: ArchiveStamp = { at: stamped ?? clock(), fromEarlierAttempt: stamped !== null };
+    const grouping = new FlushGrouping(await retentionOfTenants(tx, batches), stamp.at, now);
+    for (const batch of batches) grouping.add(batch);
+    const files = grouping.files(flushId);
 
-      await commitArchiveStamp(context, files, stamp);
-      // A put that throws may still have written its file (a timeout that lands later is accepted, it can
-      // count that flush's events twice); the stamp stays, and the retry decides.
-      for (const file of files) await store.put(file.key, encodeParquet(file.rows));
+    await commitArchiveStamp(context, files, stamp);
+    // A put that throws may still have written its file (a timeout that lands later is accepted, it can
+    // count that flush's events twice); the stamp stays, and the retry decides.
+    for (const file of files) await store.put(file.key, encodeParquet(file.rows));
 
-      await tx.lakeBatch.deleteMany({ where: { id: { in: batches.map((b) => b.id) } } });
-      return grouping.result(batches.length);
-    },
-    // The transaction holds the lock while the files are written.
-    { timeout: 120_000, maxWait: 10_000 }
-  );
+    await tx.delete(lakeBatches).where(inArray(lakeBatches.id, batches.map((b) => b.id)));
+    return grouping.result(batches.length);
+  });
 }
 
 /**
  * Each batch tenant's `lakeRetentionDays`. A tenant that no longer exists cascades its batches away;
  * one that raced the delete has no entry here.
  */
-async function retentionOfTenants(tx: Prisma.TransactionClient, batches: LakeBatch[]): Promise<Map<string, number>> {
-  const tenants = await tx.tenant.findMany({
-    where: { id: { in: Array.from(new Set(batches.map((b) => b.tenantId))) } },
-    select: { id: true, lakeRetentionDays: true },
-  });
-  return new Map(tenants.map((t) => [t.id, t.lakeRetentionDays]));
+async function retentionOfTenants(tx: Tx, batches: LakeBatch[]): Promise<Map<string, number>> {
+  const rows = await tx
+    .select({ id: tenants.id, lakeRetentionDays: tenants.lakeRetentionDays })
+    .from(tenants)
+    .where(inArray(tenants.id, Array.from(new Set(batches.map((b) => b.tenantId)))));
+  return new Map(rows.map((t) => [t.id, t.lakeRetentionDays]));
 }
 
 /**
@@ -311,7 +340,7 @@ async function retentionOfTenants(tx: Prisma.TransactionClient, batches: LakeBat
  * store cannot list: it is still unhealthy, so the error leaves the flush queued rather than putting
  * under a stamp that cannot be justified. A store without `list` keeps the earlier stamp.
  */
-async function commitArchiveStamp({ prisma, store, flushId, clock }: FlushContext, files: FlushFile[], stamp: ArchiveStamp): Promise<void> {
+async function commitArchiveStamp({ db, store, flushId, clock }: FlushContext, files: FlushFile[], stamp: ArchiveStamp): Promise<void> {
   if (files.length === 0) return;
   let archivedAt = stamp.at;
   if (stamp.fromEarlierAttempt) {
@@ -321,9 +350,9 @@ async function commitArchiveStamp({ prisma, store, flushId, clock }: FlushContex
     restamp(files, archivedAt);
   }
   // Committed outside the transaction, so the stamp survives a transaction lost after a put. It runs on
-  // its own pool connection while this transaction holds one: a pool of one (`connection_limit=1`), or as
-  // many concurrent drains as connections, would wait for the pool timeout here.
-  await prisma.lakeBatch.updateMany({ where: { flushId }, data: { archivedAt } });
+  // its own pool connection while this transaction holds one: a pool of one, or as many concurrent
+  // drains as connections, would wait here, without end unless the pool sets a connection timeout.
+  await db.update(lakeBatches).set({ archivedAt }).where(eq(lakeBatches.flushId, flushId));
 }
 
 function restamp(files: FlushFile[], archivedAt: Date): void {

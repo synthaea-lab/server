@@ -11,6 +11,7 @@ import {
   prisma,
 } from "../helpers/db";
 import { extractObservations, recordObservations } from "@/lib/prevalence/prevalence";
+import { db } from "@/lib/db";
 
 // The page is a server component: it asks better-auth for the session and renders the case with
 // the fleet triage lines (issue #76). Only the session and the client-side button are replaced;
@@ -63,11 +64,11 @@ describe("case page, fleet triage lines (real database, server-rendered)", () =>
     const shared = execEvent("/bin/sh", "/tmp/prevalence-shared/nginx");
     const rare = execEvent("/bin/sh", "/tmp/prevalence-only-a/nginx");
     const day = new Date(Date.UTC(2026, 9, 13));
-    await recordObservations(prisma, tenant.id, a.id, day, [
+    await recordObservations(db, tenant.id, a.id, day, [
       ...extractObservations(shared),
       ...extractObservations(rare),
     ]);
-    await recordObservations(prisma, tenant.id, b.id, day, extractObservations(shared));
+    await recordObservations(db, tenant.id, b.id, day, extractObservations(shared));
     const case_ = await prisma.case.create({
       data: { tenantId: tenant.id, title: "T1059 activity", severity: "high", status: "open" },
     });

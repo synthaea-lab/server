@@ -18,10 +18,15 @@ export async function tryTransactionLock(tx: Tx, key: number, name: string): Pro
 }
 
 /**
- * Bounds every statement of the transaction to `ms`: the limit Prisma's interactive transactions
- * took as `timeout`. A statement past it fails, and the transaction with it.
+ * Bounds the transaction by `ms`, the limit Prisma's interactive transactions took as `timeout`:
+ * a statement running past it fails, and so does a transaction left idle past it between two
+ * statements (the server waiting on something else while it holds a lock). Either ends the
+ * transaction and releases its locks.
  */
 export async function limitTransactionTime(tx: Tx, ms: number): Promise<void> {
   if (!Number.isInteger(ms) || ms <= 0) throw new RangeError(`a transaction time limit is a positive number of ms, not ${ms}`);
-  await tx.execute(sql`select set_config('statement_timeout', ${`${ms}ms`}, true)`);
+  const limit = `${ms}ms`;
+  await tx.execute(
+    sql`select set_config('statement_timeout', ${limit}, true), set_config('idle_in_transaction_session_timeout', ${limit}, true)`
+  );
 }
