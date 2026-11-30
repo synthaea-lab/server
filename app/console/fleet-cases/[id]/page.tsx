@@ -12,6 +12,9 @@ import { DefinitionList } from "@/components/ui/DefinitionList";
 import { Footnote, PageHeader, Section } from "@/components/ui/Page";
 import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
 import { HostLink } from "@/components/EntityLinks";
+import { SpreadMap } from "@/components/story/SpreadMap";
+import { Timeline } from "@/components/story/Timeline";
+import { spreadOrder } from "@/lib/cases/spread";
 import { CaseStatusActions } from "@/components/CaseStatusActions";
 
 export const dynamic = "force-dynamic";
@@ -68,8 +71,27 @@ export default async function FleetCasePage({ params }: { params: { id: string }
         ]}
       />
 
+      <SpreadStory fleetCase={fleetCase} hostname={(id) => hostname.get(id) ?? id.slice(0, 8)} />
       <SpreadTable fleetCase={fleetCase} hostname={hostname} />
     </div>
+  );
+}
+
+/** How it spread: the shared entity and the hosts it reached, then each host's detections on one time axis. */
+function SpreadStory({ fleetCase, hostname }: { fleetCase: FleetCaseDetail; hostname: (id: string) => string }) {
+  const entities = fleetCase.entities.map((entity) => ({ kind: ENTITY_KIND[entity.kind] ?? entity.kind, label: describeEntity(entity).label, value: entity.key }));
+  return (
+    <>
+      <Section title="Spread">
+        <SpreadMap entities={entities} hosts={spreadOrder(fleetCase.detections)} hostname={hostname} />
+      </Section>
+      <Section title="Timeline" description="A lane per host: the order it reached them in.">
+        <Timeline
+          points={fleetCase.detections.map((d) => ({ id: d.id, at: d.timestamp, label: d.technique, severity: d.severity, lane: d.agentId }))}
+          laneLabel={hostname}
+        />
+      </Section>
+    </>
   );
 }
 
@@ -87,7 +109,7 @@ function SpreadTable({ fleetCase, hostname }: { fleetCase: FleetCaseDetail; host
         </THead>
         <TBody>
           {fleetCase.detections.map((d) => (
-            <Tr key={d.id}>
+            <Tr key={d.id} id={`detection-${d.id}`}>
               <Td className="whitespace-nowrap text-xs">{formatTime(d.timestamp)}</Td>
               <Td>
                 <HostLink id={d.agentId} hostname={hostname.get(d.agentId)} />

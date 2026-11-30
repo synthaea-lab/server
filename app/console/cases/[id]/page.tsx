@@ -13,6 +13,11 @@ import { CaseStatusBadge, SeverityBadge } from "@/components/StateBadges";
 import { EvidenceItem } from "@/components/cases/Evidence";
 import { Badge } from "@/components/ui/Badge";
 import { PageHeader, Panel, Section } from "@/components/ui/Page";
+import { AttackFlow } from "@/components/story/AttackFlow";
+import { ProcessTree } from "@/components/story/ProcessTree";
+import { Timeline } from "@/components/story/Timeline";
+import { processForest } from "@/lib/cases/story";
+import { detectionTitle } from "@/lib/detections/view";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Case" };
@@ -34,7 +39,8 @@ export default async function CaseDetailPage({ params }: { params: { id: string 
   return (
     <div>
       <CaseHeader detail={detail} />
-      <div className="grid gap-10 xl:grid-cols-[minmax(0,1fr)_300px] xl:gap-8">
+      <StorySections detail={detail} hostname={(id) => hostname.get(id) ?? id.slice(0, 8)} />
+      <div className="mt-10 grid gap-10 xl:grid-cols-[minmax(0,1fr)_300px] xl:gap-8">
         <div className="min-w-0">
           <NarrativePanel detail={detail} />
           <Section title={`Evidence (${detail.detections.length})`} description="Newest first, with the process behind each detection and how rare what it touched is across the fleet.">
@@ -48,6 +54,25 @@ export default async function CaseDetailPage({ params }: { params: { id: string 
         <InvolvedRail entities={entities} hostname={hostname} detail={detail} />
       </div>
     </div>
+  );
+}
+
+/** How it happened: the attack's stages, the processes behind it, and when each step fired. */
+function StorySections({ detail, hostname }: { detail: CaseDetail; hostname: (id: string) => string }) {
+  const steps = detail.detections.map((d) => ({ id: d.id, technique: d.technique, severity: d.severity, title: detectionTitle(d.meta), timestamp: d.timestamp }));
+  const chronological = [...steps].sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
+  return (
+    <>
+      <Section title="Attack stages">
+        <AttackFlow steps={chronological} />
+      </Section>
+      <Section title="Process tree" description="Which program started which, and where each detection fired. Hover a box for its command line.">
+        <ProcessTree roots={processForest(detail.detections)} hostname={hostname} />
+      </Section>
+      <Section title="Timeline">
+        <Timeline points={chronological.map((step, i) => ({ id: step.id, at: step.timestamp, label: step.technique, severity: step.severity, lane: detail.detections.find((d) => d.id === step.id)?.agentId ?? String(i) }))} laneLabel={hostname} />
+      </Section>
+    </>
   );
 }
 

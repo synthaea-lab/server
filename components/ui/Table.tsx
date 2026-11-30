@@ -29,8 +29,12 @@ export function TBody({ children }: { children: ReactNode }) {
   return <tbody className="divide-y divide-line">{children}</tbody>;
 }
 
-export function Tr({ children, className = "" }: { children: ReactNode; className?: string }) {
-  return <tr className={`transition-colors hover:bg-raised/60 ${className}`}>{children}</tr>;
+export function Tr({ children, className = "", id }: { children: ReactNode; className?: string; id?: string }) {
+  return (
+    <tr id={id} className={`scroll-mt-6 transition-colors hover:bg-raised/60 target:bg-accent/10 ${className}`}>
+      {children}
+    </tr>
+  );
 }
 
 /** A cell; `numeric` right-aligns it with tabular figures, `mono` is for ids, hashes and paths. */
