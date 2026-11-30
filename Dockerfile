@@ -1,10 +1,6 @@
 # Synthaea Server - Next.js Control Plane
 FROM node:20-alpine AS base
 
-# Prisma's query engine links against OpenSSL, which node:20-alpine does not ship; without
-# it `prisma generate` guesses libssl 1.1 and the engine fails to load (#743).
-RUN apk add --no-cache openssl
-
 # Install dependencies only when needed
 FROM base AS deps
 RUN apk add --no-cache libc6-compat
@@ -22,9 +18,6 @@ ENV NODE_ENV=development
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-# Generate Prisma Client
-RUN npx prisma generate
-
 EXPOSE 3000
 
 ENV PORT 3000
@@ -38,8 +31,6 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-# Generate Prisma Client and build
-RUN npx prisma generate
 RUN npm run build
 
 # Production image

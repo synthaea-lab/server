@@ -12,7 +12,6 @@ You need Node.js 20, Docker with Compose v2 (for the databases) and Git.
 git clone https://github.com/synthaea-lab/server.git
 cd server
 npm ci
-npx prisma generate
 ```
 
 Two ways to run the application:
@@ -114,5 +113,4 @@ local run needs it).
 
 Edit [`lib/db/schema.ts`](../lib/db/schema.ts), run `npm run db:generate`, read the migration it
 writes under `drizzle/`, and commit both ([Data model](data-model.md#applying-the-schema)). A new
-non-null column on a table with rows needs a default. While Prisma is still in use, no schema
-change lands (the two schemas must stay the same).
+non-null column on a table with rows needs a default.

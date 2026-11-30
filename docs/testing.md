@@ -120,7 +120,7 @@ E2E_EMAIL=admin@example.test E2E_PASSWORD=... npm run test:e2e
   and cases; [`tests/helpers/http.ts`](../tests/helpers/http.ts) builds the certificate headers
   the proxy would set and the `x-tenant-id`/`x-user-id` headers the middleware would set. Set
   `NGINX_PROXY_SECRET` in the test and send it as `X-Proxy-Secret` for agent routes.
-- Clear the database in `beforeEach` with `cleanDatabase()` and disconnect Prisma in `afterAll`.
+- Clear the database in `beforeEach` with `cleanDatabase()`.
 - Cover the other tenant: a route that returns or changes data has a case showing another tenant's
   rows stay out of reach, and [`tests/integration/tenancy.test.ts`](../tests/integration/tenancy.test.ts)
   is extended when a route is added.

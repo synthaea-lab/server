@@ -4,14 +4,14 @@ import { describe, expect, it } from "vitest";
 
 /**
  * A client component's import graph must not reach server-only code (#926). Webpack builds the
- * browser bundle from the same graph and cannot resolve `node:crypto`, Prisma or the notification
+ * browser bundle from the same graph and cannot resolve `node:crypto`, the database client or the notification
  * outbox, so a page whose client component reaches one answers 500. The server tests import
  * modules in Node and never build that bundle, which is how #887 broke `/console/hunts/new`
  * without a test noticing.
  *
  * Static analysis, no build: every file that starts with `"use client"` is an entry; its value
  * imports are followed (`import type` is erased by the compiler and is not); the first import of
- * a Node built-in or of `@/lib/prisma` fails the test with the chain that led there. Server-only
+ * a Node built-in or of `@/lib/db` fails the test with the chain that led there. Server-only
  * modules are found by what they import, not by where they live, so a pure helper next to them
  * (`lib/notify/sign-in-redirect.ts`) is not a false alarm.
  */
@@ -20,7 +20,7 @@ const SERVER_ONLY_BUILTINS = new Set([
   "fs", "path", "crypto", "child_process", "os", "net", "tls", "http", "https", "http2",
   "stream", "zlib", "dns", "dgram", "cluster", "worker_threads", "readline", "vm",
 ]);
-const SERVER_ONLY_FILES = [/^lib\/prisma\.ts$/];
+const SERVER_ONLY_FILES = [/^lib\/db\/index\.ts$/];
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir)) {

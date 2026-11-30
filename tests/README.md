@@ -53,6 +53,6 @@ with a notice; with `SYNTHAEA_REQUIRE_SIBLINGS=1`, it fails instead.
 - Integration tests import the route handler and call it with a `NextRequest`; `helpers/db.ts`
   creates tenants and agents, and `helpers/http.ts` builds the headers the proxy would pass for an
   agent.
-- Clear the database in `beforeEach` with `cleanDatabase()` and disconnect Prisma in `afterAll`.
+- Clear the database in `beforeEach` with `cleanDatabase()`.
 - Cover the other tenant: a route that returns data has a case showing that another tenant's rows
   stay out of reach.

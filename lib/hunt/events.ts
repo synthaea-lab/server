@@ -8,7 +8,7 @@ import { checkedList, expectKind, expectVersion, fail, queryRecord, windowField 
  * unknown fields. It carries no tenant: the tenant is the session's and is given to the search by
  * the server, so there is no field, and no code path, through which a request names another one.
  *
- * Pure (no Prisma, no file access), like `lib/hunt/hunt.ts`: parsing is shared with client code.
+ * Pure (no database, no file access), like `lib/hunt/hunt.ts`: parsing is shared with client code.
  */
 
 export const EVENT_QUERY_VERSION = 1;

@@ -14,10 +14,10 @@ five stages:
 
 | Stage | Contents | Used by |
 | --- | --- | --- |
-| `base` | Node 20 on Alpine plus OpenSSL, which Prisma's query engine links against | Every stage |
+| `base` | Node 20 on Alpine | Every stage |
 | `deps` | `npm ci` | `dev`, `builder` |
-| `dev` | The source tree, a generated Prisma client, `npm run dev` on port 3000 | `docker-compose.yml` |
-| `builder` | `prisma generate` and `next build` with `output: 'standalone'` | `runner` |
+| `dev` | The source tree, `npm run dev` on port 3000 | `docker-compose.yml` |
+| `builder` | `next build` with `output: 'standalone'` | `runner` |
 | `runner` | The standalone server and static assets only, run as the unprivileged `nextjs` user (uid 1001) with `NODE_ENV=production` and `NEXT_MANUAL_SIG_HANDLE=true` | Production-style runs |
 
 The standalone output is served by `node server.js`, not by `next start`.
@@ -39,9 +39,9 @@ a build environment before starting a new version ([Data model](data-model.md#ap
 | `proxy` | `nginx:alpine` | Terminates TLS and mTLS on 8443 | `8443` |
 
 The `server` service bind-mounts the repository at `/app` (with anonymous volumes over
-`node_modules` and `.next`), so code changes reload without a rebuild. A schema change needs a
-rebuild (`docker compose build server`) so the generated Prisma client in the image matches. The
-mounts carry `:z` so they are readable under SELinux.
+`node_modules` and `.next`), so code changes reload without a rebuild; a schema change takes effect when the `server`
+service restarts and applies its migrations. A dependency change needs a rebuild
+(`docker compose build server`). The mounts carry `:z` so they are readable under SELinux.
 
 The application port is deliberately not published: everything should reach the application
 through the proxy. To use the console from the same machine, publish it on loopback only with an

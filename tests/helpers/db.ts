@@ -1,5 +1,4 @@
 import { randomUUID } from "crypto";
-import { PrismaClient } from "@prisma/client";
 import { provisionTenant } from "@/lib/access/tenant-provisioning";
 import { db } from "@/lib/db";
 import {
@@ -23,10 +22,6 @@ import {
   hunts,
   tenants,
 } from "@/lib/db/schema";
-
-// The Prisma client goes when the last test stops importing it.
-const prisma = new PrismaClient();
-export { prisma };
 
 /**
  * The tables cleared between tests, children before their parents so no foreign key refuses a
