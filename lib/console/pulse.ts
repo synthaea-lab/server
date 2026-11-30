@@ -1,21 +1,42 @@
-import type { PrismaClient } from "@prisma/client";
+import { desc, eq } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { agents, cases, detections, fleetCases } from "@/lib/db/schema";
 
 /**
  * A tenant's pulse: one string that changes whenever something a console page shows changes (a
  * detection arrived, a case or a fleet case changed, a host sent a beacon). The live pages poll it
  * and re-render only when it moved, so a quiet console costs one small query per poll. Server only.
  */
-export async function tenantPulse(db: Pick<PrismaClient, "detection" | "case" | "fleetCase" | "agent">, tenantId: string): Promise<string> {
+export async function tenantPulse(db: Executor, tenantId: string): Promise<string> {
   const [detection, case_, fleetCase, agent] = await Promise.all([
-    db.detection.findFirst({ where: { tenantId }, orderBy: { updatedAt: "desc" }, select: { id: true, updatedAt: true } }),
-    db.case.findFirst({ where: { tenantId }, orderBy: { updatedAt: "desc" }, select: { id: true, updatedAt: true } }),
-    db.fleetCase.findFirst({ where: { tenantId }, orderBy: { updatedAt: "desc" }, select: { id: true, updatedAt: true } }),
-    db.agent.findFirst({ where: { tenantId }, orderBy: { lastSeen: "desc" }, select: { id: true, lastSeen: true } }),
+    latestChange(db, detections, tenantId),
+    latestChange(db, cases, tenantId),
+    latestChange(db, fleetCases, tenantId),
+    latestBeacon(db, tenantId),
   ]);
-  return [
-    detection && `${detection.id}@${detection.updatedAt.getTime()}`,
-    case_ && `${case_.id}@${case_.updatedAt.getTime()}`,
-    fleetCase && `${fleetCase.id}@${fleetCase.updatedAt.getTime()}`,
-    agent && `${agent.id}@${agent.lastSeen.getTime()}`,
-  ].join("|");
+  return [detection, case_, fleetCase, agent].map((mark) => mark && `${mark.id}@${mark.at.getTime()}`).join("|");
+}
+
+type Mark = { id: string; at: Date };
+
+/** The tenant's row of `table` updated last, or undefined when it has none. */
+async function latestChange(db: Executor, table: typeof detections | typeof cases | typeof fleetCases, tenantId: string): Promise<Mark | undefined> {
+  const [row] = await db
+    .select({ id: table.id, at: table.updatedAt })
+    .from(table)
+    .where(eq(table.tenantId, tenantId))
+    .orderBy(desc(table.updatedAt))
+    .limit(1);
+  return row;
+}
+
+/** The tenant's host seen last, or undefined when it has none. */
+async function latestBeacon(db: Executor, tenantId: string): Promise<Mark | undefined> {
+  const [row] = await db
+    .select({ id: agents.id, at: agents.lastSeen })
+    .from(agents)
+    .where(eq(agents.tenantId, tenantId))
+    .orderBy(desc(agents.lastSeen))
+    .limit(1);
+  return row;
 }

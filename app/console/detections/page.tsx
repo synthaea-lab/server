@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { feedFilter, feedHref, loadDetectionFeed, type FeedFilter, type FeedRow } from "@/lib/detections/feed";
 import { SEVERITY_ORDER } from "@/lib/ui/tone";
@@ -22,7 +22,7 @@ export default async function DetectionsPage({ searchParams }: { searchParams: P
   const caller = await requireConsoleTenant();
   if ("noOrganization" in caller) return <NoOrganization />;
   const filter = feedFilter(searchParams);
-  const page = await loadDetectionFeed(prisma, caller.tenantId, filter);
+  const page = await loadDetectionFeed(db, caller.tenantId, filter);
 
   return (
     <div>

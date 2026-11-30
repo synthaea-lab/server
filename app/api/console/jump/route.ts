@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { route } from "@/lib/http/handler";
 import { findJumpTargets, jumpQuery } from "@/lib/console/jump";
@@ -12,5 +12,5 @@ export const GET = route("GET /api/console/jump", async (req: NextRequest) => {
   const authed = requireTenantMember(req);
   if ("response" in authed) return authed.response;
   const text = jumpQuery(new URL(req.url).searchParams.get("q"));
-  return NextResponse.json({ targets: text ? await findJumpTargets(prisma, authed.tenantId, text) : [] });
+  return NextResponse.json({ targets: text ? await findJumpTargets(db, authed.tenantId, text) : [] });
 });
