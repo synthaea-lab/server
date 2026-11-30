@@ -17,6 +17,7 @@ import { Timeline } from "@/components/story/Timeline";
 import { spreadOrder } from "@/lib/cases/spread";
 import { CaseStatusActions } from "@/components/CaseStatusActions";
 import { LiveUpdates } from "@/components/LiveUpdates";
+import { ownValue } from "@/lib/ui/own-value";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Fleet case" };
@@ -56,7 +57,7 @@ export default async function FleetCasePage({ params }: { params: { id: string }
       <DefinitionList
         items={[
           ...fleetCase.entities.map((e) => ({
-            term: `Joined on · ${ENTITY_KIND[e.kind] ?? e.kind}`,
+            term: `Joined on · ${ownValue(ENTITY_KIND, e.kind) ?? e.kind}`,
             value: (
               <code className="break-all font-mono text-xs" title={describeEntity(e).title}>
                 {e.key}
@@ -85,7 +86,7 @@ export default async function FleetCasePage({ params }: { params: { id: string }
 
 /** How it spread: the shared entity and the hosts it reached, then each host's detections on one time axis. */
 function SpreadStory({ fleetCase, hostname }: { fleetCase: FleetCaseDetail; hostname: (id: string) => string }) {
-  const entities = fleetCase.entities.map((entity) => ({ kind: ENTITY_KIND[entity.kind] ?? entity.kind, label: describeEntity(entity).label, value: entity.key }));
+  const entities = fleetCase.entities.map((entity) => ({ kind: ownValue(ENTITY_KIND, entity.kind) ?? entity.kind, label: describeEntity(entity).label, value: entity.key }));
   return (
     <>
       <Section title="Spread">

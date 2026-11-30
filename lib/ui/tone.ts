@@ -3,6 +3,8 @@
  * a domain state (a severity, a host status, a run result) to a tone here, and
  * `components/ui/tone-classes.ts` maps the tone to classes. Pure, and safe in a client bundle.
  */
+import { ownValue } from "@/lib/ui/own-value";
+
 export type Tone = "neutral" | "accent" | "info" | "success" | "caution" | "warning" | "danger";
 
 const SEVERITY_TONE: Record<string, Tone> = {
@@ -14,7 +16,7 @@ const SEVERITY_TONE: Record<string, Tone> = {
 
 /** A detection's or a case's severity; one the console does not know is neutral. */
 export function severityTone(severity: string): Tone {
-  return SEVERITY_TONE[severity] ?? "neutral";
+  return ownValue(SEVERITY_TONE, severity) ?? "neutral";
 }
 
 const CASE_STATUS_TONE: Record<string, Tone> = {
@@ -26,7 +28,7 @@ const CASE_STATUS_TONE: Record<string, Tone> = {
 
 /** A host case's or a fleet case's status; one the console does not know is neutral. */
 export function caseStatusTone(status: string): Tone {
-  return CASE_STATUS_TONE[status] ?? "neutral";
+  return ownValue(CASE_STATUS_TONE, status) ?? "neutral";
 }
 
 const CASE_STATUS_LABEL: Record<string, string> = {
@@ -38,7 +40,7 @@ const CASE_STATUS_LABEL: Record<string, string> = {
 
 /** A case status as a person reads it; one the console does not know is shown as stored. */
 export function caseStatusLabel(status: string): string {
-  return CASE_STATUS_LABEL[status] ?? status;
+  return ownValue(CASE_STATUS_LABEL, status) ?? status;
 }
 
 /** How severe a severity is, most severe first, for sorting and for counting by severity. */
