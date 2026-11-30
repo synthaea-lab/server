@@ -1,5 +1,8 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { NextRequest } from "next/server";
 import { cleanDatabase, createTestTenant, prisma } from "../helpers/db";
 
@@ -31,6 +34,7 @@ import { POST as halt } from "@/app/api/content/halt/route";
 import { POST as rollback } from "@/app/api/content/rollback/route";
 import { POST as publishContent } from "@/app/api/content/release/route";
 import { POST as publishBinary } from "@/app/api/release/route";
+import { POST as finalizeCorpus } from "@/app/api/corpus/finalize/route";
 
 async function admin() {
   const user = await prisma.user.create({
@@ -165,5 +169,36 @@ describe("audited control-plane mutations commit with their audit row or not at 
     expect((await publishBinary(post("/api/release", a, body))).status).toBe(200);
     expect(await prisma.binaryRelease.count()).toBe(1);
     expect(await prisma.auditLog.count({ where: { action: "release.create" } })).toBe(1);
+  });
+
+  it("a corpus finalize whose audit insert fails leaves the version collecting, and a retry finalizes it", async () => {
+    const a = await admin();
+    const version = await prisma.corpusVersion.create({
+      data: { tenantId: a.tenantId, version: 1, status: "collecting", sampleCount: 0, collectionStart: new Date() },
+    });
+    // The export is written under `process.cwd()/storage`.
+    const originalCwd = process.cwd();
+    const workDir = await mkdtemp(path.join(tmpdir(), "audited-finalize-"));
+    process.chdir(workDir);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      fault.failAudit = true;
+      expect((await finalizeCorpus(post("/api/corpus/finalize", a, { version: 1 }))).status).toBe(500);
+      expect(await prisma.corpusVersion.findUniqueOrThrow({ where: { id: version.id } })).toMatchObject({
+        status: "collecting",
+        exportUrl: null,
+        finalizingSince: null,
+      });
+      expect(await prisma.auditLog.count()).toBe(0);
+
+      fault.failAudit = false;
+      expect((await finalizeCorpus(post("/api/corpus/finalize", a, { version: 1 }))).status).toBe(200);
+      expect((await prisma.corpusVersion.findUniqueOrThrow({ where: { id: version.id } })).status).toBe("finalized");
+      expect(await prisma.auditLog.count({ where: { action: "corpus.version.finalize" } })).toBe(1);
+    } finally {
+      errors.mockRestore();
+      process.chdir(originalCwd);
+      await rm(workDir, { recursive: true, force: true });
+    }
   });
 });

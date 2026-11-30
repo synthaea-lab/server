@@ -125,7 +125,9 @@ A version's `status` moves `collecting` to `finalizing` to `finalized`. Submit i
 samples first and locks the version row last, with a guarded `UPDATE ... WHERE status =
 'collecting'`; finalize claims the row (`finalizing`) before it reads the samples. A submit
 that loses the race rolls back and answers 409, so the export holds every sample that
-`sampleCount` counts. A finalize that fails inside the process puts the version back to
+`sampleCount` counts. The `finalized` write and its audit row commit in one transaction, and
+the recorded hash is that of the bytes written (`exportCorpus` in `lib/ingest/corpus-export.ts`).
+A finalize that fails inside the process, its audit insert included, puts the version back to
 `collecting`.
 
 The claim stamps `corpus_versions.finalizing_since`. If the process dies between the claim

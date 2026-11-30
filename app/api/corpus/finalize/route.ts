@@ -2,12 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireTenantAdmin } from "@/lib/access/admin-auth";
 import { z } from "zod";
-import {
-  claimForFinalize,
-  exportCorpusVersion,
-  FinalizeClaimLostError,
-  reopenAfterFailedFinalize,
-} from "@/lib/ingest/corpus";
+import { finalizeCorpus, type FinalizeCorpusOutcome } from "@/lib/ingest/corpus";
+import { invalidRequest } from "@/lib/http/handler";
 
 const FinalizeSchema = z.object({
   version: z.number().int().min(1),
@@ -27,82 +23,11 @@ export async function POST(req: NextRequest) {
     if ("response" in authed) return authed.response;
     const { tenantId, userId } = authed;
 
-    // Parse request body
-    const body = await req.json();
-    const validation = FinalizeSchema.safeParse(body);
-
-    if (!validation.success) {
-      return NextResponse.json(
-        { error: "Invalid request", details: validation.error.errors },
-        { status: 400 }
-      );
-    }
-
+    const validation = FinalizeSchema.safeParse(await req.json());
+    if (!validation.success) return invalidRequest(validation.error);
     const { version: versionNumber } = validation.data;
 
-    // Claim the version before exporting (see `claimForFinalize`): the export then reads every
-    // sample that `sampleCount` counts. A claim left by a process that died is taken over.
-    const claim = await claimForFinalize(prisma, tenantId, versionNumber);
-    if (claim.outcome === "notFound") {
-      return NextResponse.json({ error: "Corpus version not found" }, { status: 404 });
-    }
-    if (claim.outcome === "notCollecting") {
-      return NextResponse.json(
-        {
-          error:
-            claim.status === "finalizing" ? "Corpus finalize in progress" : "Corpus already finalized",
-          message: `Version ${versionNumber} is already in status: ${claim.status}`,
-        },
-        { status: 409 }
-      );
-    }
-
-    let exported;
-    try {
-      exported = await exportCorpusVersion(prisma, {
-        tenantId,
-        versionId: claim.versionId,
-        versionNumber,
-        claimedAt: claim.claimedAt,
-      });
-    } catch (error) {
-      if (error instanceof FinalizeClaimLostError) {
-        return NextResponse.json(
-          {
-            error: "Corpus finalize in progress",
-            message: `Version ${versionNumber} was taken over by another finalize`,
-          },
-          { status: 409 }
-        );
-      }
-      // Nothing was finalized: reopen the version so submits and a retry work again.
-      await reopenAfterFailedFinalize(prisma, claim.versionId, claim.claimedAt);
-      throw error;
-    }
-
-    // Audit log. A failure here does not reopen the version: it is already finalized.
-    await prisma.auditLog.create({
-      data: {
-        tenantId,
-        userId,
-        action: "corpus.version.finalize",
-        resource: `corpus_versions/${claim.versionId}`,
-        details: {
-          version: versionNumber,
-          sampleCount: exported.sampleCount,
-          exportUrl: exported.exportUrl,
-          exportSha256: exported.exportSha256,
-        },
-      },
-    });
-
-    return NextResponse.json({
-      status: "finalized",
-      version: versionNumber,
-      sampleCount: exported.sampleCount,
-      exportUrl: exported.exportUrl,
-      exportSha256: exported.exportSha256,
-    });
+    return finalizeResponse(versionNumber, await finalizeCorpus(prisma, { tenantId, userId, versionNumber }));
   } catch (error) {
     console.error("Corpus finalize error:", error);
     return NextResponse.json(
@@ -110,4 +35,24 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
+}
+
+function finalizeResponse(versionNumber: number, finalized: FinalizeCorpusOutcome): NextResponse {
+  switch (finalized.outcome) {
+    case "notFound":
+      return NextResponse.json({ error: "Corpus version not found" }, { status: 404 });
+    case "notCollecting":
+      return conflict(
+        finalized.status === "finalizing" ? "Corpus finalize in progress" : "Corpus already finalized",
+        `Version ${versionNumber} is already in status: ${finalized.status}`
+      );
+    case "claimLost":
+      return conflict("Corpus finalize in progress", `Version ${versionNumber} was taken over by another finalize`);
+    case "finalized":
+      return NextResponse.json({ status: "finalized", version: versionNumber, ...finalized.exported });
+  }
+}
+
+function conflict(error: string, message: string): NextResponse {
+  return NextResponse.json({ error, message }, { status: 409 });
 }
