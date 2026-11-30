@@ -86,6 +86,23 @@ and a session's `activeOrganizationId` is used as the tenant id.
 | `AuditLog` | Tenant, user (`system` for jobs), action, resource and JSON details of every administrative change. Actions are listed in [`AuditAction`](../lib/audit.ts). |
 | `User`, `Session`, `Account`, `Verification`, `Organization`, `Member`, `Invitation` | better-auth's tables (`auth_*`), with its own model and field names. `Member.role` holds the tenant role. [`lib/auth.ts`](../lib/auth.ts) maps better-auth's model names (`user`, `session`, …) to these tables for its Drizzle adapter; the columns' TypeScript keys are better-auth's field names, so no field is mapped. A better-auth upgrade can require new fields; [`tests/integration/console-auth.test.ts`](../tests/integration/console-auth.test.ts) and [`auth-drizzle-adapter.test.ts`](../tests/integration/auth-drizzle-adapter.test.ts) fail when one is missing. |
 
+## Domain unions
+
+The small sets of strings a `ring`, `severity`, `status`, `kind` or `trigger` column may hold are
+written down once in [`lib/domain.ts`](../lib/domain.ts) — the value list, its TypeScript type, a
+zod schema and a guard for each. A feature module takes its union from there and keeps its own
+logic (how severity ranks, which statuses count as active); a route validates a query parameter
+with the schema, and a read boundary narrows a column with the guard instead of an `as` cast.
+
+**Why it is built this way.** Each union used to be declared next to the code that first needed it —
+severity in two places with two orderings — so a reader could not see the whole set from any one
+site, and a raw `?status`/`?kind` reached a query unchecked. One home makes the allowed values and
+their schema a single edit.
+
+**Follow-up (not done).** The columns are still `text`; turning them into PostgreSQL enums or adding
+`CHECK` constraints so the database refuses an out-of-union value is a schema change tracked in the
+backlog, not part of centralizing the TypeScript side.
+
 ## Applying the schema
 
 The schema is [`lib/db/schema.ts`](../lib/db/schema.ts) (Drizzle), and every environment gets it

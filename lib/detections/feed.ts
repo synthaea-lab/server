@@ -3,6 +3,7 @@ import type { Executor } from "@/lib/db";
 import { agents, detections } from "@/lib/db/schema";
 import { detectionTitle } from "@/lib/detections/view";
 import { SEVERITY_ORDER } from "@/lib/ui/tone";
+import type { Severity } from "@/lib/domain";
 
 /**
  * The detection feed: every detection of the tenant, newest first, a page at a time. The filter
@@ -11,8 +12,6 @@ import { SEVERITY_ORDER } from "@/lib/ui/tone";
  */
 
 export const FEED_PAGE_SIZE = 100;
-
-export type Severity = (typeof SEVERITY_ORDER)[number];
 
 export type FeedFilter = {
   severity: Severity | null;

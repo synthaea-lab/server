@@ -1,21 +1,12 @@
-import { z } from "zod";
 import type { Executor } from "@/lib/db";
 import { contentReleases } from "@/lib/db/schema";
+import { RINGS, type Ring } from "@/lib/domain";
 import { newestRelease } from "@/lib/content/release-store";
 import { FLEET_PAGE_SIZE, loadFleet, type FleetAgent } from "@/lib/fleet/fleet";
 import type { FleetStatus } from "@/lib/fleet/health";
 import { countByStatus } from "@/lib/fleet/view";
 
-/** The rings a release reaches before prod, in rollout order. */
-export const CANARY_RINGS = ["canary_0", "canary_1", "canary_2"] as const;
-export const RINGS = [...CANARY_RINGS, "prod"] as const;
-export type Ring = (typeof RINGS)[number];
-
-export const RingSchema = z.enum(RINGS);
-
-export function isRing(value: string): value is Ring {
-  return RingSchema.safeParse(value).success;
-}
+export { CANARY_RINGS, RINGS, RingSchema, isRing, type Ring } from "@/lib/domain";
 
 /**
  * Where a ring's content rollout stands, from its newest release of any status:

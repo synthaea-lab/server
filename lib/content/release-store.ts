@@ -1,6 +1,9 @@
 import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
 import type { Executor, Tx } from "@/lib/db";
 import { binaryReleases, contentReleases } from "@/lib/db/schema";
+import type { ReleaseStatus } from "@/lib/domain";
+
+export type { ReleaseStatus } from "@/lib/domain";
 
 /**
  * The release rows of a ring, binary (`binary_releases`) or content (`content_releases`). The two
@@ -10,8 +13,6 @@ export type ReleaseTable = typeof contentReleases | typeof binaryReleases;
 
 /** A row of either release table. */
 export type Release = typeof contentReleases.$inferSelect;
-
-export type ReleaseStatus = "active" | "halted" | "rolled_back";
 
 /** Which releases of a tenant's ring a lookup reads. */
 export type ReleaseSelection = {

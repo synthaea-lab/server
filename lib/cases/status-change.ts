@@ -3,7 +3,7 @@ import { z } from "zod";
 import { recordAudit } from "@/lib/audit";
 import type { Db, Tx } from "@/lib/db";
 import { cases, fleetCases } from "@/lib/db/schema";
-import { CASE_STATUSES, type CaseStatus } from "@/lib/hunt/search";
+import { CaseStatusSchema, type CaseStatus } from "@/lib/domain";
 
 /**
  * An analyst's verdict on a case: investigating, resolved, false positive, or open again. The
@@ -12,7 +12,7 @@ import { CASE_STATUSES, type CaseStatus } from "@/lib/hunt/search";
  * "not found". Server only.
  */
 
-export const CaseStatusChangeSchema = z.object({ status: z.enum(CASE_STATUSES) }).strict();
+export const CaseStatusChangeSchema = z.object({ status: CaseStatusSchema }).strict();
 
 export type CaseKind = "case" | "fleet_case";
 

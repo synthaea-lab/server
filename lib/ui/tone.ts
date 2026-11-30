@@ -4,6 +4,7 @@
  * `components/ui/tone-classes.ts` maps the tone to classes. Pure, and safe in a client bundle.
  */
 import { ownValue } from "@/lib/ui/own-value";
+import type { Severity } from "@/lib/domain";
 
 export type Tone = "neutral" | "accent" | "info" | "success" | "caution" | "warning" | "danger";
 
@@ -43,5 +44,9 @@ export function caseStatusLabel(status: string): string {
   return ownValue(CASE_STATUS_LABEL, status) ?? status;
 }
 
-/** How severe a severity is, most severe first, for sorting and for counting by severity. */
-export const SEVERITY_ORDER = ["critical", "high", "medium", "low"] as const;
+/**
+ * How severe a severity is, most severe first, for sorting and for counting by severity — the
+ * display order, the reverse of `SEVERITIES` in [`lib/domain.ts`](../domain.ts). `satisfies` binds
+ * it to the same union, so the two cannot drift apart.
+ */
+export const SEVERITY_ORDER = ["critical", "high", "medium", "low"] as const satisfies readonly Severity[];
