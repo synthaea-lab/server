@@ -1,5 +1,7 @@
-import type { PrismaClient } from "@prisma/client";
-
+import { and, eq, inArray, like, or } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { containsPattern } from "@/lib/db/errors";
+import { cases } from "@/lib/db/schema";
 import { ACTIVE_CASE_STATUSES } from "@/lib/hunt/search";
 
 /**
@@ -9,8 +11,9 @@ import { ACTIVE_CASE_STATUSES } from "@/lib/hunt/search";
  * The title carries the host name when there is one, so it cannot be searched by agent id (#901).
  *
  * The cron and the host-transition notifier each search that text their own way, and both are
- * kept as they were: matching is `contains`/`startsWith`, exactly the Prisma filters each caller
- * used, so a lookup here finds the same cases the per-agent `findFirst` used to. Each lookup is
+ * kept as they were: matching is a case-sensitive substring or prefix (`like`, wildcards escaped),
+ * exactly the filters each caller used, so a lookup here finds the same cases the per-agent
+ * `findFirst` used to. Each lookup is
  * one query per tenant instead of one per agent.
  */
 
@@ -27,10 +30,12 @@ type SilentAgent = { id: string; hostname: string | null; enrollmentId: string; 
 /** What a lookup reads back from a case to tell which agent it belongs to. */
 export type CaseText = { id: string; title: string; description: string | null };
 
+const SILENT_TITLE_PREFIX = "Agent Silent:";
+
 const enrollmentMark = (enrollmentId: string) => `Enrollment ID: ${enrollmentId}`;
 
 export function silentCaseTitle(agent: Pick<SilentAgent, "id" | "hostname">): string {
-  return `Agent Silent: ${agent.hostname || agent.id}`;
+  return `${SILENT_TITLE_PREFIX} ${agent.hostname || agent.id}`;
 }
 
 export function silentCaseDescription(agent: Pick<SilentAgent, "enrollmentId" | "lastSeen">): string {
@@ -46,27 +51,35 @@ export function caseNamesAgent(c: CaseText, agent: Pick<SilentAgent, "id" | "enr
   return c.title.includes(agent.id) || (c.description ?? "").includes(enrollmentMark(agent.enrollmentId));
 }
 
+/** The tenant's active cases (`ACTIVE_CASE_STATUSES`). */
+function activeCaseOf(tenantId: string) {
+  return and(eq(cases.tenantId, tenantId), inArray(cases.status, [...ACTIVE_CASE_STATUSES]));
+}
+
 /**
  * The active cases (`ACTIVE_CASE_STATUSES`) of a tenant that name any of `agents` (see `caseNamesAgent`), in one query.
  * The cron checks each agent against this list, and adds the cases it opens to it.
  */
 export async function findActiveCasesNamingAgents(
-  db: Pick<PrismaClient, "case">,
+  db: Executor,
   tenantId: string,
   agents: readonly Pick<SilentAgent, "id" | "enrollmentId">[]
 ): Promise<CaseText[]> {
   if (agents.length === 0) return [];
-  return db.case.findMany({
-    where: {
-      tenantId,
-      status: { in: [...ACTIVE_CASE_STATUSES] },
-      OR: agents.flatMap((a) => [
-        { title: { contains: a.id } },
-        { description: { contains: enrollmentMark(a.enrollmentId) } },
-      ]),
-    },
-    select: { id: true, title: true, description: true },
-  });
+  return db
+    .select({ id: cases.id, title: cases.title, description: cases.description })
+    .from(cases)
+    .where(
+      and(
+        activeCaseOf(tenantId),
+        or(
+          ...agents.flatMap((a) => [
+            like(cases.title, containsPattern(a.id)),
+            like(cases.description, containsPattern(enrollmentMark(a.enrollmentId))),
+          ])
+        )
+      )
+    );
 }
 
 /**
@@ -76,26 +89,36 @@ export async function findActiveCasesNamingAgents(
  * first row returned wins; the query has no order, like the `findFirst` it replaces.
  */
 export async function findActiveSilentCases(
-  db: Pick<PrismaClient, "case">,
+  db: Executor,
   tenantId: string,
   enrollmentIds: readonly string[]
 ): Promise<Map<string, { id: string }>> {
-  const found = new Map<string, { id: string }>();
-  if (enrollmentIds.length === 0) return found;
+  if (enrollmentIds.length === 0) return new Map();
+  const found = await db
+    .select({ id: cases.id, description: cases.description })
+    .from(cases)
+    .where(
+      and(
+        activeCaseOf(tenantId),
+        like(cases.title, `${SILENT_TITLE_PREFIX}%`),
+        or(...enrollmentIds.map((id) => like(cases.description, containsPattern(enrollmentMark(id)))))
+      )
+    );
+  return firstCaseOfEach(found, enrollmentIds);
+}
 
-  const cases = await db.case.findMany({
-    where: {
-      tenantId,
-      status: { in: [...ACTIVE_CASE_STATUSES] },
-      title: { startsWith: "Agent Silent:" },
-      OR: enrollmentIds.map((id) => ({ description: { contains: enrollmentMark(id) } })),
-    },
-    select: { id: true, description: true },
-  });
-
+/**
+ * The first of `found` whose description holds each enrollment mark, keyed by enrollment id; an
+ * enrollment id no case names is absent. A substring match, so `enr-10`'s case also counts for `enr-1`.
+ */
+export function firstCaseOfEach(
+  found: readonly Pick<CaseText, "id" | "description">[],
+  enrollmentIds: readonly string[]
+): Map<string, { id: string }> {
+  const byEnrollment = new Map<string, { id: string }>();
   for (const enrollmentId of enrollmentIds) {
-    const c = cases.find((row) => (row.description ?? "").includes(enrollmentMark(enrollmentId)));
-    if (c) found.set(enrollmentId, { id: c.id });
+    const c = found.find((row) => (row.description ?? "").includes(enrollmentMark(enrollmentId)));
+    if (c) byEnrollment.set(enrollmentId, { id: c.id });
   }
-  return found;
+  return byEnrollment;
 }
