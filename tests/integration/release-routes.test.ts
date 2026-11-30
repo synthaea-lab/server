@@ -1,32 +1,36 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { createHash } from "crypto";
 import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
+import { cleanDatabase, createTestAgent, createTestMember, prisma } from "../helpers/db";
 
-// Route logic runs against a mocked Prisma client, so these need no database.
-const db = vi.hoisted(() => {
-  const client = {
-    agent: { findUnique: vi.fn() },
-    binaryRelease: { findFirst: vi.fn(), findMany: vi.fn(), create: vi.fn() },
-    auditLog: { create: vi.fn() },
-    member: { findFirst: vi.fn() },
+// Race injection: while `hideNewestRelease` is set, the next read of a ring's newest release finds
+// none, as a read made just before a concurrent publish landed would.
+const race = vi.hoisted(() => ({ hideNewestRelease: false }));
+vi.mock("@/lib/content/release-store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/content/release-store")>();
+  return {
+    ...real,
+    newestRelease: (...args: Parameters<typeof real.newestRelease>) => {
+      if (!race.hideNewestRelease) return real.newestRelease(...args);
+      race.hideNewestRelease = false;
+      return Promise.resolve(undefined);
+    },
   };
-  const tx = { ...client, $executeRaw: async () => 0 };
-  // An interactive transaction runs its callback on the same mocked client.
-  return { ...tx, $transaction: async <T>(fn: (t: typeof tx) => Promise<T>) => fn(tx) };
 });
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
 import { GET as getManifest } from "@/app/api/release/manifest/route";
 import { GET as getArtifact } from "@/app/api/release/artifact/route";
 import { GET as listReleases, POST as publish } from "@/app/api/release/route";
 
 const SECRET = "test-proxy-secret";
+const ENROLLMENT = "agent-1";
 const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
 
 const AGENT_BYTES = Buffer.from("#!/bin/sh\necho agent v2\n");
 const WATCHDOG_BYTES = Buffer.from("#!/bin/sh\necho watchdog v2\n");
+const MANIFEST_URL = "storage://manifests/release-canary_0-v2.json";
 
 function manifestJson(overrides: Record<string, unknown> = {}) {
   return Buffer.from(
@@ -44,28 +48,30 @@ function agentHeaders(extra: Record<string, string> = {}) {
   return {
     "X-Proxy-Secret": SECRET,
     "X-Client-Cert-Verified": "SUCCESS",
-    "X-Client-Cert-Subject": "CN=agent-1,O=synthaea",
+    "X-Client-Cert-Subject": `CN=${ENROLLMENT},O=synthaea`,
     ...extra,
-  };
-}
-
-const AGENT = { id: "a1", tenantId: "t1", ring: "canary_0" };
-
-function releaseRow(manifest: Buffer, overrides: Record<string, unknown> = {}) {
-  return {
-    id: "r1",
-    tenantId: "t1",
-    ring: "canary_0",
-    releaseVersion: 2,
-    manifestUrl: "storage://manifests/release-canary_0-v2.json",
-    manifestSha256: sha(manifest),
-    status: "active",
-    ...overrides,
   };
 }
 
 let originalCwd: string;
 let sandbox: string;
+let caller: { tenantId: string; userId: string };
+
+/** A binary release row of the caller's tenant pointing at `manifest`. */
+function insertRelease(manifest: Buffer, overrides: Partial<{ tenantId: string; ring: string; releaseVersion: number; status: string }> = {}) {
+  return prisma.binaryRelease.create({
+    data: {
+      tenantId: caller.tenantId,
+      ring: "canary_0",
+      releaseVersion: 2,
+      manifestUrl: MANIFEST_URL,
+      manifestSha256: sha(manifest),
+      status: "active",
+      releasedAt: new Date(),
+      ...overrides,
+    },
+  });
+}
 
 function store(manifest: Buffer, artifacts: Record<string, Buffer> = { agent: AGENT_BYTES, watchdog: WATCHDOG_BYTES }) {
   writeFileSync(join(sandbox, "storage", "manifests", "release-canary_0-v2.json"), manifest);
@@ -74,22 +80,35 @@ function store(manifest: Buffer, artifacts: Record<string, Buffer> = { agent: AG
   }
 }
 
-beforeEach(() => {
-  vi.clearAllMocks();
+/** Sets the caller's role in its own tenant. */
+async function callerRole(role: string) {
+  await prisma.member.updateMany({ where: { organizationId: caller.tenantId, userId: caller.userId }, data: { role } });
+}
+
+beforeEach(async () => {
+  await cleanDatabase();
   process.env.NGINX_PROXY_SECRET = SECRET;
   originalCwd = process.cwd();
   sandbox = join(originalCwd, ".test-sandbox-release-routes");
   mkdirSync(join(sandbox, "storage", "manifests"), { recursive: true });
   mkdirSync(join(sandbox, "storage", "releases", "v2"), { recursive: true });
   process.chdir(sandbox);
-  db.agent.findUnique.mockResolvedValue(AGENT);
   // Publishing is admin-only (#837); the caller is the tenant's owner unless a test says otherwise.
-  db.member.findFirst.mockResolvedValue({ role: "owner" });
+  caller = await createTestMember("owner");
+  await createTestAgent(caller.tenantId, ENROLLMENT, { ring: "canary_0" });
+  // provisionTenant's own `tenant.create` row is not what these tests count.
+  await prisma.auditLog.deleteMany();
+  race.hideNewestRelease = false;
 });
 
 afterEach(() => {
   process.chdir(originalCwd);
   rmSync(sandbox, { recursive: true, force: true });
+});
+
+afterAll(async () => {
+  await cleanDatabase();
+  await prisma.$disconnect();
 });
 
 function manifestRequest(headers: Record<string, string> = agentHeaders()) {
@@ -106,8 +125,12 @@ describe("agent authentication (both agent routes)", () => {
     ["artifact", () => getArtifact(artifactRequest("release_version=2&path=agent", agentHeaders({ "X-Proxy-Secret": "wrong" })))],
   ])("%s: a request that did not come through the proxy is forbidden", async (_n, call) => {
     // Without this, anyone reaching the app directly could forge the mTLS headers.
-    expect((await call()).status).toBe(403);
-    expect(db.binaryRelease.findFirst).not.toHaveBeenCalled();
+    const manifest = manifestJson();
+    store(manifest);
+    await insertRelease(manifest);
+    const res = await call();
+    expect(res.status).toBe(403);
+    expect(res.headers.get("X-Content-SHA256")).toBeNull();
   });
 
   it("without a verified client certificate the request is unauthorized", async () => {
@@ -116,8 +139,7 @@ describe("agent authentication (both agent routes)", () => {
   });
 
   it("an unenrolled agent is forbidden", async () => {
-    db.agent.findUnique.mockResolvedValue(null);
-    expect((await getManifest(manifestRequest())).status).toBe(403);
+    expect((await getManifest(manifestRequest(agentHeaders({ "X-Client-Cert-Subject": "CN=agent-unknown,O=synthaea" })))).status).toBe(403);
   });
 });
 
@@ -125,41 +147,43 @@ describe("GET /api/release/manifest", () => {
   it("serves the latest active release of the agent's own ring", async () => {
     const manifest = manifestJson();
     store(manifest);
-    db.binaryRelease.findFirst.mockResolvedValue(releaseRow(manifest));
+    const other = manifestJson({ release_version: 1 });
+    await insertRelease(other, { releaseVersion: 1 });
+    await insertRelease(manifest);
+    // Neither a newer halted release, another ring's nor another tenant's is the one offered.
+    await insertRelease(manifestJson({ release_version: 3 }), { releaseVersion: 3, status: "halted" });
+    await insertRelease(manifestJson({ release_version: 9 }), { releaseVersion: 9, ring: "prod" });
+    const otherTenant = await createTestMember();
+    await insertRelease(manifestJson({ release_version: 8 }), { releaseVersion: 8, tenantId: otherTenant.tenantId });
 
     const res = await getManifest(manifestRequest());
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(JSON.parse(manifest.toString()));
-    expect(db.binaryRelease.findFirst).toHaveBeenCalledWith({
-      where: { tenantId: "t1", ring: "canary_0", status: "active" },
-      orderBy: { releaseVersion: "desc" },
-    });
   });
 
   it("is 404 when the ring has no active release", async () => {
-    db.binaryRelease.findFirst.mockResolvedValue(null);
     expect((await getManifest(manifestRequest())).status).toBe(404);
   });
 
   it("refuses to serve a manifest whose bytes no longer hash to the stored value", async () => {
     const manifest = manifestJson();
     store(manifestJson({ signature: "tampered" }));
-    db.binaryRelease.findFirst.mockResolvedValue(releaseRow(manifest));
+    await insertRelease(manifest);
     expect((await getManifest(manifestRequest())).status).toBe(502);
   });
 
   it("refuses a manifest whose own release_version disagrees with its row", async () => {
     const manifest = manifestJson({ release_version: 9 });
     store(manifest);
-    db.binaryRelease.findFirst.mockResolvedValue(releaseRow(manifest));
+    await insertRelease(manifest);
     expect((await getManifest(manifestRequest())).status).toBe(502);
   });
 
   it("refuses a stored manifest with an escaping entry path", async () => {
     const manifest = manifestJson({ entries: { "../../etc/x": sha("x") } });
     store(manifest);
-    db.binaryRelease.findFirst.mockResolvedValue(releaseRow(manifest));
+    await insertRelease(manifest);
     expect((await getManifest(manifestRequest())).status).toBe(502);
   });
 });
@@ -168,7 +192,7 @@ describe("GET /api/release/artifact", () => {
   async function serve(query: string, headers?: Record<string, string>) {
     const manifest = manifestJson();
     store(manifest);
-    db.binaryRelease.findFirst.mockResolvedValue(releaseRow(manifest));
+    await insertRelease(manifest);
     return getArtifact(artifactRequest(query, headers));
   }
 
@@ -177,9 +201,6 @@ describe("GET /api/release/artifact", () => {
     expect(res.status).toBe(200);
     expect(Buffer.from(await res.arrayBuffer()).equals(AGENT_BYTES)).toBe(true);
     expect(res.headers.get("X-Content-SHA256")).toBe(sha(AGENT_BYTES));
-    expect(db.binaryRelease.findFirst).toHaveBeenCalledWith({
-      where: { tenantId: "t1", ring: "canary_0", releaseVersion: 2, status: "active" },
-    });
   });
 
   it.each([
@@ -199,8 +220,14 @@ describe("GET /api/release/artifact", () => {
     }
   );
 
-  it("is 404 for a release that is not active for the agent's ring", async () => {
-    db.binaryRelease.findFirst.mockResolvedValue(null);
+  it.each([
+    ["halted", { status: "halted" }],
+    ["of another ring", { ring: "prod" }],
+    ["of another number", { releaseVersion: 3 }],
+  ])("is 404 for a release that is not active for the agent's ring (%s)", async (_case, overrides) => {
+    const manifest = manifestJson();
+    store(manifest);
+    await insertRelease(manifest, overrides);
     expect((await getArtifact(artifactRequest("release_version=2&path=agent"))).status).toBe(404);
   });
 
@@ -212,7 +239,7 @@ describe("GET /api/release/artifact", () => {
   it("is 502 when the stored file no longer matches the signed manifest", async () => {
     const manifest = manifestJson();
     store(manifest, { agent: Buffer.from("swapped on disk"), watchdog: WATCHDOG_BYTES });
-    db.binaryRelease.findFirst.mockResolvedValue(releaseRow(manifest));
+    await insertRelease(manifest);
     const res = await getArtifact(artifactRequest("release_version=2&path=agent"));
     expect(res.status).toBe(502);
   });
@@ -227,7 +254,7 @@ describe("GET /api/release/artifact", () => {
     expect(await (await serve("release_version=1.5&path=agent")).json()).toEqual({
       error: "Missing or invalid 'release_version' query parameter",
     });
-    expect(await (await serve("release_version=2")).json()).toEqual({ error: "Missing 'path' query parameter" });
+    expect(await (await getArtifact(artifactRequest("release_version=2"))).json()).toEqual({ error: "Missing 'path' query parameter" });
   });
 
   it("names both hashes on a mismatch", async () => {
@@ -238,17 +265,17 @@ describe("GET /api/release/artifact", () => {
   it("is 404 when the manifest lists a file that is missing from storage", async () => {
     const manifest = manifestJson();
     store(manifest, { watchdog: WATCHDOG_BYTES });
-    db.binaryRelease.findFirst.mockResolvedValue(releaseRow(manifest));
+    await insertRelease(manifest);
     const res = await getArtifact(artifactRequest("release_version=2&path=agent"));
     expect(res.status).toBe(404);
   });
 });
 
 describe("POST /api/release (publish)", () => {
-  function post(body: unknown) {
+  function post(body: unknown, from = caller) {
     return new NextRequest("http://localhost/api/release", {
       method: "POST",
-      headers: { "x-tenant-id": "t1", "x-user-id": "u1", "Content-Type": "application/json" },
+      headers: { "x-tenant-id": from.tenantId, "x-user-id": from.userId, "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
   }
@@ -257,25 +284,21 @@ describe("POST /api/release (publish)", () => {
     return {
       ring: "canary_0",
       releaseVersion: 2,
-      manifestUrl: "storage://manifests/release-canary_0-v2.json",
+      manifestUrl: MANIFEST_URL,
       manifestSha256: sha(manifest),
       ...overrides,
     };
   }
 
-  beforeEach(() => {
-    db.binaryRelease.findFirst.mockResolvedValue(null);
-    db.binaryRelease.create.mockImplementation(async ({ data }) => ({ id: "new", ...data }));
-    db.auditLog.create.mockResolvedValue({});
-  });
+  const releases = () => prisma.binaryRelease.findMany({ where: { tenantId: caller.tenantId } });
 
   it("publishes a release whose manifest and artifacts are all in storage", async () => {
     const manifest = manifestJson();
     store(manifest);
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(200);
-    expect(db.binaryRelease.create).toHaveBeenCalledOnce();
-    expect(db.auditLog.create).toHaveBeenCalledOnce();
+    expect(await releases()).toHaveLength(1);
+    expect(await prisma.auditLog.count()).toBe(1);
   });
 
   it("creates the row and its audit entry from the request, and answers with the row", async () => {
@@ -284,7 +307,7 @@ describe("POST /api/release (publish)", () => {
     const body = publishBody(manifest, { releasedAt: "2026-10-12T09:30:00.000Z" });
     const res = await publish(post(body));
     const data = {
-      tenantId: "t1",
+      tenantId: caller.tenantId,
       ring: "canary_0",
       releaseVersion: 2,
       manifestUrl: body.manifestUrl,
@@ -292,30 +315,27 @@ describe("POST /api/release (publish)", () => {
       status: "active",
       releasedAt: new Date("2026-10-12T09:30:00.000Z"),
     };
-    expect(db.binaryRelease.findFirst).toHaveBeenCalledWith({
-      where: { tenantId: "t1", ring: "canary_0" },
-      orderBy: { releaseVersion: "desc" },
-    });
-    expect(db.binaryRelease.create).toHaveBeenCalledWith({ data });
-    expect(db.auditLog.create).toHaveBeenCalledWith({
-      data: {
-        tenantId: "t1",
-        userId: "u1",
-        action: "release.create",
-        resource: "binary_releases/new",
-        details: { ring: "canary_0", releaseVersion: 2, manifestUrl: body.manifestUrl, entries: 2 },
-      },
+    const [created] = await releases();
+    expect(created).toMatchObject(data);
+    const audit = await prisma.auditLog.findMany();
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({
+      tenantId: caller.tenantId,
+      userId: caller.userId,
+      action: "release.create",
+      resource: `binary_releases/${created.id}`,
+      details: { ring: "canary_0", releaseVersion: 2, manifestUrl: body.manifestUrl, entries: 2 },
     });
     expect(await res.json()).toEqual({
       status: "created",
-      release: { id: "new", ...data, releasedAt: "2026-10-12T09:30:00.000Z" },
+      release: { ...data, id: created.id, createdAt: created.createdAt.toISOString(), releasedAt: "2026-10-12T09:30:00.000Z" },
     });
   });
 
   it("names the ring's latest version when it refuses a release that is not newer", async () => {
     const manifest = manifestJson();
     store(manifest);
-    db.binaryRelease.findFirst.mockResolvedValue({ releaseVersion: 3 });
+    await insertRelease(manifestJson({ release_version: 3 }), { releaseVersion: 3, status: "rolled_back" });
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({
@@ -327,11 +347,13 @@ describe("POST /api/release (publish)", () => {
   it("answers 409, not 500, when a concurrent publish took the version first", async () => {
     const manifest = manifestJson();
     store(manifest);
-    db.binaryRelease.create.mockRejectedValue(Object.assign(new Error("unique"), { code: "P2002" }));
+    // Release 2 lands between the route's read of the ring's latest and its insert.
+    await insertRelease(manifest);
+    race.hideNewestRelease = true;
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ error: "A release with this version already exists for the ring" });
-    expect(db.auditLog.create).not.toHaveBeenCalled();
+    expect(await prisma.auditLog.count()).toBe(0);
   });
 
   it("names the missing artifact when it refuses to publish", async () => {
@@ -345,10 +367,10 @@ describe("POST /api/release (publish)", () => {
   it("refuses a release that is not newer than the ring's latest", async () => {
     const manifest = manifestJson();
     store(manifest);
-    db.binaryRelease.findFirst.mockResolvedValue({ releaseVersion: 2 });
+    await insertRelease(manifest);
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(409);
-    expect(db.binaryRelease.create).not.toHaveBeenCalled();
+    expect(await releases()).toHaveLength(1);
   });
 
   it("refuses to publish when an artifact is missing from storage", async () => {
@@ -356,7 +378,7 @@ describe("POST /api/release (publish)", () => {
     store(manifest, { watchdog: WATCHDOG_BYTES });
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(422);
-    expect(db.binaryRelease.create).not.toHaveBeenCalled();
+    expect(await releases()).toHaveLength(0);
   });
 
   it("refuses to publish when an artifact does not hash to its signed value", async () => {
@@ -378,31 +400,34 @@ describe("POST /api/release (publish)", () => {
   });
 
   it("refuses a plain member before reading the body (#837)", async () => {
-    db.member.findFirst.mockResolvedValue({ role: "member" });
+    await callerRole("member");
     const manifest = manifestJson();
     store(manifest);
     expect((await publish(post(publishBody(manifest)))).status).toBe(403);
-    expect(db.binaryRelease.create).not.toHaveBeenCalled();
+    expect(await releases()).toHaveLength(0);
     // An invalid body still gets 403, not the schema's 400: the gate runs first.
     expect((await publish(post({ ring: "nope", releaseVersion: 0 }))).status).toBe(403);
   });
 
   it("refuses a caller with no membership row at all (#837)", async () => {
-    db.member.findFirst.mockResolvedValue(null);
+    await prisma.member.deleteMany({ where: { organizationId: caller.tenantId } });
     const manifest = manifestJson();
     store(manifest);
     expect((await publish(post(publishBody(manifest)))).status).toBe(403);
   });
 
   it("accepts an admin member, not only an owner (#837)", async () => {
-    db.member.findFirst.mockResolvedValue({ role: "admin" });
+    await callerRole("admin");
     const manifest = manifestJson();
     store(manifest);
     expect((await publish(post(publishBody(manifest)))).status).toBe(200);
-    expect(db.member.findFirst).toHaveBeenCalledWith({
-      where: { organizationId: "t1", userId: "u1" },
-      select: { role: true },
-    });
+  });
+
+  it("looks the membership up by the caller's own tenant: an owner elsewhere is no admin here (#837)", async () => {
+    const elsewhere = await createTestMember("owner");
+    const manifest = manifestJson();
+    store(manifest);
+    expect((await publish(post(publishBody(manifest), { tenantId: caller.tenantId, userId: elsewhere.userId }))).status).toBe(403);
   });
 
   it("without a tenant context it gets a clean 401, not a 500 (review of #831)", async () => {
@@ -419,12 +444,17 @@ describe("POST /api/release (publish)", () => {
 });
 
 describe("GET /api/release (list)", () => {
-  it("lists only the caller's tenant", async () => {
-    db.binaryRelease.findMany.mockResolvedValue([]);
+  it("lists only the caller's tenant, of the ring asked for", async () => {
+    const manifest = manifestJson();
+    const mine = await insertRelease(manifest, { ring: "prod" });
+    await insertRelease(manifest, { ring: "canary_0" });
+    const otherTenant = await createTestMember();
+    await insertRelease(manifest, { ring: "prod", tenantId: otherTenant.tenantId });
+
     const res = await listReleases(
-      new NextRequest("http://localhost/api/release?ring=prod", { headers: { "x-tenant-id": "t1", "x-user-id": "u1" } })
+      new NextRequest("http://localhost/api/release?ring=prod", { headers: { "x-tenant-id": caller.tenantId, "x-user-id": caller.userId } })
     );
     expect(res.status).toBe(200);
-    expect(db.binaryRelease.findMany.mock.calls[0][0].where).toEqual({ tenantId: "t1", ring: "prod" });
+    expect((await res.json()).releases.map((r: { id: string }) => r.id)).toEqual([mine.id]);
   });
 });

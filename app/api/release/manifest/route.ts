@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { binaryReleases } from "@/lib/db/schema";
+import { newestRelease } from "@/lib/content/release-store";
 import { authenticateAgent } from "@/lib/access/agent-auth";
 import { loadReleaseManifest } from "@/lib/content/release-manifest";
 
@@ -20,10 +22,7 @@ export async function GET(req: NextRequest) {
     if ("response" in auth) return auth.response;
     const { agent } = auth;
 
-    const release = await prisma.binaryRelease.findFirst({
-      where: { tenantId: agent.tenantId, ring: agent.ring, status: "active" },
-      orderBy: { releaseVersion: "desc" },
-    });
+    const release = await newestRelease(db, binaryReleases, { tenantId: agent.tenantId, ring: agent.ring, statuses: ["active"] });
     if (!release) {
       return NextResponse.json(
         { error: "No binary release available for ring" },

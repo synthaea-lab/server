@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateAgent } from "@/lib/access/agent-auth";
-import { prisma } from "@/lib/prisma";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { commonSetSnapshots } from "@/lib/db/schema";
 
 /**
  * GET /api/snapshot/artifact[?sha256={hex}]
@@ -20,10 +22,10 @@ export async function GET(req: NextRequest) {
     const { agent } = authenticated;
 
     const expected = new URL(req.url).searchParams.get("sha256");
-    const row = await prisma.commonSetSnapshot.findUnique({
-      where: { tenantId: agent.tenantId },
-      select: { sha256: true, artifact: true },
-    });
+    const [row] = await db
+      .select({ sha256: commonSetSnapshots.sha256, artifact: commonSetSnapshots.artifact })
+      .from(commonSetSnapshots)
+      .where(eq(commonSetSnapshots.tenantId, agent.tenantId));
     if (!row) return NextResponse.json({ error: "No snapshot published" }, { status: 404 });
     if (expected !== null && expected !== row.sha256) {
       return NextResponse.json({ error: "Hash mismatch", actual: row.sha256 }, { status: 409 });

@@ -1,4 +1,7 @@
-import { ContentRelease, Prisma } from "@prisma/client";
+import type { Executor, Tx } from "@/lib/db";
+import { contentReleases } from "@/lib/db/schema";
+import { takeTransactionLock } from "@/lib/db/locks";
+import { newestRelease, type Release } from "@/lib/content/release-store";
 
 /**
  * What a content rollback does and does not do (issue #665).
@@ -48,21 +51,22 @@ export function correctiveReleaseAdvice(
 }
 
 /**
+ * The advisory lock key of a tenant's ring's control-plane writes (`lockContentRing`). Before the
+ * move to Drizzle the lock was the one-argument `hashtext('content_ring:<tenant>:<ring>')`; every
+ * taker moved with it.
+ */
+const CONTENT_RING_LOCK_KEY = 66_500_001;
+
+/**
  * Serializes the control-plane writes to one tenant's ring (halt, rollback) for the rest of the
  * transaction `tx`, so two of them never act on the same read of the ring's releases.
  */
-export async function lockContentRing(
-  tx: Prisma.TransactionClient,
-  tenantId: string,
-  ring: string
-): Promise<void> {
-  await tx.$executeRaw(
-    Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`content_ring:${tenantId}:${ring}`}))`
-  );
+export function lockContentRing(tx: Tx, tenantId: string, ring: string): Promise<void> {
+  return takeTransactionLock(tx, CONTENT_RING_LOCK_KEY, `${tenantId}:${ring}`);
 }
 
 export type RollbackReleases =
-  | { currentRelease: ContentRelease; targetRelease: ContentRelease }
+  | { currentRelease: Release; targetRelease: Release }
   | { error: string; status: 400 | 404 };
 
 /**
@@ -70,25 +74,19 @@ export type RollbackReleases =
  * reactivates (`targetVersion`, or else the one just below), or why there is no such pair.
  */
 export async function findRollbackReleases(
-  tx: Pick<Prisma.TransactionClient, "contentRelease">,
+  db: Executor,
   { tenantId, ring, targetVersion }: { tenantId: string; ring: string; targetVersion?: number }
 ): Promise<RollbackReleases> {
-  const currentRelease = await tx.contentRelease.findFirst({
-    where: { tenantId, ring, status: { in: ["active", "halted"] } },
-    orderBy: { releaseVersion: "desc" },
-  });
+  const currentRelease = await newestRelease(db, contentReleases, { tenantId, ring, statuses: ["active", "halted"] });
   if (!currentRelease) {
     return { error: "No current release found for ring", status: 404 };
   }
 
-  const targetRelease = await tx.contentRelease.findFirst({
-    where: {
-      tenantId,
-      ring,
-      releaseVersion: targetVersion || { lt: currentRelease.releaseVersion },
-    },
-    orderBy: { releaseVersion: "desc" },
-  });
+  const targetRelease = await newestRelease(
+    db,
+    contentReleases,
+    targetVersion ? { tenantId, ring, releaseVersion: targetVersion } : { tenantId, ring, below: currentRelease.releaseVersion }
+  );
   if (!targetRelease) {
     return { error: "No previous release found to rollback to", status: 404 };
   }

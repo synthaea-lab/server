@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { binaryReleases } from "@/lib/db/schema";
+import { newestRelease } from "@/lib/content/release-store";
 import { authenticateAgent, type AuthenticatedAgent } from "@/lib/access/agent-auth";
 import { loadReleaseArtifact, loadReleaseManifest } from "@/lib/content/release-manifest";
 import { artifactResponse, hashMismatchResponse } from "@/lib/http/artifact-response";
@@ -57,13 +59,11 @@ export async function GET(req: NextRequest) {
  * or the refusal to serve it.
  */
 async function signedHash(agent: AuthenticatedAgent, version: number, entryPath: string): Promise<string | NextResponse> {
-  const release = await prisma.binaryRelease.findFirst({
-    where: {
-      tenantId: agent.tenantId,
-      ring: agent.ring,
-      releaseVersion: version,
-      status: "active",
-    },
+  const release = await newestRelease(db, binaryReleases, {
+    tenantId: agent.tenantId,
+    ring: agent.ring,
+    releaseVersion: version,
+    statuses: ["active"],
   });
   if (!release) {
     return NextResponse.json({ error: "Release not available" }, { status: 404 });

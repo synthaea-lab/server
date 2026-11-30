@@ -138,7 +138,11 @@ is a `502`, never a different manifest.
   writes a `content.release.auto_halt` audit row with the metrics.
 
 Halt and rollback are tenant `owner`/`admin` actions, serialized per tenant and ring by an
-advisory lock, and audited. The console's buttons call the same routes.
+advisory lock, and audited. The console's buttons call the same routes. The lock is
+`(66500001, hashtext('<tenant>:<ring>'))` ([`lockContentRing`](../lib/content/rollback.ts)); before
+the move to Drizzle it was the one-key `hashtext('content_ring:<tenant>:<ring>')`, so while servers
+of both versions run side by side during that rollout, one's halt does not wait for the other's
+rollback of the same ring.
 
 ### IOC feeds
 

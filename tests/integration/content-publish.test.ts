@@ -1,21 +1,24 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { createHash, randomBytes } from "crypto";
 import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
+import { cleanDatabase, createTestMember, prisma } from "../helpers/db";
 
-// Route logic runs against a mocked Prisma client, so these need no database.
-const db = vi.hoisted(() => {
-  const client = {
-    contentRelease: { findFirst: vi.fn(), create: vi.fn(), update: vi.fn() },
-    auditLog: { create: vi.fn() },
-    member: { findFirst: vi.fn() },
+// Race injection: while `hideNewestRelease` is set, the next read of a ring's newest release finds
+// none, as a read made just before a concurrent publish landed would.
+const race = vi.hoisted(() => ({ hideNewestRelease: false }));
+vi.mock("@/lib/content/release-store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/content/release-store")>();
+  return {
+    ...real,
+    newestRelease: (...args: Parameters<typeof real.newestRelease>) => {
+      if (!race.hideNewestRelease) return real.newestRelease(...args);
+      race.hideNewestRelease = false;
+      return Promise.resolve(undefined);
+    },
   };
-  const tx = { ...client, $executeRaw: async () => 0 };
-  // An interactive transaction runs its callback on the same mocked client.
-  return { ...tx, $transaction: async <T>(fn: (t: typeof tx) => Promise<T>) => fn(tx) };
 });
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
 import { POST as publish } from "@/app/api/content/release/route";
 import { POST as rollback } from "@/app/api/content/rollback/route";
@@ -29,6 +32,7 @@ const OTHER = Buffer.from("title: another rule\n");
 
 let originalCwd: string;
 let sandbox: string;
+let caller: { tenantId: string; userId: string };
 
 function manifestFor(overrides: Record<string, unknown> = {}) {
   return Buffer.from(
@@ -61,13 +65,41 @@ function store(manifest: Buffer, artifacts: Record<string, Buffer>, name = "cont
 
 const GOOD_ARTIFACTS = { "rules/x.sigma": RULE_V2, "rules/y.sigma": OTHER };
 
-function post(body: unknown) {
+function callerHeaders(from = caller) {
+  return { "x-tenant-id": from.tenantId, "x-user-id": from.userId, "content-type": "application/json" };
+}
+
+function post(body: unknown, from = caller) {
   return new NextRequest("http://localhost/api/content/release", {
     method: "POST",
-    headers: { "x-tenant-id": "t1", "x-user-id": "u1", "content-type": "application/json" },
+    headers: callerHeaders(from),
     body: JSON.stringify(body),
   });
 }
+
+/** A content release row of the caller's tenant's canary_0. */
+function insertRelease(releaseVersion: number, status: string) {
+  return prisma.contentRelease.create({
+    data: {
+      tenantId: caller.tenantId,
+      ring: "canary_0",
+      releaseVersion,
+      manifestUrl: `storage://manifests/content-canary_0-v${releaseVersion}.json`,
+      manifestSha256: "0".repeat(64),
+      status,
+      releasedAt: new Date(),
+    },
+  });
+}
+
+/** Sets the caller's role in its own tenant. */
+async function callerRole(role: string) {
+  await prisma.member.updateMany({ where: { organizationId: caller.tenantId, userId: caller.userId }, data: { role } });
+}
+
+const releases = () => prisma.contentRelease.findMany({ where: { tenantId: caller.tenantId }, orderBy: { releaseVersion: "asc" } });
+const created = async () => (await releases()).filter((r) => r.status === "active");
+const auditRows = () => prisma.auditLog.findMany();
 
 function publishBody(manifest: Buffer, overrides: Record<string, unknown> = {}) {
   return {
@@ -78,25 +110,31 @@ function publishBody(manifest: Buffer, overrides: Record<string, unknown> = {}) 
   };
 }
 
-beforeEach(() => {
-  vi.clearAllMocks();
+beforeEach(async () => {
+  await cleanDatabase();
+  race.hideNewestRelease = false;
   originalCwd = process.cwd();
   sandbox = join(originalCwd, ".test-sandbox-content-publish");
   mkdirSync(join(sandbox, "storage", "manifests"), { recursive: true });
   mkdirSync(join(sandbox, "storage", "artifacts"), { recursive: true });
   process.chdir(sandbox);
-  // The ring's highest release is 4 (rolled back): the next number is 5.
-  db.contentRelease.findFirst.mockResolvedValue({ releaseVersion: 4, status: "rolled_back" });
-  db.contentRelease.create.mockImplementation(async ({ data }) => ({ id: "r5", ...data }));
-  db.auditLog.create.mockResolvedValue({});
   // The caller is the tenant's owner by default (#803); tests of the admin check itself
   // override this.
-  db.member.findFirst.mockResolvedValue({ role: "owner" });
+  caller = await createTestMember("owner");
+  // The ring's highest release is 4 (rolled back): the next number is 5.
+  await insertRelease(4, "rolled_back");
+  // provisionTenant's own `tenant.create` row is not what these tests count.
+  await prisma.auditLog.deleteMany();
 });
 
 afterEach(() => {
   process.chdir(originalCwd);
   rmSync(sandbox, { recursive: true, force: true });
+});
+
+afterAll(async () => {
+  await cleanDatabase();
+  await prisma.$disconnect();
 });
 
 describe("POST /api/content/release: nothing is published that an agent could not apply (#665)", () => {
@@ -105,9 +143,8 @@ describe("POST /api/content/release: nothing is published that an agent could no
     store(manifest, GOOD_ARTIFACTS);
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(200);
-    expect(db.contentRelease.create).toHaveBeenCalledOnce();
-    expect(db.contentRelease.create.mock.calls[0][0].data.releaseVersion).toBe(5);
-    expect(db.auditLog.create).toHaveBeenCalledOnce();
+    expect((await created()).map((r) => r.releaseVersion)).toEqual([5]);
+    expect(await auditRows()).toHaveLength(1);
   });
 
   it("publishes an IOC feed and its version file as entries of type ioc (#60)", async () => {
@@ -122,7 +159,7 @@ describe("POST /api/content/release: nothing is published that an agent could no
     store(manifest, { feed: feedBytes, version: versionBytes });
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(200);
-    expect(db.contentRelease.create).toHaveBeenCalledOnce();
+    expect(await created()).toHaveLength(1);
   });
 
   it("refuses a release whose rule entry sits under ioc/, which the agent would load as a feed (#60)", async () => {
@@ -133,7 +170,7 @@ describe("POST /api/content/release: nothing is published that an agent could no
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(422);
     expect((await res.json()).error).toContain("ioc/");
-    expect(db.contentRelease.create).not.toHaveBeenCalled();
+    expect(await created()).toHaveLength(0);
   });
 
   it("refuses a release whose IOC feed has a line the device would skip (#60)", async () => {
@@ -145,18 +182,16 @@ describe("POST /api/content/release: nothing is published that an agent could no
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(422);
     expect((await res.json()).error).toContain("unusable_address");
-    expect(db.contentRelease.create).not.toHaveBeenCalled();
+    expect(await created()).toHaveLength(0);
   });
 
   it("numbers the release after the ring's highest, rolled-back releases included", async () => {
+    // A rolled-back or halted release still owns its number: 4 (rolled back) is above 3 (active).
+    await insertRelease(3, "active");
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
-    await publish(post(publishBody(manifest)));
-    // No status filter: a rolled-back or halted release still owns its number.
-    expect(db.contentRelease.findFirst).toHaveBeenCalledWith({
-      where: { tenantId: "t1", ring: "canary_0" },
-      orderBy: { releaseVersion: "desc" },
-    });
+    expect((await publish(post(publishBody(manifest)))).status).toBe(200);
+    expect((await releases()).map((r) => r.releaseVersion)).toEqual([3, 4, 5]);
   });
 
   it("refuses a manifest that carries another number than the one the control plane will assign", async () => {
@@ -168,7 +203,7 @@ describe("POST /api/content/release: nothing is published that an agent could no
     const body = await res.json();
     expect(body.error).toContain("5");
     expect(body.error).toContain("7");
-    expect(db.contentRelease.create).not.toHaveBeenCalled();
+    expect(await created()).toHaveLength(0);
   });
 
   it("refuses a manifest that lists nothing: an empty one would wipe every agent of the ring", async () => {
@@ -176,14 +211,14 @@ describe("POST /api/content/release: nothing is published that an agent could no
     store(manifest, {});
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(422);
-    expect(db.contentRelease.create).not.toHaveBeenCalled();
+    expect(await created()).toHaveLength(0);
   });
 
   it("refuses a manifest for another ring than the one it is published to", async () => {
     const manifest = manifestFor({ ring: "prod" });
     store(manifest, GOOD_ARTIFACTS);
     expect((await publish(post(publishBody(manifest)))).status).toBe(422);
-    expect(db.contentRelease.create).not.toHaveBeenCalled();
+    expect(await created()).toHaveLength(0);
   });
 
   it("refuses a manifest that does not hash to the value it is published with", async () => {
@@ -199,7 +234,7 @@ describe("POST /api/content/release: nothing is published that an agent could no
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(422);
     expect((await res.json()).error).toContain("rules/y.sigma");
-    expect(db.contentRelease.create).not.toHaveBeenCalled();
+    expect(await created()).toHaveLength(0);
   });
 
   it("publishes a corrective release over a modified path with nothing restored first (#804)", async () => {
@@ -212,7 +247,7 @@ describe("POST /api/content/release: nothing is published that an agent could no
     writeFileSync(join(sandbox, "storage", "artifacts", sha(RULE_V4)), RULE_V4); // release 4's separate upload
     const res = await publish(post(publishBody(manifest)));
     expect(res.status).toBe(200);
-    expect(db.contentRelease.create).toHaveBeenCalledOnce();
+    expect(await created()).toHaveLength(1);
   });
 
   it("refuses an entry path that would leave the store", async () => {
@@ -265,17 +300,22 @@ describe("POST /api/content/release: nothing is published that an agent could no
     // makes the second `create` fail. The binary release route already says so with a 409.
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
-    db.contentRelease.create.mockRejectedValue(Object.assign(new Error("unique"), { code: "P2002" }));
-    const res = await publish(post(publishBody(manifest)));
+    // Release 1 is taken while the route believes the ring empty, and so numbers its release 1 too.
+    await insertRelease(1, "rolled_back");
+    store(manifestFor({ release_version: 1 }), GOOD_ARTIFACTS);
+    race.hideNewestRelease = true;
+    const res = await publish(post(publishBody(manifestFor({ release_version: 1 }))));
     expect(res.status).toBe(409);
-    expect(db.auditLog.create).not.toHaveBeenCalled();
+    expect(await auditRows()).toHaveLength(0);
   });
 
   it("names the race in the 409 body", async () => {
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
-    db.contentRelease.create.mockRejectedValue(Object.assign(new Error("unique"), { code: "P2002" }));
-    const res = await publish(post(publishBody(manifest)));
+    await insertRelease(1, "rolled_back");
+    store(manifestFor({ release_version: 1 }), GOOD_ARTIFACTS);
+    race.hideNewestRelease = true;
+    const res = await publish(post(publishBody(manifestFor({ release_version: 1 }))));
     expect(await res.json()).toEqual({
       error: "Another release took this number first; rebuild the manifest for the next one",
     });
@@ -287,7 +327,7 @@ describe("POST /api/content/release: nothing is published that an agent could no
     const body = publishBody(manifest, { releasedAt: "2026-10-12T09:30:00.000Z" });
     const res = await publish(post(body));
     const data = {
-      tenantId: "t1",
+      tenantId: caller.tenantId,
       ring: "canary_0",
       releaseVersion: 5,
       manifestUrl: body.manifestUrl,
@@ -295,30 +335,27 @@ describe("POST /api/content/release: nothing is published that an agent could no
       status: "active",
       releasedAt: new Date("2026-10-12T09:30:00.000Z"),
     };
-    expect(db.contentRelease.findFirst).toHaveBeenCalledWith({
-      where: { tenantId: "t1", ring: "canary_0" },
-      orderBy: { releaseVersion: "desc" },
-    });
-    expect(db.contentRelease.create).toHaveBeenCalledWith({ data });
-    expect(db.auditLog.create).toHaveBeenCalledWith({
-      data: {
-        tenantId: "t1",
-        userId: "u1",
-        action: "content.release.create",
-        resource: "content_releases/r5",
-        details: {
-          ring: "canary_0",
-          releaseVersion: 5,
-          manifestUrl: body.manifestUrl,
-          entries: 2,
-          corrective: false,
-          restoresVersion: null,
-        },
+    const [row] = await created();
+    expect(row).toMatchObject(data);
+    const audit = await auditRows();
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({
+      tenantId: caller.tenantId,
+      userId: caller.userId,
+      action: "content.release.create",
+      resource: `content_releases/${row.id}`,
+      details: {
+        ring: "canary_0",
+        releaseVersion: 5,
+        manifestUrl: body.manifestUrl,
+        entries: 2,
+        corrective: false,
+        restoresVersion: null,
       },
     });
     expect(await res.json()).toEqual({
       status: "created",
-      release: { id: "r5", ...data, releasedAt: "2026-10-12T09:30:00.000Z" },
+      release: { ...data, id: row.id, createdAt: row.createdAt.toISOString(), releasedAt: "2026-10-12T09:30:00.000Z" },
     });
   });
 
@@ -326,16 +363,16 @@ describe("POST /api/content/release: nothing is published that an agent could no
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
     expect((await publish(post(publishBody(manifest, { restoresVersion: 2 })))).status).toBe(200);
-    const details = db.auditLog.create.mock.calls[0][0].data.details;
+    const [{ details }] = await auditRows();
     expect(details).toMatchObject({ corrective: true, restoresVersion: 2 });
   });
 
   it("numbers the first release of an empty ring 1", async () => {
-    db.contentRelease.findFirst.mockResolvedValue(null);
+    await prisma.contentRelease.deleteMany();
     const manifest = manifestFor({ release_version: 1 });
     store(manifest, GOOD_ARTIFACTS);
     expect((await publish(post(publishBody(manifest)))).status).toBe(200);
-    expect(db.contentRelease.create.mock.calls[0][0].data.releaseVersion).toBe(1);
+    expect((await releases()).map((r) => r.releaseVersion)).toEqual([1]);
   });
 
   it("without a tenant context it is not served", async () => {
@@ -348,7 +385,7 @@ describe("POST /api/content/release: nothing is published that an agent could no
       })
     );
     expect(res.status).toBeGreaterThanOrEqual(400);
-    expect(db.contentRelease.create).not.toHaveBeenCalled();
+    expect(await created()).toHaveLength(0);
   });
 });
 
@@ -356,17 +393,17 @@ describe("POST /api/content/rollback: it says what it does not do (#665)", () =>
   function rollbackReq() {
     return new NextRequest("http://localhost/api/content/rollback", {
       method: "POST",
-      headers: { "x-tenant-id": "t1", "x-user-id": "u1", "content-type": "application/json" },
+      headers: callerHeaders(),
       body: JSON.stringify({ ring: "canary_0", reason: "bad rule" }),
     });
   }
 
   it("names the corrective release after the ring's highest release, rolled-back ones included, and audits it", async () => {
-    db.contentRelease.findFirst
-      .mockResolvedValueOnce({ id: "r4", releaseVersion: 4, status: "active" }) // current
-      .mockResolvedValueOnce({ id: "r2", releaseVersion: 2, status: "active" }) // target
-      .mockResolvedValueOnce({ releaseVersion: 4 }); // highest of the ring
-    db.contentRelease.update.mockImplementation(async ({ where, data }) => ({ id: where.id, ...data }));
+    // Current: 3 (active); target: 2; highest of the ring: 4 (rolled back, no status filter).
+    await prisma.contentRelease.deleteMany();
+    await insertRelease(2, "rolled_back");
+    await insertRelease(3, "active");
+    await insertRelease(4, "rolled_back");
 
     const res = await rollback(rollbackReq());
 
@@ -374,13 +411,8 @@ describe("POST /api/content/rollback: it says what it does not do (#665)", () =>
     const body = await res.json();
     expect(body.correctiveRelease.releaseVersion).toBe(5);
     expect(body.correctiveRelease.restoreVersion).toBe(2);
-    expect(db.auditLog.create.mock.calls[0][0].data.details.correctiveReleaseVersion).toBe(5);
-    // The highest-release lookup has no status filter.
-    expect(db.contentRelease.findFirst.mock.calls[2][0]).toEqual({
-      where: { tenantId: "t1", ring: "canary_0" },
-      orderBy: { releaseVersion: "desc" },
-      select: { releaseVersion: true },
-    });
+    const [audit] = await auditRows();
+    expect(audit.details).toMatchObject({ fromVersion: 3, toVersion: 2, correctiveReleaseVersion: 5 });
   });
 });
 
@@ -388,7 +420,7 @@ describe("content/release, content/rollback and content/halt require the admin r
   function rollbackReq(body: unknown = { ring: "canary_0", reason: "bad rule" }) {
     return new NextRequest("http://localhost/api/content/rollback", {
       method: "POST",
-      headers: { "x-tenant-id": "t1", "x-user-id": "u1", "content-type": "application/json" },
+      headers: callerHeaders(),
       body: JSON.stringify(body),
     });
   }
@@ -396,38 +428,39 @@ describe("content/release, content/rollback and content/halt require the admin r
   function haltReq(body: unknown = { ring: "canary_0", reason: "bad rule" }) {
     return new NextRequest("http://localhost/api/content/halt", {
       method: "POST",
-      headers: { "x-tenant-id": "t1", "x-user-id": "u1", "content-type": "application/json" },
+      headers: callerHeaders(),
       body: JSON.stringify(body),
     });
   }
 
   it("refuses a plain member on all three routes, before any of them reads its body", async () => {
-    db.member.findFirst.mockResolvedValue({ role: "member" });
+    await insertRelease(3, "active");
+    await callerRole("member");
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
+    const before = await releases();
 
     const publishRes = await publish(post(publishBody(manifest)));
     expect(publishRes.status).toBe(403);
-    expect(db.contentRelease.create).not.toHaveBeenCalled();
 
     const rollbackRes = await rollback(rollbackReq());
     expect(rollbackRes.status).toBe(403);
-    expect(db.contentRelease.update).not.toHaveBeenCalled();
 
     const haltRes = await halt(haltReq());
     expect(haltRes.status).toBe(403);
-    expect(db.contentRelease.update).not.toHaveBeenCalled();
+    expect(await releases()).toEqual(before);
+    expect(await auditRows()).toHaveLength(0);
   });
 
   it("refuses a caller with no membership row at all", async () => {
-    db.member.findFirst.mockResolvedValue(null);
+    await prisma.member.deleteMany({ where: { organizationId: caller.tenantId } });
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
     expect((await publish(post(publishBody(manifest)))).status).toBe(403);
   });
 
   it("accepts an admin member, not only an owner", async () => {
-    db.member.findFirst.mockResolvedValue({ role: "admin" });
+    await callerRole("admin");
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
     expect((await publish(post(publishBody(manifest)))).status).toBe(200);
@@ -437,26 +470,26 @@ describe("content/release, content/rollback and content/halt require the admin r
     // better-auth stores several roles as one comma-separated string (`updateMemberRole`
     // takes an array); a caller given two roles must not be refused because the whole
     // string never equals "admin" or "owner".
-    db.member.findFirst.mockResolvedValue({ role: "admin,member" });
+    await callerRole("admin,member");
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
     expect((await publish(post(publishBody(manifest)))).status).toBe(200);
   });
 
   it("looks the membership up by the caller's own tenant and user id", async () => {
+    // An owner of another tenant is no admin of this one.
+    const elsewhere = await createTestMember("owner");
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
-    await publish(post(publishBody(manifest)));
-    expect(db.member.findFirst).toHaveBeenCalledWith({
-      where: { organizationId: "t1", userId: "u1" },
-      select: { role: true },
-    });
+    const res = await publish(post(publishBody(manifest), { tenantId: caller.tenantId, userId: elsewhere.userId }));
+    expect(res.status).toBe(403);
+    expect(await created()).toHaveLength(0);
   });
 
   it("refuses a member with an invalid body with 403, not the schema's 400 (review of #831)", async () => {
     // Pins the gate running before the body is parsed: if a route were reordered to
     // validate the body first, a member sending garbage would get 400 instead of 403.
-    db.member.findFirst.mockResolvedValue({ role: "member" });
+    await callerRole("member");
     const res = await publish(post({ ring: "not-a-real-ring" }));
     expect(res.status).toBe(403);
   });
@@ -464,13 +497,13 @@ describe("content/release, content/rollback and content/halt require the admin r
   it("refuses a member with an invalid rollback body with 403, not the schema's 400", async () => {
     // The first such test (above) only exercised /release; the gate runs identically before
     // the body is read on every one of the three routes, not just that one (review of #831).
-    db.member.findFirst.mockResolvedValue({ role: "member" });
+    await callerRole("member");
     const res = await rollback(rollbackReq({ ring: "not-a-real-ring" }));
     expect(res.status).toBe(403);
   });
 
   it("refuses a member with an invalid halt body with 403, not the schema's 400", async () => {
-    db.member.findFirst.mockResolvedValue({ role: "member" });
+    await callerRole("member");
     const res = await halt(haltReq({ ring: "not-a-real-ring" }));
     expect(res.status).toBe(403);
   });
@@ -479,12 +512,9 @@ describe("content/release, content/rollback and content/halt require the admin r
     // The release-only version of this test (above) could pass even if another route's own
     // split/compare had a bug of its own; this pins the same behavior on rollback too
     // (review of #831).
-    db.contentRelease.findFirst
-      .mockResolvedValueOnce({ id: "r4", releaseVersion: 4, status: "active" })
-      .mockResolvedValueOnce({ id: "r2", releaseVersion: 2, status: "active" })
-      .mockResolvedValueOnce({ releaseVersion: 4 });
-    db.contentRelease.update.mockImplementation(async ({ where, data }) => ({ id: where.id, ...data }));
-    db.member.findFirst.mockResolvedValue({ role: "member,admin" });
+    await insertRelease(2, "rolled_back");
+    await prisma.contentRelease.updateMany({ where: { releaseVersion: 4 }, data: { status: "active" } });
+    await callerRole("member,admin");
     expect((await rollback(rollbackReq())).status).toBe(200);
   });
 
@@ -499,19 +529,18 @@ describe("content/release, content/rollback and content/halt require the admin r
     });
     const res = await publish(req);
     expect(res.status).toBe(401);
-    expect(db.contentRelease.create).not.toHaveBeenCalled();
+    expect(await created()).toHaveLength(0);
   });
 
   it("halts the ring for an admin and audits it", async () => {
-    db.contentRelease.findFirst.mockResolvedValue({ id: "r4", releaseVersion: 4, status: "active" });
-    db.contentRelease.update.mockImplementation(async ({ where, data }) => ({ id: where.id, ...data }));
+    await insertRelease(3, "active");
     const res = await halt(haltReq());
     expect(res.status).toBe(200);
-    expect(db.contentRelease.update).toHaveBeenCalledWith({
-      where: { id: "r4" },
-      data: { status: "halted" },
-    });
-    expect(db.auditLog.create).toHaveBeenCalledOnce();
+    expect((await releases()).map((r) => [r.releaseVersion, r.status])).toEqual([
+      [3, "halted"],
+      [4, "rolled_back"],
+    ]);
+    expect(await auditRows()).toHaveLength(1);
   });
 });
 
@@ -520,17 +549,15 @@ describe("content/release marks a corrective release in its audit entry (#803)",
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
     await publish(post(publishBody(manifest, { restoresVersion: 2 })));
-    const details = db.auditLog.create.mock.calls[0][0].data.details;
-    expect(details.corrective).toBe(true);
-    expect(details.restoresVersion).toBe(2);
+    const [{ details }] = await auditRows();
+    expect(details).toMatchObject({ corrective: true, restoresVersion: 2 });
   });
 
   it("records corrective:false for an ordinary release", async () => {
     const manifest = manifestFor();
     store(manifest, GOOD_ARTIFACTS);
     await publish(post(publishBody(manifest)));
-    const details = db.auditLog.create.mock.calls[0][0].data.details;
-    expect(details.corrective).toBe(false);
-    expect(details.restoresVersion).toBeNull();
+    const [{ details }] = await auditRows();
+    expect(details).toMatchObject({ corrective: false, restoresVersion: null });
   });
 });

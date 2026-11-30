@@ -1,7 +1,8 @@
 import { readdir, stat, unlink } from "fs/promises";
 import path from "path";
 import { artifactsDir } from "@/lib/content/storage-paths";
-import type { PrismaClient } from "@prisma/client";
+import type { Executor } from "@/lib/db";
+import { listContentReleaseManifests } from "@/lib/content/release-store";
 import { ContentManifest, loadManifestBytes } from "@/lib/content/manifest";
 
 /**
@@ -44,12 +45,10 @@ export type ArtifactRetentionResult = {
 
 /** Every artifact hash listed by any release's manifest. Throws when a manifest cannot be read or is not a content manifest. */
 export async function referencedArtifactHashes(
-  prisma: Pick<PrismaClient, "contentRelease">,
+  db: Executor,
   loadBytes: (manifestUrl: string) => Promise<Buffer> = loadManifestBytes
 ): Promise<{ hashes: Set<string>; releases: number }> {
-  const releases = await prisma.contentRelease.findMany({
-    select: { id: true, manifestUrl: true },
-  });
+  const releases = await listContentReleaseManifests(db);
   const hashes = new Set<string>();
   for (const release of releases) {
     let manifest: ContentManifest;
@@ -68,7 +67,7 @@ export async function referencedArtifactHashes(
 
 /** Deletes the files of the artifact store that no release references and that are older than the grace period. */
 export async function pruneUnreferencedArtifacts(
-  prisma: Pick<PrismaClient, "contentRelease">,
+  db: Executor,
   options: ArtifactRetentionOptions = {}
 ): Promise<ArtifactRetentionResult> {
   const now = options.now ?? new Date();
@@ -77,7 +76,7 @@ export async function pruneUnreferencedArtifacts(
 
   // Read the referenced set first: a file listed by a release published while this runs is
   // protected by the grace period, not by this set.
-  const { hashes, releases } = await referencedArtifactHashes(prisma, options.loadBytes);
+  const { hashes, releases } = await referencedArtifactHashes(db, options.loadBytes);
 
   const names = await listStoreFiles(dir);
   const result: ArtifactRetentionResult = { releases, referenced: hashes.size, deleted: 0, keptReferenced: 0, keptRecent: 0 };

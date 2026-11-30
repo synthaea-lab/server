@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-// Route logic runs against a mocked Prisma client, so these need no database.
-const db = vi.hoisted(() => ({
-  agent: { findUnique: vi.fn() },
-  contentRelease: { findFirst: vi.fn() },
-}));
+// Route logic runs against a mocked Prisma client (agent authentication) and a stood-in release
+// store, so these need no database.
+const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const store = vi.hoisted(() => ({ newestRelease: vi.fn() }));
+vi.mock("@/lib/content/release-store", () => store);
 
 import { GET as getManifest } from "@/app/api/content/manifest/[ring]/route";
 import { GET as getArtifact } from "@/app/api/content/artifact/route";
@@ -30,7 +30,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   process.env.NGINX_PROXY_SECRET = SECRET;
   db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "canary_0" });
-  db.contentRelease.findFirst.mockResolvedValue(null);
+  store.newestRelease.mockResolvedValue(undefined);
 });
 
 describe("agent content routes authentication (issue #30)", () => {
@@ -81,7 +81,7 @@ describe("agent content routes authentication (issue #30)", () => {
   });
 
   it("passes a halted-ring response through both manifest and artifact routes", async () => {
-    db.contentRelease.findFirst.mockResolvedValue({ releaseVersion: 2, status: "halted" });
+    store.newestRelease.mockResolvedValue({ releaseVersion: 2, status: "halted" });
     const headers = { ...MTLS, "X-Proxy-Secret": SECRET };
 
     const manifest = await callManifest(headers);

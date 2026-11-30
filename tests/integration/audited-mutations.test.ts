@@ -20,6 +20,21 @@ vi.mock("@/lib/audit", async (importOriginal) => {
   };
 });
 
+// Race injection: while `hideNewestRelease` is set, the next read of a ring's newest release finds
+// none, as a read made just before a concurrent publish landed would.
+const race = vi.hoisted(() => ({ hideNewestRelease: false }));
+vi.mock("@/lib/content/release-store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/content/release-store")>();
+  return {
+    ...real,
+    newestRelease: (...args: Parameters<typeof real.newestRelease>) => {
+      if (!race.hideNewestRelease) return real.newestRelease(...args);
+      race.hideNewestRelease = false;
+      return Promise.resolve(undefined);
+    },
+  };
+});
+
 // The publish routes check the manifest and artifacts in storage first; that is not what these
 // tests are about, so both checks pass.
 vi.mock("@/lib/content/publish", () => ({
@@ -178,10 +193,8 @@ describe("audited control-plane mutations commit with their audit row or not at 
     // A release numbered 1 lands between the route's read of the highest release and its
     // insert; the route then tries number 1 too.
     await release(a.tenantId, "prod", 1, "active");
-    const { prisma: appPrisma } = await import("@/lib/prisma");
-    const spy = vi.spyOn(appPrisma.contentRelease, "findFirst").mockResolvedValueOnce(null);
+    race.hideNewestRelease = true;
     const res = await publishContent(post("/api/content/release", a, { ring: "prod", ...MANIFEST }));
-    spy.mockRestore();
     expect(res.status).toBe(409);
     expect(await prisma.auditLog.count()).toBe(0);
   });

@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateAgent } from "@/lib/access/agent-auth";
-import { prisma } from "@/lib/prisma";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { commonSetSnapshots } from "@/lib/db/schema";
 import { SnapshotManifest } from "@/lib/content/snapshot-manifest";
 
 /**
@@ -18,10 +20,10 @@ export async function GET(req: NextRequest) {
     if ("response" in authenticated) return authenticated.response;
     const { agent } = authenticated;
 
-    const row = await prisma.commonSetSnapshot.findUnique({
-      where: { tenantId: agent.tenantId },
-      select: { manifest: true },
-    });
+    const [row] = await db
+      .select({ manifest: commonSetSnapshots.manifest })
+      .from(commonSetSnapshots)
+      .where(eq(commonSetSnapshots.tenantId, agent.tenantId));
     if (!row) return NextResponse.json({ error: "No snapshot published" }, { status: 404 });
     // A row that no longer parses is a server fault, not something to hand an agent.
     const manifest = SnapshotManifest.safeParse(row.manifest);

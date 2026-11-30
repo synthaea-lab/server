@@ -3,7 +3,7 @@ import { NextRequest } from "next/server";
 
 // The prune-artifacts and deliver-notifications crons are thin routes over tested `lib/`
 // functions. These tests pin only the route's own part: the cron guard, how the lib result
-// becomes the response, and how a failure maps to a status. Prisma and the lib functions are
+// becomes the response, and how a failure maps to a status. The database and the lib functions are
 // mocked, so no database is needed.
 const lib = vi.hoisted(() => ({
   pruneUnreferencedArtifacts: vi.fn(),
@@ -12,7 +12,7 @@ const lib = vi.hoisted(() => ({
   evaluateHostTransitions: vi.fn(),
   scheduleDecoyReport: vi.fn(),
 }));
-vi.mock("@/lib/prisma", () => ({ prisma: { tag: "prisma" } }));
+vi.mock("@/lib/db", () => ({ db: { tag: "db" } }));
 vi.mock("@/lib/ingest/decoy", () => ({ scheduleDecoyReport: lib.scheduleDecoyReport }));
 vi.mock("@/lib/content/retention", () => ({ pruneUnreferencedArtifacts: lib.pruneUnreferencedArtifacts }));
 vi.mock("@/lib/notify/outbox", () => ({ deliverDue: lib.deliverDue, purge: lib.purge }));
@@ -58,7 +58,7 @@ describe("GET /api/cron/prune-artifacts", () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(result);
-    expect(lib.pruneUnreferencedArtifacts).toHaveBeenCalledWith({ tag: "prisma" });
+    expect(lib.pruneUnreferencedArtifacts).toHaveBeenCalledWith({ tag: "db" });
   });
 
   it("answers 500 when the retention pass throws", async () => {

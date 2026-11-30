@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import type { ContentRelease, Prisma } from "@prisma/client";
-import { prisma } from "@/lib/prisma";
+import { db, type Tx } from "@/lib/db";
+import { contentReleases } from "@/lib/db/schema";
 import { requireTenantAdmin } from "@/lib/access/admin-auth";
 import { z } from "zod";
 import { RingSchema } from "@/lib/content/rings";
@@ -14,6 +14,7 @@ import {
   type CorrectiveReleaseAdvice,
   type RollbackReleases,
 } from "@/lib/content/rollback";
+import { newestRelease, setReleaseStatus, type Release } from "@/lib/content/release-store";
 
 const RollbackSchema = z.object({
   ring: RingSchema,
@@ -24,8 +25,8 @@ const RollbackSchema = z.object({
 type RollbackRequest = z.infer<typeof RollbackSchema> & { tenantId: string; userId: string };
 
 type RolledBack = {
-  rolledBackRelease: ContentRelease;
-  activatedRelease: ContentRelease;
+  rolledBackRelease: Release;
+  activatedRelease: Release;
   advice: CorrectiveReleaseAdvice;
 };
 
@@ -58,7 +59,7 @@ export async function POST(req: NextRequest) {
     // The reads and the writes run in one transaction under the ring's lock: a failure between
     // the two status updates must not leave the ring with no active release, a rollback must not
     // land without its audit row, and two rollbacks of a ring must not act on the same read.
-    const outcome = await prisma.$transaction((tx) =>
+    const outcome = await db.transaction((tx) =>
       rollBackRing(tx, { tenantId: authed.tenantId, userId: authed.userId, ...validation.data })
     );
     if ("error" in outcome) {
@@ -80,7 +81,7 @@ export async function POST(req: NextRequest) {
 }
 
 /** Retires the ring's current release, reactivates the target and audits it, all in `tx`. */
-async function rollBackRing(tx: Prisma.TransactionClient, request: RollbackRequest): Promise<RolledBack | RollbackRefusal> {
+async function rollBackRing(tx: Tx, request: RollbackRequest): Promise<RolledBack | RollbackRefusal> {
   const { tenantId, userId, ring, targetVersion, reason } = request;
   await lockContentRing(tx, tenantId, ring);
 
@@ -92,14 +93,8 @@ async function rollBackRing(tx: Prisma.TransactionClient, request: RollbackReque
     await highestReleaseVersion(tx, tenantId, ring, currentRelease.releaseVersion),
     targetRelease.releaseVersion,
   );
-  const rolledBackRelease = await tx.contentRelease.update({
-    where: { id: currentRelease.id },
-    data: { status: "rolled_back" },
-  });
-  const activatedRelease = await tx.contentRelease.update({
-    where: { id: targetRelease.id },
-    data: { status: "active" },
-  });
+  const rolledBackRelease = await setReleaseStatus(tx, contentReleases, currentRelease.id, "rolled_back");
+  const activatedRelease = await setReleaseStatus(tx, contentReleases, targetRelease.id, "active");
 
   await recordAudit(tx, {
     tenantId,
@@ -121,16 +116,7 @@ async function rollBackRing(tx: Prisma.TransactionClient, request: RollbackReque
  * The highest release number of the ring, rolled back ones included: the corrective release
  * must beat every release of the ring, not only the active one.
  */
-async function highestReleaseVersion(
-  tx: Prisma.TransactionClient,
-  tenantId: string,
-  ring: string,
-  currentVersion: number
-): Promise<number> {
-  const highest = await tx.contentRelease.findFirst({
-    where: { tenantId, ring },
-    orderBy: { releaseVersion: "desc" },
-    select: { releaseVersion: true },
-  });
+async function highestReleaseVersion(tx: Tx, tenantId: string, ring: string, currentVersion: number): Promise<number> {
+  const highest = await newestRelease(tx, contentReleases, { tenantId, ring });
   return highest?.releaseVersion ?? currentVersion;
 }
