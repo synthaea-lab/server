@@ -64,14 +64,14 @@ describe("GET /api/cases", () => {
     expect(limited.cases).toHaveLength(2);
   });
 
-  it("answers an unknown filter value with an empty list", async () => {
+  it("refuses an unknown filter value with 400 (SV-024)", async () => {
     const tenant = await createTestTenant();
     await createTestCase(tenant.id);
 
     const res = await casesReq("?severity=bogus", createTenantHeaders(tenant.id));
 
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ cases: [] });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe("Invalid query parameters");
   });
 
   it("answers a non-numeric limit with the default-sized list, not a 500 (SV-016)", async () => {
@@ -169,7 +169,7 @@ describe("GET /api/rings/[ring]/agents", () => {
     );
   });
 
-  it("splits healthy and silent agents at five minutes, and ignores an unknown status", async () => {
+  it("splits healthy and silent agents at five minutes, and honours limit", async () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "e-healthy", { ring: "prod", lastSeen: new Date(Date.now() - 4 * MINUTE) });
     await createTestAgent(tenant.id, "e-silent", { ring: "prod", lastSeen: new Date(Date.now() - 6 * MINUTE) });
@@ -180,8 +180,17 @@ describe("GET /api/rings/[ring]/agents", () => {
 
     expect(await ids("?status=healthy")).toEqual(["e-healthy"]);
     expect(await ids("?status=silent")).toEqual(["e-silent"]);
-    expect(await ids("?status=bogus")).toEqual(["e-healthy", "e-silent"]);
     expect(await ids("?limit=1")).toEqual(["e-healthy"]);
+  });
+
+  it("refuses an unknown status with 400 (SV-024)", async () => {
+    const tenant = await createTestTenant();
+    await createTestAgent(tenant.id, "e-healthy", { ring: "prod" });
+
+    const res = await ringAgentsReq("prod", "?status=bogus", createTenantHeaders(tenant.id));
+
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe("Invalid query parameters");
   });
 
   it("answers a non-numeric limit with the default-sized list, not a 500 (SV-016)", async () => {

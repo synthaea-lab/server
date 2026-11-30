@@ -5,9 +5,9 @@ import { db } from "@/lib/db";
 import { binaryReleases } from "@/lib/db/schema";
 import { requireTenantAdmin, requireTenantMember } from "@/lib/access/admin-auth";
 import { publishRelease } from "@/lib/content/release-publish";
-import { listReleases } from "@/lib/content/release-store";
+import { listReleases, ReleaseListQuerySchema } from "@/lib/content/release-store";
 import { publishResponse } from "@/lib/http/publish-response";
-import { parseLimit } from "@/lib/http/query";
+import { parseLimit, parseQuery } from "@/lib/http/query";
 import { readJsonBody } from "@/lib/http/json-body";
 
 const CreateReleaseSchema = z.object({
@@ -67,9 +67,10 @@ export async function GET(req: NextRequest) {
     if ("response" in authed) return authed.response;
     const { tenantId } = authed;
     const { searchParams } = new URL(req.url);
+    const parsed = parseQuery(searchParams, ReleaseListQuerySchema);
+    if ("response" in parsed) return parsed.response;
     const releases = await listReleases(db, binaryReleases, tenantId, {
-      ring: searchParams.get("ring"),
-      status: searchParams.get("status"),
+      ...parsed.query,
       limit: parseLimit(searchParams, { fallback: 50, max: 1000 }),
     });
     return NextResponse.json({ releases });

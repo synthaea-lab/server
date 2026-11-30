@@ -464,4 +464,14 @@ describe("GET /api/release (list)", () => {
     expect(res.status).toBe(200);
     expect((await res.json()).releases.map((r: { id: string }) => r.id)).toEqual([mine.id]);
   });
+
+  it("refuses an unknown ring or status with 400 (SV-024)", async () => {
+    const headers = { "x-tenant-id": caller.tenantId, "x-user-id": caller.userId };
+    const badRing = await listReleases(new NextRequest("http://localhost/api/release?ring=canary_9", { headers }));
+    const badStatus = await listReleases(new NextRequest("http://localhost/api/release?status=bogus", { headers }));
+
+    expect(badRing.status).toBe(400);
+    expect((await badRing.json()).error).toBe("Invalid query parameters");
+    expect(badStatus.status).toBe(400);
+  });
 });

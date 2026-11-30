@@ -1,7 +1,8 @@
 import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
+import { z } from "zod";
 import type { Executor, Tx } from "@/lib/db";
 import { binaryReleases, contentReleases } from "@/lib/db/schema";
-import type { ReleaseStatus } from "@/lib/domain";
+import { ReleaseStatusSchema, RingSchema, type ReleaseStatus } from "@/lib/domain";
 
 export type { ReleaseStatus } from "@/lib/domain";
 
@@ -48,7 +49,13 @@ export async function newestRelease(db: Executor, table: ReleaseTable, selection
   return release;
 }
 
-export type ReleaseListing = { ring: string | null; status: string | null; limit: number };
+/** The `ring` and `status` query parameters a release list route accepts; both optional. */
+export const ReleaseListQuerySchema = z.object({
+  ring: RingSchema.optional(),
+  status: ReleaseStatusSchema.optional(),
+});
+
+export type ReleaseListing = z.infer<typeof ReleaseListQuerySchema> & { limit: number };
 
 /** A tenant's releases, by ring and newest first within a ring, optionally of one ring or status. */
 export function listReleases(db: Executor, table: ReleaseTable, tenantId: string, listing: ReleaseListing): Promise<Release[]> {
