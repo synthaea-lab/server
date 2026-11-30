@@ -264,5 +264,6 @@ The development defaults are public. Before the stack leaves a single machine:
 | `403 Agent not enrolled` | No agent record has the certificate's CN as its enrollment ID. Enroll it first. |
 | `401` from the proxy on an agent route | The client sent no certificate, or one the CA did not sign. |
 | The agent refuses the server's certificate | The address it uses is not in the certificate. Regenerate with `DEV_CERT_SANS`. |
+| Sign-in says the server does not accept sign-ins from this address | The console was opened by an address that is not in `AUTH_TRUSTED_ORIGINS` (unset: `http://localhost:3000` and `http://localhost:8443`). Add the origin you open it by, such as `http://10.0.0.5:3000`, and restart. |
 | The console shows `No organization selected` | The session has no active tenant. Make it active as [Create the first account and tenant](#create-the-first-account-and-tenant) describes. |
 | The database is unreachable | Check `docker compose ps postgres` and `docker compose logs postgres`. |

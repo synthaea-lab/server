@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { signInRefusalMessage } from "@/lib/access/sign-in-message";
 import { Button } from "@/components/ui/Button";
 import { Callout } from "@/components/ui/Callout";
 import { Field, INPUT_CLASS } from "@/components/ui/Field";
@@ -25,7 +26,7 @@ export function SignInForm() {
         body: JSON.stringify({ email, password }),
       });
       if (!response.ok) {
-        setError("That email and password do not match an account.");
+        setError(signInRefusalMessage(response.status, await response.json().catch(() => null)));
         return;
       }
       router.push("/console");
