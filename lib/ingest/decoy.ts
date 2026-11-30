@@ -326,15 +326,15 @@ export function installDecoyShutdownFlush(
 
 /**
  * Whether the `decoy_tokens` table exists. Without it a registration answers 500 and an alarm
- * is logged and dropped (the schema ships with `db push`, no tracked migration creates it), so
- * the server says so at start instead of when a decoy is first used. Never throws.
+ * is logged and dropped; a database the migrations were never applied to lacks it, so the server
+ * says so at start instead of when a decoy is first used. Never throws.
  */
 export async function checkDecoyTable(db: Db): Promise<boolean> {
   try {
     if (await decoyTableExists(db)) return true;
     console.error(
       "decoy_tokens table is missing: decoy registration will fail and decoy alarms will be " +
-        "lost. Create the schema (`prisma db push`)."
+        "lost. Apply the schema migrations (`npm run db:migrate`)."
     );
   } catch (error) {
     console.error("Could not check the decoy_tokens table:", error);

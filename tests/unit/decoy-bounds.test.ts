@@ -237,7 +237,7 @@ describe("the decoy_tokens table check", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     store.decoyTableExists.mockResolvedValue(false);
     expect(await checkDecoyTable(database)).toBe(false);
-    expect(String(spy.mock.calls[0][0])).toContain("prisma db push");
+    expect(String(spy.mock.calls[0][0])).toContain("npm run db:migrate");
     spy.mockRestore();
   });
 
