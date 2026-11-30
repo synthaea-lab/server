@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { memberRole } from "@/lib/access/members";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { AuthenticationError, getTenantId, getUserId } from "@/lib/access/tenant";
 
 /**
@@ -60,7 +60,7 @@ export async function requireTenantAdmin(req: NextRequest): Promise<TenantCaller
   const caller = requireTenantMember(req);
   if ("response" in caller) return caller;
 
-  if (!isAdminRole(await memberRole(prisma, caller.tenantId, caller.userId))) {
+  if (!isAdminRole(await memberRole(db, caller.tenantId, caller.userId))) {
     return {
       response: NextResponse.json({ error: "Admin role required" }, { status: 403 }),
     };

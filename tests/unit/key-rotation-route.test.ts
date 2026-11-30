@@ -4,9 +4,9 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { itWithSibling, siblingPath } from "../helpers/siblings";
 
-// Route logic runs against a mocked Prisma client, so these need no database.
-const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+// Route logic runs against a stood-in enrollment store, so these need no database.
+const agentEnrollment = vi.hoisted(() => ({ findEnrolledAgent: vi.fn() }));
+vi.mock("@/lib/ingest/agent-enrollment", () => agentEnrollment);
 
 import { GET } from "@/app/api/release/key-rotation/route";
 import { KeyRotationManifest } from "@/lib/content/key-rotation";
@@ -60,7 +60,7 @@ beforeEach(() => {
   sandbox = join(originalCwd, ".test-sandbox-key-rotation");
   mkdirSync(join(sandbox, "storage", "key-rotations"), { recursive: true });
   process.chdir(sandbox);
-  db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "canary_0" });
+  agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "canary_0" });
 });
 
 afterEach(() => {
@@ -79,7 +79,7 @@ describe("agent authentication", () => {
 
   it("an unenrolled agent is forbidden, and is not told whether a rotation exists", async () => {
     store("canary_0", JSON.stringify(rotation()));
-    db.agent.findUnique.mockResolvedValue(null);
+    agentEnrollment.findEnrolledAgent.mockResolvedValue(null);
     const res = await GET(request());
     expect(res.status).toBe(403);
     expect(await res.text()).not.toContain("retired_release_key");
@@ -117,7 +117,7 @@ describe("GET /api/release/key-rotation", () => {
   it("serves the agent's own ring and no other", async () => {
     store("prod", JSON.stringify(rotation()));
     expect((await GET(request())).status).toBe(404); // the agent is canary_0
-    db.agent.findUnique.mockResolvedValue({ id: "a2", tenantId: "t1", ring: "prod" });
+    agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "a2", tenantId: "t1", ring: "prod" });
     expect((await GET(request())).status).toBe(200);
   });
 
@@ -145,7 +145,7 @@ describe("GET /api/release/key-rotation", () => {
 
   it("never reads outside the ring files: the path comes from the ring enum, not the request", async () => {
     // A ring that is not one of the four (a corrupted agent row) finds nothing rather than a path.
-    db.agent.findUnique.mockResolvedValue({ id: "a3", tenantId: "t1", ring: "../../etc/passwd" });
+    agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "a3", tenantId: "t1", ring: "../../etc/passwd" });
     expect((await GET(request())).status).toBe(404);
   });
 });

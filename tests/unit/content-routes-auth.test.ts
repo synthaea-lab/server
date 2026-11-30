@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-// Route logic runs against a mocked Prisma client (agent authentication) and a stood-in release
+// Route logic runs against a stood-in enrollment store (agent authentication) and release
 // store, so these need no database.
-const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const agentEnrollment = vi.hoisted(() => ({ findEnrolledAgent: vi.fn() }));
+vi.mock("@/lib/ingest/agent-enrollment", () => agentEnrollment);
 const store = vi.hoisted(() => ({ newestRelease: vi.fn() }));
 vi.mock("@/lib/content/release-store", () => store);
 
@@ -29,7 +29,7 @@ const callManifest = (headers: Record<string, string>) =>
 beforeEach(() => {
   vi.clearAllMocks();
   process.env.NGINX_PROXY_SECRET = SECRET;
-  db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "canary_0" });
+  agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "canary_0" });
   store.newestRelease.mockResolvedValue(undefined);
 });
 
@@ -43,7 +43,7 @@ describe("agent content routes authentication (issue #30)", () => {
     ] as const) {
       expect(res.status, name).toBe(403);
     }
-    expect(db.agent.findUnique).not.toHaveBeenCalled();
+    expect(agentEnrollment.findEnrolledAgent).not.toHaveBeenCalled();
   });
 
   it("refuses a wrong proxy secret", async () => {
@@ -59,14 +59,14 @@ describe("agent content routes authentication (issue #30)", () => {
   });
 
   it("refuses an agent that is not enrolled", async () => {
-    db.agent.findUnique.mockResolvedValue(null);
+    agentEnrollment.findEnrolledAgent.mockResolvedValue(null);
     const headers = { ...MTLS, "X-Proxy-Secret": SECRET };
     expect((await callManifest(headers)).status).toBe(403);
     expect((await getArtifact(artifactReq(headers))).status).toBe(403);
   });
 
   it("still enforces the agent's own ring on the manifest", async () => {
-    db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "prod" });
+    agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "prod" });
     const res = await callManifest({ ...MTLS, "X-Proxy-Secret": SECRET });
     expect(res.status).toBe(403);
     expect((await res.json()).error).toBe("Ring mismatch");

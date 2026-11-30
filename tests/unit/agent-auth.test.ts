@@ -1,10 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-const db = vi.hoisted(() => ({
-  agent: { findUnique: vi.fn() },
-}));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+// The agent is looked up through the store function, whose query is tested in tests/integration.
+const agentEnrollment = vi.hoisted(() => ({ findEnrolledAgent: vi.fn() }));
+vi.mock("@/lib/ingest/agent-enrollment", () => agentEnrollment);
 
 import { authenticateAgent } from "@/lib/access/agent-auth";
 
@@ -35,7 +34,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, "error").mockImplementation(() => {});
   process.env.NGINX_PROXY_SECRET = SECRET;
-  db.agent.findUnique.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db", ring: "canary" });
+  agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db", ring: "canary" });
 });
 
 describe("authenticateAgent", () => {
@@ -43,10 +42,7 @@ describe("authenticateAgent", () => {
     const result = await authenticateAgent(request(valid));
 
     expect(result).toEqual({ agent: { id: "agent-db", tenantId: "tenant-db", ring: "canary" } });
-    expect(db.agent.findUnique).toHaveBeenCalledWith({
-      where: { enrollmentId: "agent-1" },
-      select: { id: true, tenantId: true, ring: true },
-    });
+    expect(agentEnrollment.findEnrolledAgent).toHaveBeenCalledWith(expect.anything(), "agent-1");
   });
 
   it.each([
@@ -57,7 +53,7 @@ describe("authenticateAgent", () => {
       status: 403,
       body: { error: "Forbidden - invalid proxy authentication" },
     });
-    expect(db.agent.findUnique).not.toHaveBeenCalled();
+    expect(agentEnrollment.findEnrolledAgent).not.toHaveBeenCalled();
   });
 
   it("refuses every request with 403 when the proxy secret is not configured", async () => {
@@ -75,7 +71,7 @@ describe("authenticateAgent", () => {
       status: 401,
       body: { error: "Unauthorized - mTLS authentication required" },
     });
-    expect(db.agent.findUnique).not.toHaveBeenCalled();
+    expect(agentEnrollment.findEnrolledAgent).not.toHaveBeenCalled();
   });
 
   it("refuses a certificate subject with no CN with 400", async () => {
@@ -83,17 +79,17 @@ describe("authenticateAgent", () => {
       status: 400,
       body: { error: "Invalid certificate subject" },
     });
-    expect(db.agent.findUnique).not.toHaveBeenCalled();
+    expect(agentEnrollment.findEnrolledAgent).not.toHaveBeenCalled();
   });
 
   it("refuses a certificate naming no enrolled agent with 403", async () => {
-    db.agent.findUnique.mockResolvedValue(null);
+    agentEnrollment.findEnrolledAgent.mockResolvedValue(null);
 
     expect(await refusal(valid)).toEqual({ status: 403, body: { error: "Agent not enrolled" } });
   });
 
   it("lets a database failure propagate, for the route to answer it", async () => {
-    db.agent.findUnique.mockRejectedValue(new Error("connection lost"));
+    agentEnrollment.findEnrolledAgent.mockRejectedValue(new Error("connection lost"));
 
     await expect(authenticateAgent(request(valid))).rejects.toThrow("connection lost");
   });

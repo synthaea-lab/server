@@ -4,12 +4,10 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-const db = vi.hoisted(() => ({
-  agent: { findUnique: vi.fn(), update: vi.fn() },
-  agentHealth: { findUnique: vi.fn(), upsert: vi.fn() },
-  $executeRaw: vi.fn(),
-}));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const agentEnrollment = vi.hoisted(() => ({ findEnrolledAgent: vi.fn() }));
+vi.mock("@/lib/ingest/agent-enrollment", () => agentEnrollment);
+const seen = vi.hoisted(() => ({ markAgentSeen: vi.fn() }));
+vi.mock("@/lib/ingest/last-seen", () => seen);
 
 /** The lake's stores and prevalence run on Drizzle: the routes are tested against what they call there. */
 const drizzle = vi.hoisted(() => ({}));
@@ -62,9 +60,8 @@ beforeEach(async () => {
   process.env.CRON_SECRET = "cron-secret";
   delete process.env.LAKE_DIR;
   delete process.env.LAKE_WRITER_MAX_BATCHES;
-  db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "prod" });
-  db.agent.update.mockResolvedValue({});
-  db.$executeRaw.mockResolvedValue(1);
+  agentEnrollment.findEnrolledAgent.mockResolvedValue({ id: "a1", tenantId: "t1", ring: "prod" });
+  seen.markAgentSeen.mockResolvedValue({});
   lake.enqueueLakeBatch.mockResolvedValue(undefined);
 });
 
@@ -110,7 +107,7 @@ describe("POST /api/ingest/events and the lake queue", () => {
 
   it("does not answer 500 for a lastSeen failure after the batch is queued", async () => {
     process.env.LAKE_DIR = lakeDir;
-    db.agent.update.mockRejectedValue(new Error("db down"));
+    seen.markAgentSeen.mockRejectedValue(new Error("db down"));
     vi.spyOn(console, "error").mockImplementation(() => {});
     expect((await postEvents({ events: [exec()] })).status).toBe(200);
     queuedBatch();
@@ -121,7 +118,7 @@ describe("POST /api/ingest/events and the lake queue", () => {
     lake.enqueueLakeBatch.mockRejectedValue(new Error("db down"));
     vi.spyOn(console, "error").mockImplementation(() => {});
     expect((await postEvents({ events: [exec()] })).status).toBe(500);
-    expect(db.agent.update).not.toHaveBeenCalled();
+    expect(seen.markAgentSeen).not.toHaveBeenCalled();
   });
 
   it("hands the queue no event for a batch with no accepted event", async () => {

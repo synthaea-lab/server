@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-// Route logic runs against mocks, so these need no database: the membership check still reads
-// through Prisma, the enrollment through the store functions (their queries and the audit row in
+// Route logic runs against mocks, so these need no database: the membership check and the
+// enrollment go through their store functions (their queries and the audit row in
 // tests/integration/enrollment.test.ts).
-const db = vi.hoisted(() => ({ member: { findFirst: vi.fn() } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const membership = vi.hoisted(() => ({ memberRole: vi.fn() }));
+vi.mock("@/lib/access/members", () => membership);
 vi.mock("@/lib/db", () => ({ db: {} }));
 const store = vi.hoisted(() => ({ findEnrolledAgent: vi.fn(), enrollAgent: vi.fn() }));
 vi.mock("@/lib/ingest/agent-enrollment", () => store);
@@ -22,7 +22,7 @@ function enrollReq(body: unknown = { enrollmentId: "e1", hostname: "h1", version
 
 beforeEach(() => {
   vi.clearAllMocks();
-  db.member.findFirst.mockResolvedValue({ role: "admin" });
+  membership.memberRole.mockResolvedValue("admin");
   store.findEnrolledAgent.mockResolvedValue(null);
   store.enrollAgent.mockResolvedValue({ id: "a-new", ring: "canary_0" });
 });
@@ -67,7 +67,7 @@ describe("POST /api/enrollment", () => {
   });
 
   it("refuses a plain member with 403 before reading the body or touching any agent", async () => {
-    db.member.findFirst.mockResolvedValue({ role: "member" });
+    membership.memberRole.mockResolvedValue("member");
 
     expect((await enroll(enrollReq({ enrollmentId: 42 }))).status).toBe(403);
     expect((await enroll(enrollReq())).status).toBe(403);
@@ -76,7 +76,7 @@ describe("POST /api/enrollment", () => {
   });
 
   it("refuses a caller with no membership row in the tenant with 403", async () => {
-    db.member.findFirst.mockResolvedValue(null);
+    membership.memberRole.mockResolvedValue(null);
 
     expect((await enroll(enrollReq())).status).toBe(403);
     expect(store.findEnrolledAgent).not.toHaveBeenCalled();
@@ -85,9 +85,6 @@ describe("POST /api/enrollment", () => {
   it("looks the membership up by the caller's own tenant and user id", async () => {
     await enroll(enrollReq());
 
-    expect(db.member.findFirst).toHaveBeenCalledWith({
-      where: { organizationId: "t1", userId: "u1" },
-      select: { role: true },
-    });
+    expect(membership.memberRole).toHaveBeenCalledWith(expect.anything(), "t1", "u1");
   });
 });

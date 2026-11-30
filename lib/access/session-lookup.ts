@@ -1,10 +1,11 @@
 /**
  * The session behind a request's cookie, for `middleware.ts` (#810).
  *
- * The middleware runs in Next's Edge runtime, where Prisma, and so better-auth's database
- * adapter, cannot run (`PrismaClient is not configured to run in Edge Runtime`). It therefore
- * asks the Node route `/api/auth/get-session` over the loopback and reads the answer, instead of
- * importing `@/lib/auth`. Keep this module free of `@/lib/auth` and `@/lib/prisma`.
+ * The middleware runs in Next's Edge runtime, where the database client (`pg` needs Node's
+ * sockets), and so better-auth's database adapter, cannot run; Prisma's client refused it the
+ * same way (`PrismaClient is not configured to run in Edge Runtime`). It therefore asks the Node
+ * route `/api/auth/get-session` over the loopback and reads the answer, instead of importing
+ * `@/lib/auth`. Keep this module free of `@/lib/auth` and `@/lib/db`.
  *
  * Fails closed: a missing cookie, a refusal, a network error, a timeout or an answer of an
  * unexpected shape is "no session", which the middleware turns into a redirect to `/login`.

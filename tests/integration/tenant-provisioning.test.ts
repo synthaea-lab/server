@@ -1,5 +1,6 @@
 import { randomUUID } from "crypto";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { db } from "@/lib/db";
 import { provisionTenant } from "@/lib/access/tenant-provisioning";
 import { cleanDatabase, createTestTenant, prisma } from "../helpers/db";
 
@@ -17,7 +18,7 @@ describe("tenant provisioning (real database)", () => {
   });
 
   it("creates a tenant and an organization sharing one id", async () => {
-    const tenant = await provisionTenant(prisma, "Acme");
+    const tenant = await provisionTenant(db, "Acme");
 
     const org = await prisma.organization.findUnique({ where: { id: tenant.id } });
     expect(org).not.toBeNull();
@@ -29,7 +30,7 @@ describe("tenant provisioning (real database)", () => {
       data: { id: randomUUID(), email: "owner@example.com", name: "Owner", emailVerified: true },
     });
 
-    const tenant = await provisionTenant(prisma, "Acme", { userId: user.id });
+    const tenant = await provisionTenant(db, "Acme", { userId: user.id });
 
     const member = await prisma.member.findFirst({ where: { organizationId: tenant.id } });
     expect(member?.userId).toBe(user.id);
@@ -37,15 +38,15 @@ describe("tenant provisioning (real database)", () => {
   });
 
   it("creates no member when no owner is given", async () => {
-    const tenant = await provisionTenant(prisma, "Acme");
+    const tenant = await provisionTenant(db, "Acme");
 
     const members = await prisma.member.findMany({ where: { organizationId: tenant.id } });
     expect(members).toHaveLength(0);
   });
 
   it("gives two tenants of the same name distinct organization slugs", async () => {
-    const first = await provisionTenant(prisma, "Acme");
-    const second = await provisionTenant(prisma, "Acme");
+    const first = await provisionTenant(db, "Acme");
+    const second = await provisionTenant(db, "Acme");
 
     const [firstOrg, secondOrg] = await Promise.all([
       prisma.organization.findUniqueOrThrow({ where: { id: first.id } }),
@@ -67,7 +68,7 @@ describe("tenant provisioning (real database)", () => {
     // Organization behind with no member able to make it their active session —
     // exactly the orphaned state #821 exists to stop happening by hand.
     await expect(
-      provisionTenant(prisma, "Acme", { userId: randomUUID() })
+      provisionTenant(db, "Acme", { userId: randomUUID() })
     ).rejects.toThrow();
 
     expect(await prisma.tenant.count()).toBe(0);

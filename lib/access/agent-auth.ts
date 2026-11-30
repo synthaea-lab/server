@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { findEnrolledAgent, type EnrolledAgent } from "@/lib/ingest/agent-enrollment";
 import { extractEnrollmentId, verifyProxyAuth } from "@/lib/access/tenant";
 
-export type AuthenticatedAgent = { id: string; tenantId: string; ring: string };
+/** The agent an authenticated request came from: the one its certificate names. */
+export type AuthenticatedAgent = EnrolledAgent;
 
 /**
  * Authenticates an agent request the way `/api/ingest/*` does: the request must
@@ -45,10 +47,7 @@ export async function authenticateAgent(
     };
   }
 
-  const agent = await prisma.agent.findUnique({
-    where: { enrollmentId },
-    select: { id: true, tenantId: true, ring: true },
-  });
+  const agent = await findEnrolledAgent(db, enrollmentId);
   if (!agent) {
     return { response: NextResponse.json({ error: "Agent not enrolled" }, { status: 403 }) };
   }

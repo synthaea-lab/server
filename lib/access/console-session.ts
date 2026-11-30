@@ -1,9 +1,11 @@
+import { eq } from "drizzle-orm";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { auth } from "@/lib/auth";
 import { isAdminRole } from "@/lib/access/admin-auth";
 import { memberRole } from "@/lib/access/members";
-import { prisma } from "@/lib/prisma";
+import { db, type Executor } from "@/lib/db";
+import { authOrganization } from "@/lib/db/schema";
 
 /** The tenant and user a console page renders for, from the session. */
 export type ConsoleTenant = { tenantId: string; userId: string };
@@ -36,7 +38,7 @@ export async function requireConsoleTenant(
 
   const tenant: ConsoleTenant = { tenantId, userId: session.user.id };
   if (!options.withRole) return tenant;
-  return { ...tenant, isAdmin: isAdminRole(await memberRole(prisma, tenantId, tenant.userId)) };
+  return { ...tenant, isAdmin: isAdminRole(await memberRole(db, tenantId, tenant.userId)) };
 }
 
 /** Who is signed in and into which organization, as the console's navigation shows it. */
@@ -50,8 +52,15 @@ export async function loadConsoleIdentity(): Promise<ConsoleIdentity | null> {
   const session = await auth.api.getSession({ headers: await headers() });
   if (!session) return null;
   const organizationId = session.session.activeOrganizationId;
-  const organization = organizationId
-    ? await prisma.organization.findUnique({ where: { id: organizationId }, select: { name: true } })
-    : null;
-  return { name: session.user.name, email: session.user.email, organization: organization?.name ?? null };
+  const organization = organizationId ? await organizationName(db, organizationId) : null;
+  return { name: session.user.name, email: session.user.email, organization };
+}
+
+/** The name of the organization `id`, or null when there is none by that id. */
+async function organizationName(db: Executor, id: string): Promise<string | null> {
+  const [organization] = await db
+    .select({ name: authOrganization.name })
+    .from(authOrganization)
+    .where(eq(authOrganization.id, id));
+  return organization?.name ?? null;
 }

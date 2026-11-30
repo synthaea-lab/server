@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// The session guard of the console pages, with the session, the request headers and Prisma mocked.
+// The session guard of the console pages, with the session, the request headers and the membership
+// lookup mocked.
 const getSession = vi.hoisted(() => vi.fn());
-const db = vi.hoisted(() => ({ member: { findFirst: vi.fn() } }));
 vi.mock("@/lib/auth", () => ({ auth: { api: { getSession } } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const membership = vi.hoisted(() => ({ memberRole: vi.fn() }));
+vi.mock("@/lib/access/members", () => membership);
 vi.mock("next/headers", () => ({ headers: async () => new Headers({ cookie: "session=s1" }) }));
 vi.mock("next/navigation", () => ({
   redirect: (to: string) => {
@@ -40,23 +41,20 @@ describe("requireConsoleTenant", () => {
     getSession.mockResolvedValue(signedIn(null));
     expect(await requireConsoleTenant()).toEqual({ noOrganization: true });
     expect(await requireConsoleTenant({ withRole: true })).toEqual({ noOrganization: true });
-    expect(db.member.findFirst).not.toHaveBeenCalled();
+    expect(membership.memberRole).not.toHaveBeenCalled();
   });
 
   it("answers the session's tenant and user, without a member lookup when no role is asked for", async () => {
     getSession.mockResolvedValue(signedIn("t1"));
     expect(await requireConsoleTenant()).toEqual({ tenantId: "t1", userId: "u1" });
-    expect(db.member.findFirst).not.toHaveBeenCalled();
+    expect(membership.memberRole).not.toHaveBeenCalled();
   });
 
   it("looks the role up by the session's own tenant and user", async () => {
     getSession.mockResolvedValue(signedIn("t1"));
-    db.member.findFirst.mockResolvedValue({ role: "member" });
+    membership.memberRole.mockResolvedValue("member");
     await requireConsoleTenant({ withRole: true });
-    expect(db.member.findFirst).toHaveBeenCalledWith({
-      where: { organizationId: "t1", userId: "u1" },
-      select: { role: true },
-    });
+    expect(membership.memberRole).toHaveBeenCalledWith(expect.anything(), "t1", "u1");
   });
 
   it.each([
@@ -66,13 +64,13 @@ describe("requireConsoleTenant", () => {
     ["member", false],
   ])("says a member with role %j is admin: %s", async (role, isAdmin) => {
     getSession.mockResolvedValue(signedIn("t1"));
-    db.member.findFirst.mockResolvedValue({ role });
+    membership.memberRole.mockResolvedValue(role);
     expect(await requireConsoleTenant({ withRole: true })).toEqual({ tenantId: "t1", userId: "u1", isAdmin });
   });
 
   it("says a user with no membership row is not admin", async () => {
     getSession.mockResolvedValue(signedIn("t1"));
-    db.member.findFirst.mockResolvedValue(null);
+    membership.memberRole.mockResolvedValue(null);
     expect(await requireConsoleTenant({ withRole: true })).toEqual({ tenantId: "t1", userId: "u1", isAdmin: false });
   });
 });
