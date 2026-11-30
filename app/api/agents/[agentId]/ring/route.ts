@@ -5,6 +5,7 @@ import { z } from "zod";
 import { RingSchema } from "@/lib/content/rings";
 import { assignAgentRing } from "@/lib/fleet/ring-assignment";
 import { invalidRequest } from "@/lib/http/handler";
+import { readJsonBody } from "@/lib/http/json-body";
 
 const RingAssignmentSchema = z.object({
   ring: RingSchema,
@@ -27,7 +28,9 @@ export async function POST(
     if ("response" in authed) return authed.response;
     const { tenantId, userId } = authed;
 
-    const validation = RingAssignmentSchema.safeParse(await req.json());
+    const read = await readJsonBody(req);
+    if ("response" in read) return read.response;
+    const validation = RingAssignmentSchema.safeParse(read.body);
     if (!validation.success) return invalidRequest(validation.error);
 
     const assigned = await assignAgentRing(prisma, {

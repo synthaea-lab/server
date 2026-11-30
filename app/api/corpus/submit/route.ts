@@ -4,6 +4,7 @@ import { extractEnrollmentId } from "@/lib/access/tenant";
 import { submitSamples, type SubmitSamplesResult } from "@/lib/ingest/corpus";
 import { invalidRequest } from "@/lib/http/handler";
 import { z } from "zod";
+import { readJsonBody } from "@/lib/http/json-body";
 
 const CorpusSampleSchema = z.object({
   timestamp: z.string().datetime(),
@@ -29,7 +30,9 @@ export async function POST(req: NextRequest) {
     const agent = await enrolledAgent(req);
     if (agent instanceof NextResponse) return agent;
 
-    const validation = CorpusSubmissionSchema.safeParse(await req.json());
+    const read = await readJsonBody(req);
+    if ("response" in read) return read.response;
+    const validation = CorpusSubmissionSchema.safeParse(read.body);
     if (!validation.success) return invalidRequest(validation.error);
     const { corpusVersion, samples } = validation.data;
 

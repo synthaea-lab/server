@@ -6,6 +6,7 @@ import { RingSchema } from "@/lib/content/rings";
 import { publishRelease } from "@/lib/content/release-publish";
 import { publishResponse } from "@/lib/http/publish-response";
 import { parseLimit } from "@/lib/http/query";
+import { readJsonBody } from "@/lib/http/json-body";
 
 const CreateReleaseSchema = z.object({
   ring: RingSchema,
@@ -38,9 +39,9 @@ export async function POST(req: NextRequest) {
     if ("response" in authed) return authed.response;
     const { tenantId, userId } = authed;
 
-    // Parse request body
-    const body = await req.json();
-    const validation = CreateReleaseSchema.safeParse(body);
+    const read = await readJsonBody(req);
+    if ("response" in read) return read.response;
+    const validation = CreateReleaseSchema.safeParse(read.body);
 
     if (!validation.success) {
       return NextResponse.json(

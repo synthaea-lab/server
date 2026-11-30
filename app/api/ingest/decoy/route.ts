@@ -3,6 +3,7 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { authenticateAgent } from "@/lib/access/agent-auth";
 import { DecoyLimitError, DecoyRegistration, registerDecoyTokens } from "@/lib/ingest/decoy";
+import { readJsonBody } from "@/lib/http/json-body";
 
 /**
  * An agent registers the SHA-256 of the decoy credentials it planted (issue #81). Same
@@ -15,7 +16,9 @@ export async function POST(req: NextRequest) {
     if ("response" in auth) return auth.response;
     const { agent } = auth;
 
-    const body = DecoyRegistration.parse(await req.json());
+    const read = await readJsonBody(req);
+    if ("response" in read) return read.response;
+    const body = DecoyRegistration.parse(read.body);
     const result = await registerDecoyTokens(prisma, agent, body.tokens);
 
     await prisma.agent.update({ where: { id: agent.id }, data: { lastSeen: new Date() } });

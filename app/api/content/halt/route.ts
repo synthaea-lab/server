@@ -5,6 +5,8 @@ import { z } from "zod";
 import { RingSchema } from "@/lib/content/rings";
 import { recordAudit } from "@/lib/audit";
 import { lockContentRing } from "@/lib/content/rollback";
+import { invalidRequest } from "@/lib/http/handler";
+import { readJsonBody } from "@/lib/http/json-body";
 
 const HaltSchema = z.object({
   ring: RingSchema,
@@ -28,16 +30,10 @@ export async function POST(req: NextRequest) {
     if ("response" in authed) return authed.response;
     const { tenantId, userId } = authed;
 
-    // Parse request body
-    const body = await req.json();
-    const validation = HaltSchema.safeParse(body);
-
-    if (!validation.success) {
-      return NextResponse.json(
-        { error: "Invalid request", details: validation.error.errors },
-        { status: 400 }
-      );
-    }
+    const read = await readJsonBody(req);
+    if ("response" in read) return read.response;
+    const validation = HaltSchema.safeParse(read.body);
+    if (!validation.success) return invalidRequest(validation.error);
 
     const { ring, reason } = validation.data;
 

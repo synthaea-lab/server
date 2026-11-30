@@ -58,8 +58,9 @@ Two ways to run the application:
   a clock; keep Prisma calls in the route or a thin store module. Most of the unit suite depends on
   this split.
 - **Errors.** Wrap handlers in [`route`](../lib/http/handler.ts) and throw `HttpError`
-  subclasses (`BadRequest`, `NotFound`) for expected refusals; validate bodies with zod. Never put
-  a driver message or stack in a response.
+  subclasses (`BadRequest`, `NotFound`) for expected refusals; validate bodies with zod. Read a
+  JSON body with [`readJsonBody`](../lib/http/json-body.ts), so one that does not parse is a `400`,
+  not a `500`. Never put a driver message or stack in a response.
 - **Audit in the same transaction.** An administrative change writes its row with
   [`recordAudit`](../lib/audit.ts), passed the transaction the change runs in, and adds its action
   to `AuditAction`.

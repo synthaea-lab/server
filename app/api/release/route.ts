@@ -6,6 +6,7 @@ import { requireTenantAdmin, requireTenantMember } from "@/lib/access/admin-auth
 import { publishRelease } from "@/lib/content/release-publish";
 import { publishResponse } from "@/lib/http/publish-response";
 import { parseLimit } from "@/lib/http/query";
+import { readJsonBody } from "@/lib/http/json-body";
 
 const CreateReleaseSchema = z.object({
   ring: RingSchema,
@@ -35,7 +36,9 @@ export async function POST(req: NextRequest) {
     if ("response" in authed) return authed.response;
     const { tenantId, userId } = authed;
 
-    const validation = CreateReleaseSchema.safeParse(await req.json());
+    const read = await readJsonBody(req);
+    if ("response" in read) return read.response;
+    const validation = CreateReleaseSchema.safeParse(read.body);
     if (!validation.success) {
       return NextResponse.json(
         { error: "Invalid request", details: validation.error.errors },

@@ -6,6 +6,7 @@ import { z } from "zod";
 import { RingSchema } from "@/lib/content/rings";
 import { recordAudit } from "@/lib/audit";
 import { invalidRequest } from "@/lib/http/handler";
+import { readJsonBody } from "@/lib/http/json-body";
 import {
   correctiveReleaseAdvice,
   findRollbackReleases,
@@ -49,7 +50,9 @@ export async function POST(req: NextRequest) {
   try {
     const authed = await requireTenantAdmin(req);
     if ("response" in authed) return authed.response;
-    const validation = RollbackSchema.safeParse(await req.json());
+    const read = await readJsonBody(req);
+    if ("response" in read) return read.response;
+    const validation = RollbackSchema.safeParse(read.body);
     if (!validation.success) return invalidRequest(validation.error);
 
     // The reads and the writes run in one transaction under the ring's lock: a failure between
