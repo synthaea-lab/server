@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantAdmin } from "@/lib/access/admin-auth";
 import { z } from "zod";
 import { readJsonBody } from "@/lib/http/json-body";
-import { recordAudit } from "@/lib/audit";
+import { enrollAgent, findEnrolledAgent } from "@/lib/ingest/agent-enrollment";
 
 const EnrollmentSchema = z.object({
   enrollmentId: z.string(),
@@ -39,7 +39,7 @@ export async function POST(req: NextRequest) {
     // `enrollmentId` is unique across tenants, so look it up globally, but only ever describe
     // an agent of the caller's own tenant: anything else would disclose another tenant's
     // agent id and ring to whoever guessed its enrollment id.
-    const existing = await prisma.agent.findUnique({ where: { enrollmentId } });
+    const existing = await findEnrolledAgent(db, enrollmentId);
 
     if (existing && existing.tenantId !== tenantId) {
       return NextResponse.json(
@@ -56,20 +56,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // The agent and its audit row commit together: an enrollment never lands without its entry.
-    const agent = await prisma.$transaction(async (tx) => {
-      const created = await tx.agent.create({
-        data: { tenantId, enrollmentId, hostname, version, lastSeen: new Date() },
-      });
-      await recordAudit(tx, {
-        tenantId,
-        userId,
-        action: "enrollment.create",
-        resource: `agents/${created.id}`,
-        details: { enrollmentId, hostname, version },
-      });
-      return created;
-    });
+    const agent = await enrollAgent(db, { tenantId, userId, enrollmentId, hostname, version });
 
     return NextResponse.json({
       status: "enrolled",

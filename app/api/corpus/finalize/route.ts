@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantAdmin } from "@/lib/access/admin-auth";
 import { z } from "zod";
 import { finalizeCorpus, type FinalizeCorpusOutcome } from "@/lib/ingest/corpus";
@@ -30,7 +30,7 @@ export async function POST(req: NextRequest) {
     if (!validation.success) return invalidRequest(validation.error);
     const { version: versionNumber } = validation.data;
 
-    return finalizeResponse(versionNumber, await finalizeCorpus(prisma, { tenantId, userId, versionNumber }));
+    return finalizeResponse(versionNumber, await finalizeCorpus(db, { tenantId, userId, versionNumber }));
   } catch (error) {
     console.error("Corpus finalize error:", error);
     return NextResponse.json(

@@ -10,6 +10,11 @@ const db = vi.hoisted(() => ({
   member: { findFirst: vi.fn() },
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
+/** The corpus submit route reads its agent through Drizzle. */
+vi.mock("@/lib/db", () => ({ db: {} }));
+vi.mock("@/lib/ingest/agent-enrollment", () => ({
+  findEnrolledAgent: vi.fn(async () => ({ id: "agent-db", tenantId: "t1", ring: "prod" })),
+}));
 
 import { POST as assignRing } from "@/app/api/agents/[agentId]/ring/route";
 import { POST as rollBackContent } from "@/app/api/content/rollback/route";

@@ -1,7 +1,10 @@
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { and, asc, eq, isNull, lt, or, sql, type SQL } from "drizzle-orm";
 import fs from "fs/promises";
 import path from "path";
 import { recordAudit } from "@/lib/audit";
+import type { Db, Executor, Tx } from "@/lib/db";
+import { isForeignKeyViolation } from "@/lib/db/errors";
+import { corpusSamples, corpusVersions } from "@/lib/db/schema";
 import { corpusExportDir } from "@/lib/content/storage-paths";
 import { exportCorpus } from "@/lib/ingest/corpus-export";
 
@@ -21,7 +24,7 @@ export const FINALIZE_STALE_AFTER_MS = 30 * 60 * 1000;
 export interface CorpusSampleInput {
   timestamp: string;
   eventType: string;
-  event: Prisma.InputJsonObject;
+  event: Record<string, unknown>;
 }
 
 export type SubmitSamplesResult =
@@ -37,8 +40,8 @@ class VersionNotCollectingError extends Error {}
  * submit. Everything runs in one transaction, which closes three races the handler had
  * (SV-019):
  *
- * - `createMany(..., skipDuplicates)` is `INSERT ... ON CONFLICT DO NOTHING`: concurrent first
- *   submits of a version all end on the same row instead of the losers failing with P2002;
+ * - the version is created with `INSERT ... ON CONFLICT DO NOTHING`: concurrent first submits of
+ *   a version all end on the same row instead of the losers failing on the unique key;
  * - the samples are inserted first, and the version row is locked last, by the guarded
  *   `UPDATE ... WHERE status = 'collecting'` that bumps `sampleCount`. The lock lasts only
  *   until commit, not across the whole insert, so submits do not queue on the row while a
@@ -49,65 +52,74 @@ class VersionNotCollectingError extends Error {}
  * `totalSamples` is the stored count after this batch.
  */
 export async function submitSamples(
-  db: PrismaClient,
+  db: Db,
   agent: { id: string; tenantId: string },
   submission: { corpusVersion: number; samples: CorpusSampleInput[] }
 ): Promise<SubmitSamplesResult> {
-  const { corpusVersion, samples } = submission;
-  const key = { tenantId_version: { tenantId: agent.tenantId, version: corpusVersion } };
   try {
-    return await db.$transaction(async (tx) => {
-      await tx.corpusVersion.createMany({
-        data: [
-          {
-            tenantId: agent.tenantId,
-            version: corpusVersion,
-            sampleCount: 0,
-            status: "collecting" satisfies CorpusVersionStatus,
-            collectionStart: new Date(),
-          },
-        ],
-        skipDuplicates: true,
-      });
-
-      const version = await tx.corpusVersion.findUnique({
-        where: key,
-        select: { id: true, status: true },
-      });
-      if (!version) return { outcome: "versionGone" as const };
-      if (version.status !== "collecting") {
-        return { outcome: "notCollecting" as const, status: version.status };
-      }
-
-      await tx.corpusSample.createMany({
-        data: samples.map((sample) => ({
-          tenantId: agent.tenantId,
-          corpusVersionId: version.id,
-          agentId: agent.id,
-          timestamp: new Date(sample.timestamp),
-          eventType: sample.eventType,
-          event: sample.event,
-        })),
-      });
-      const updated = await tx.$queryRaw<{ sample_count: number }[]>`
-        UPDATE corpus_versions SET sample_count = sample_count + ${samples.length}
-        WHERE id = ${version.id} AND status = 'collecting'
-        RETURNING sample_count`;
-      // Returning here would commit the samples: throw to roll them back.
-      if (updated.length === 0) throw new VersionNotCollectingError();
-      return { outcome: "accepted" as const, totalSamples: updated[0].sample_count };
-    });
+    return await db.transaction((tx) => addSamples(tx, agent, submission));
   } catch (error) {
-    if (error instanceof VersionNotCollectingError) {
-      const current = await db.corpusVersion.findUnique({ where: key, select: { status: true } });
-      return current
-        ? { outcome: "notCollecting", status: current.status }
-        : { outcome: "versionGone" };
-    }
+    if (error instanceof VersionNotCollectingError) return refusedSubmission(db, agent.tenantId, submission.corpusVersion);
     // The version (or its tenant) was deleted between the check and the insert.
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2003") return { outcome: "versionGone" };
+    if (isForeignKeyViolation(error)) return { outcome: "versionGone" };
     throw error;
   }
+}
+
+/** The body of `submitSamples`' transaction. Throws `VersionNotCollectingError` to roll it back. */
+async function addSamples(
+  tx: Tx,
+  agent: { id: string; tenantId: string },
+  { corpusVersion, samples }: { corpusVersion: number; samples: CorpusSampleInput[] }
+): Promise<SubmitSamplesResult> {
+  await tx
+    .insert(corpusVersions)
+    .values({
+      tenantId: agent.tenantId,
+      version: corpusVersion,
+      sampleCount: 0,
+      status: "collecting" satisfies CorpusVersionStatus,
+      collectionStart: new Date(),
+    })
+    .onConflictDoNothing();
+
+  const version = await findVersion(tx, agent.tenantId, corpusVersion);
+  if (!version) return { outcome: "versionGone" };
+  if (version.status !== "collecting") return { outcome: "notCollecting", status: version.status };
+
+  await tx.insert(corpusSamples).values(
+    samples.map((sample) => ({
+      tenantId: agent.tenantId,
+      corpusVersionId: version.id,
+      agentId: agent.id,
+      timestamp: new Date(sample.timestamp),
+      eventType: sample.eventType,
+      event: sample.event,
+    }))
+  );
+  const [counted] = await tx
+    .update(corpusVersions)
+    .set({ sampleCount: sql<number>`${corpusVersions.sampleCount} + ${samples.length}` })
+    .where(and(eq(corpusVersions.id, version.id), eq(corpusVersions.status, "collecting" satisfies CorpusVersionStatus)))
+    .returning({ sampleCount: corpusVersions.sampleCount });
+  // Returning here would commit the samples: throw to roll them back.
+  if (!counted) throw new VersionNotCollectingError();
+  return { outcome: "accepted", totalSamples: counted.sampleCount };
+}
+
+/** Why a submit that found its version claimed mid-transaction was refused. */
+async function refusedSubmission(db: Executor, tenantId: string, versionNumber: number): Promise<SubmitSamplesResult> {
+  const current = await findVersion(db, tenantId, versionNumber);
+  return current ? { outcome: "notCollecting", status: current.status } : { outcome: "versionGone" };
+}
+
+/** A tenant's version by its number. */
+async function findVersion(db: Executor, tenantId: string, versionNumber: number): Promise<{ id: string; status: string } | undefined> {
+  const [version] = await db
+    .select({ id: corpusVersions.id, status: corpusVersions.status })
+    .from(corpusVersions)
+    .where(and(eq(corpusVersions.tenantId, tenantId), eq(corpusVersions.version, versionNumber)));
+  return version;
 }
 
 export type ClaimForFinalizeResult =
@@ -126,43 +138,53 @@ class FinalizeClaimLostError extends Error {}
  * died mid-export.
  */
 export async function claimForFinalize(
-  db: PrismaClient,
+  db: Executor,
   tenantId: string,
   versionNumber: number,
   now: Date = new Date()
 ): Promise<ClaimForFinalizeResult> {
-  const where = { tenantId_version: { tenantId, version: versionNumber } };
-  const version = await db.corpusVersion.findUnique({ where, select: { id: true, status: true } });
+  const version = await findVersion(db, tenantId, versionNumber);
   if (!version) return { outcome: "notFound" };
 
-  const staleBefore = new Date(now.getTime() - FINALIZE_STALE_AFTER_MS);
-  const claimed = await db.corpusVersion.updateMany({
-    where: {
-      id: version.id,
-      OR: [
-        { status: "collecting" },
-        { status: "finalizing", finalizingSince: { lt: staleBefore } },
-        // No stamp: claimed before the column existed, so no live finalize can own it.
-        { status: "finalizing", finalizingSince: null },
-      ],
-    },
-    data: { status: "finalizing", finalizingSince: now },
-  });
-  if (claimed.count === 1) return { outcome: "claimed", versionId: version.id, claimedAt: now };
+  const claimed = await db
+    .update(corpusVersions)
+    .set({ status: "finalizing", finalizingSince: now })
+    .where(and(eq(corpusVersions.id, version.id), isClaimable(new Date(now.getTime() - FINALIZE_STALE_AFTER_MS))));
+  if (claimed.rowCount === 1) return { outcome: "claimed", versionId: version.id, claimedAt: now };
 
-  const current = await db.corpusVersion.findUnique({ where: { id: version.id }, select: { status: true } });
+  const [current] = await db.select({ status: corpusVersions.status }).from(corpusVersions).where(eq(corpusVersions.id, version.id));
   return current ? { outcome: "notCollecting", status: current.status } : { outcome: "notFound" };
+}
+
+/** A version a finalize may claim: still collecting, or claimed by a finalize taken to be dead. */
+function isClaimable(staleBefore: Date): SQL | undefined {
+  const finalizing = eq(corpusVersions.status, "finalizing" satisfies CorpusVersionStatus);
+  return or(
+    eq(corpusVersions.status, "collecting" satisfies CorpusVersionStatus),
+    and(finalizing, lt(corpusVersions.finalizingSince, staleBefore)),
+    // No stamp: claimed before the column existed, so no live finalize can own it.
+    and(finalizing, isNull(corpusVersions.finalizingSince))
+  );
+}
+
+/** The claim `claimedAt` on a version, still held: `finalizing` with this claim's own stamp. */
+function isHeldClaim(versionId: string, claimedAt: Date): SQL | undefined {
+  return and(
+    eq(corpusVersions.id, versionId),
+    eq(corpusVersions.status, "finalizing" satisfies CorpusVersionStatus),
+    eq(corpusVersions.finalizingSince, claimedAt)
+  );
 }
 
 /**
  * Puts a version whose export failed back to `collecting`. Guarded on this claim's own
  * `finalizingSince`: it never reopens a finalized version, nor a claim another finalize took over.
  */
-export async function reopenAfterFailedFinalize(db: PrismaClient, versionId: string, claimedAt: Date) {
-  await db.corpusVersion.updateMany({
-    where: { id: versionId, status: "finalizing", finalizingSince: claimedAt },
-    data: { status: "collecting", finalizingSince: null },
-  });
+export async function reopenAfterFailedFinalize(db: Executor, versionId: string, claimedAt: Date): Promise<void> {
+  await db
+    .update(corpusVersions)
+    .set({ status: "collecting", finalizingSince: null })
+    .where(isHeldClaim(versionId, claimedAt));
 }
 
 export interface ExportedCorpusVersion {
@@ -186,7 +208,7 @@ type HeldClaim = FinalizeRequest & { versionId: string; claimedAt: Date };
  * mid-export. On any other failure the version is reopened, so submits and a retry work again,
  * and the error is rethrown.
  */
-export async function finalizeCorpus(db: PrismaClient, request: FinalizeRequest): Promise<FinalizeCorpusOutcome> {
+export async function finalizeCorpus(db: Db, request: FinalizeRequest): Promise<FinalizeCorpusOutcome> {
   // Claimed before the export (see `claimForFinalize`): the export then reads every sample that
   // `sampleCount` counts. A claim left by a process that died is taken over.
   const claim = await claimForFinalize(db, request.tenantId, request.versionNumber);
@@ -206,15 +228,20 @@ export async function finalizeCorpus(db: PrismaClient, request: FinalizeRequest)
  * `finalized`. The caller holds the claim, so no sample is added meanwhile. Throws
  * `FinalizeClaimLostError` if the claim was taken over, before it writes the `finalized` state.
  */
-async function exportCorpusVersion(db: PrismaClient, claim: HeldClaim): Promise<ExportedCorpusVersion> {
-  const samples = await db.corpusSample.findMany({
-    where: { corpusVersionId: claim.versionId },
-    orderBy: { timestamp: "asc" },
-    select: { timestamp: true, eventType: true, event: true, agentId: true },
-  });
+async function exportCorpusVersion(db: Db, claim: HeldClaim): Promise<ExportedCorpusVersion> {
+  const samples = await db
+    .select({
+      timestamp: corpusSamples.timestamp,
+      eventType: corpusSamples.eventType,
+      event: corpusSamples.event,
+      agentId: corpusSamples.agentId,
+    })
+    .from(corpusSamples)
+    .where(eq(corpusSamples.corpusVersionId, claim.versionId))
+    .orderBy(asc(corpusSamples.timestamp));
   const exported = exportCorpus(samples);
   const exportUrl = await writeCorpusExport(claim.tenantId, claim.versionNumber, exported.bytes);
-  return db.$transaction((tx) => markFinalized(tx, claim, { exportUrl, exportSha256: exported.sha256 }));
+  return db.transaction((tx) => markFinalized(tx, claim, { exportUrl, exportSha256: exported.sha256 }));
 }
 
 /** Writes a version's export file and answers the URL it is served at. */
@@ -232,21 +259,18 @@ async function writeCorpusExport(tenantId: string, versionNumber: number, bytes:
  * caller to reopen.
  */
 async function markFinalized(
-  tx: Prisma.TransactionClient,
+  tx: Tx,
   claim: HeldClaim,
   file: { exportUrl: string; exportSha256: string }
 ): Promise<ExportedCorpusVersion> {
-  const finalized = await tx.corpusVersion.updateMany({
-    where: { id: claim.versionId, status: "finalizing", finalizingSince: claim.claimedAt },
-    data: { status: "finalized", collectionEnd: new Date(), ...file, finalizingSince: null },
-  });
-  if (finalized.count === 0) throw new FinalizeClaimLostError();
+  const [finalized] = await tx
+    .update(corpusVersions)
+    .set({ status: "finalized", collectionEnd: new Date(), ...file, finalizingSince: null })
+    .where(isHeldClaim(claim.versionId, claim.claimedAt))
+    .returning({ sampleCount: corpusVersions.sampleCount });
+  if (!finalized) throw new FinalizeClaimLostError();
 
-  const stored = await tx.corpusVersion.findUniqueOrThrow({
-    where: { id: claim.versionId },
-    select: { sampleCount: true },
-  });
-  const exported = { sampleCount: stored.sampleCount, ...file };
+  const exported = { sampleCount: finalized.sampleCount, ...file };
   await recordAudit(tx, {
     tenantId: claim.tenantId,
     userId: claim.userId,

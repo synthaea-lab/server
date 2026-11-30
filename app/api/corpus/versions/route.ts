@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { and, desc, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { corpusVersions } from "@/lib/db/schema";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { parseLimit } from "@/lib/http/query";
 
@@ -22,25 +24,23 @@ export async function GET(req: NextRequest) {
 
     const status = searchParams.get("status");
 
-    const versions = await prisma.corpusVersion.findMany({
-      where: {
-        tenantId,
-        ...(status && { status }),
-      },
-      orderBy: { version: "desc" },
-      take: parseLimit(searchParams, { fallback: 50, max: 1000 }),
-      select: {
-        id: true,
-        version: true,
-        sampleCount: true,
-        exportUrl: true,
-        exportSha256: true,
-        status: true,
-        collectionStart: true,
-        collectionEnd: true,
-        createdAt: true,
-      },
-    });
+    const versions = await db
+      .select({
+        id: corpusVersions.id,
+        version: corpusVersions.version,
+        sampleCount: corpusVersions.sampleCount,
+        exportUrl: corpusVersions.exportUrl,
+        exportSha256: corpusVersions.exportSha256,
+        status: corpusVersions.status,
+        collectionStart: corpusVersions.collectionStart,
+        collectionEnd: corpusVersions.collectionEnd,
+        createdAt: corpusVersions.createdAt,
+      })
+      .from(corpusVersions)
+      // An empty `status` filters nothing, as before.
+      .where(and(eq(corpusVersions.tenantId, tenantId), status ? eq(corpusVersions.status, status) : undefined))
+      .orderBy(desc(corpusVersions.version))
+      .limit(parseLimit(searchParams, { fallback: 50, max: 1000 }));
 
     return NextResponse.json({ versions });
   } catch (error) {
