@@ -97,6 +97,34 @@ describe("parseHuntInput", () => {
   it("refuses fields it does not know", () => {
     expect(() => parseHuntInput({ ...ok, tenantId: "someone-else" }, false)).toThrow(HuntValidationError);
   });
+
+  it("names the field it refuses", () => {
+    expect(() => parseHuntInput([], true)).toThrow("body must be an object");
+    expect(() => parseHuntInput({ tenantId: "x" }, true)).toThrow('unknown field "tenantId"');
+    expect(() => parseHuntInput({ name: "   " }, true)).toThrow("name must be 1 to 120 characters");
+    expect(() => parseHuntInput({ name: "x".repeat(121) }, true)).toThrow("name must be 1 to 120 characters");
+    expect(() => parseHuntInput({ description: 3 }, true)).toThrow(
+      "description must be a string of at most 2000 characters"
+    );
+    expect(() => parseHuntInput({ description: "x".repeat(2001) }, true)).toThrow(
+      "description must be a string of at most 2000 characters"
+    );
+    expect(() => parseHuntInput({ scheduleMinutes: 60.5 }, true)).toThrow(
+      /^scheduleMinutes must be null or an integer from \d+ to \d+$/
+    );
+    expect(() => parseHuntInput({ active: "yes" }, true)).toThrow("active must be a boolean");
+  });
+
+  it("keeps a description, clears it with null, and takes every field of a full body", () => {
+    expect(parseHuntInput({ description: null }, true)).toEqual({ description: null });
+    expect(parseHuntInput({ ...ok, description: "why", scheduleMinutes: 60, active: true }, false)).toEqual({
+      name: "Beaconing",
+      description: "why",
+      query: base,
+      scheduleMinutes: 60,
+      active: true,
+    });
+  });
 });
 
 describe("sameQuery", () => {
