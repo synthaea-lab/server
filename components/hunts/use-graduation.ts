@@ -8,7 +8,7 @@ import {
   type GraduationForm,
   type GraduationResult,
 } from "@/lib/hunt/view";
-import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { callApi } from "@/lib/client/api-call";
 
 /** The two drafts a hunt graduates into. */
 export type DraftKind = "sigma" | "ioc";
@@ -17,15 +17,11 @@ function failure(message: string): GraduationResult {
   return { ok: false, message, problems: [] };
 }
 
-/** Asks for the hunt's draft; throws when the request does not reach the server. */
+/** Asks for the hunt's draft; a request that does not reach the server, or an ended session, is its own failure. */
 async function requestDraft(huntId: string, body: Record<string, unknown>): Promise<GraduationResult> {
-  const response = await fetch(`/api/hunts/${huntId}/graduate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (isSignInRedirect(response)) return failure(SESSION_ENDED_MESSAGE);
-  return graduationResult(response.status, await response.json().catch(() => null));
+  const outcome = await callApi(`/api/hunts/${huntId}/graduate`, { method: "POST", body });
+  if (outcome.kind === "no-answer") return failure(outcome.message);
+  return graduationResult(outcome.status, outcome.body);
 }
 
 /**
@@ -46,8 +42,6 @@ export function useGraduation(huntId: string) {
     setPending(true);
     try {
       setResult(await requestDraft(huntId, request.body));
-    } catch {
-      setResult(failure("The request did not reach the server"));
     } finally {
       setPending(false);
     }

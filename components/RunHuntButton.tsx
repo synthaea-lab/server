@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { runResponseMessage, runSummary } from "@/lib/hunt/view";
-import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { callApi } from "@/lib/client/api-call";
 import { Button } from "@/components/ui/Button";
 
 export function RunHuntButton({ huntId }: { huntId: string }) {
@@ -15,17 +15,14 @@ export function RunHuntButton({ huntId }: { huntId: string }) {
     setPending(true);
     setMessage(null);
     try {
-      const res = await fetch(`/api/hunts/${huntId}/run`, { method: "POST" });
-      if (isSignInRedirect(res)) {
-        setMessage({ text: SESSION_ENDED_MESSAGE, ok: false });
+      const outcome = await callApi(`/api/hunts/${huntId}/run`, { method: "POST" });
+      if (outcome.kind === "no-answer") {
+        setMessage({ text: outcome.message, ok: false });
         return;
       }
-      const body = await res.json().catch(() => ({}));
-      const problem = runResponseMessage(res.status, body);
-      setMessage(problem ? { text: problem, ok: false } : { text: runSummary(body), ok: true });
+      const problem = runResponseMessage(outcome.status, outcome.body);
+      setMessage(problem ? { text: problem, ok: false } : { text: runSummary(outcome.body), ok: true });
       router.refresh();
-    } catch {
-      setMessage({ text: "The request did not reach the server", ok: false });
     } finally {
       setPending(false);
     }

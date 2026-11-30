@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { deleteConfirmation, deleteResponseMessage } from "@/lib/hunt/view";
-import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { callApi } from "@/lib/client/api-call";
 import { Button } from "@/components/ui/Button";
 
 /** Deletes a saved hunt and its run history after a confirmation (#61), then refreshes the list. */
@@ -17,16 +17,14 @@ export function DeleteHuntButton({ huntId, name }: { huntId: string; name: strin
     setPending(true);
     setProblem(null);
     try {
-      const res = await fetch(`/api/hunts/${huntId}`, { method: "DELETE" });
-      if (isSignInRedirect(res)) {
-        setProblem(SESSION_ENDED_MESSAGE);
+      const outcome = await callApi(`/api/hunts/${huntId}`, { method: "DELETE" });
+      if (outcome.kind === "no-answer") {
+        setProblem(outcome.message);
         return;
       }
-      const message = deleteResponseMessage(res.status, await res.json().catch(() => null));
+      const message = deleteResponseMessage(outcome.status, outcome.body);
       if (message) setProblem(message);
       else router.refresh();
-    } catch {
-      setProblem("The request did not reach the server");
     } finally {
       setPending(false);
     }

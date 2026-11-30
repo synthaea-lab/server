@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { callApi } from "@/lib/client/api-call";
 import { Button, type ButtonVariant } from "@/components/ui/Button";
 
 export function GenerateNarrativeButton({ caseId, label, variant = "secondary" }: { caseId: string; label: string; variant?: ButtonVariant }) {
@@ -14,19 +14,16 @@ export function GenerateNarrativeButton({ caseId, label, variant = "secondary" }
     setPending(true);
     setError(null);
     try {
-      const res = await fetch(`/api/cases/${caseId}/narrative/regenerate`, { method: "POST" });
-      if (isSignInRedirect(res)) {
-        setError(SESSION_ENDED_MESSAGE);
+      const outcome = await callApi<{ error?: string }>(`/api/cases/${caseId}/narrative/regenerate`, { method: "POST" });
+      if (outcome.kind === "no-answer") {
+        setError(outcome.message);
         return;
       }
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        setError(body.error || `Request failed with status ${res.status}`);
+      if (!outcome.ok) {
+        setError(outcome.body.error || `Request failed with status ${outcome.status}`);
         return;
       }
       router.refresh();
-    } catch {
-      setError("The request did not reach the server");
     } finally {
       setPending(false);
     }
