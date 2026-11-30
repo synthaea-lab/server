@@ -83,6 +83,149 @@ function fileKey(sha256: unknown, path: unknown): NodeRef | null {
   return p ? { kind: "file", key: `path:${normalizePath(p)}` } : null;
 }
 
+function emptyGraph(): Graph {
+  return { nodes: [], edges: [] };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
+}
+
+function factNode(ref: NodeRef, label: string, attrs: Record<string, string>, at: Date): GraphNode {
+  return { ...ref, label, attrs, at };
+}
+
+/** What every per-type extractor below reads from one event. */
+type EventContext = {
+  hostKey: string;
+  host: NodeRef;
+  event: Record<string, unknown>;
+  meta: Record<string, unknown>;
+  /** The acting process's key, when the event names one ([`processKey`]). */
+  self: string | null;
+  comm: string | null;
+  at: Date;
+};
+
+type FactExtractor = (context: EventContext) => Graph;
+
+// The host node is pushed only by an extractor that references it (an edge to or
+// from it): an event of a type nothing recognizes must yield nothing at all, not a
+// lone host node, same tolerance as every other node/edge here.
+function hostNode(context: EventContext): GraphNode {
+  return factNode(context.host, context.hostKey, {}, context.at);
+}
+
+function addImageFile(graph: Graph, context: EventContext, proc: NodeRef, image: string): void {
+  const file = fileKey(context.event.sha256, image);
+  if (!file) return;
+  graph.nodes.push(hostNode(context), factNode(file, image, {}, context.at));
+  graph.edges.push(
+    { kind: "ran_on", from: file, to: context.host, at: context.at },
+    { kind: "opened", from: proc, to: file, at: context.at }
+  );
+}
+
+function addParentProcess(graph: Graph, context: EventContext, proc: NodeRef): void {
+  const { event, meta, at } = context;
+  const parentLabel = nonEmptyString(event.parent_image_path) ?? nonEmptyString(event.parent_comm);
+  if (!parentLabel || typeof meta.ppid !== "number") return;
+  const parentSelf = processKey(context.hostKey, meta.ppid, meta.parent_process_generation, undefined);
+  if (!parentSelf) return;
+  const parent: NodeRef = { kind: "process", key: parentSelf };
+  graph.nodes.push(factNode(parent, parentLabel, {}, at));
+  graph.edges.push({ kind: "spawned", from: parent, to: proc, at });
+}
+
+function execFacts(context: EventContext): Graph {
+  const image = nonEmptyString(context.event.image_path);
+  if (!context.self || !image) return emptyGraph();
+  const proc: NodeRef = { kind: "process", key: context.self };
+  const graph: Graph = {
+    nodes: [factNode(proc, image, { comm: context.comm ?? "", image_path: image }, context.at)],
+    edges: [],
+  };
+  addImageFile(graph, context, proc, image);
+  addParentProcess(graph, context, proc);
+  return graph;
+}
+
+/** The acting process labelled by its comm, for the event types that need both. */
+function commProcess(context: EventContext): GraphNode | null {
+  if (!context.self || !context.comm) return null;
+  return factNode({ kind: "process", key: context.self }, context.comm, { comm: context.comm }, context.at);
+}
+
+/** One process, one target node and the edge between them. */
+function processToTarget(proc: GraphNode, target: GraphNode, kind: EdgeKind): Graph {
+  const from: NodeRef = { kind: proc.kind, key: proc.key };
+  const to: NodeRef = { kind: target.kind, key: target.key };
+  return { nodes: [proc, target], edges: [{ kind, from, to, at: proc.at }] };
+}
+
+function fileOpenFacts(context: EventContext): Graph {
+  const path = nonEmptyString(context.event.path);
+  const proc = commProcess(context);
+  if (!proc || !path) return emptyGraph();
+  const file = fileKey(undefined, path);
+  if (!file) return { nodes: [proc], edges: [] };
+  return processToTarget(proc, factNode(file, path, {}, context.at), "opened");
+}
+
+function connectFacts(context: EventContext): Graph {
+  const daddr = nonEmptyString(context.event.daddr);
+  const dport = context.event.dport;
+  const proc = commProcess(context);
+  if (!proc || !daddr || (typeof dport !== "number" && typeof dport !== "string")) return emptyGraph();
+  const endpoint = factNode({ kind: "network", key: `tcp:${daddr}:${dport}` }, `${daddr}:${dport}`, {}, context.at);
+  return processToTarget(proc, endpoint, "connected_to");
+}
+
+function dnsQueryFacts(context: EventContext): Graph {
+  const query = nonEmptyString(context.event.query)?.toLowerCase().replace(/\.$/, "");
+  const proc = commProcess(context);
+  if (!proc || !query) return emptyGraph();
+  return processToTarget(proc, factNode({ kind: "network", key: `dns:${query}` }, query, {}, context.at), "resolved");
+}
+
+function identityLoggedIn(context: EventContext, user: string, attrs: Record<string, string>): Graph {
+  const identity: NodeRef = { kind: "identity", key: user };
+  return {
+    nodes: [hostNode(context), factNode(identity, user, attrs, context.at)],
+    edges: [{ kind: "logged_in", from: identity, to: context.host, at: context.at }],
+  };
+}
+
+function sessionFacts(context: EventContext): Graph {
+  const user = nonEmptyString(context.event.target_user);
+  return user ? identityLoggedIn(context, user, {}) : emptyGraph();
+}
+
+// A logon the host accepted (Linux sshd `Accepted`, Windows 4624), as FIRST-SEEN-LOGON and
+// ODD-HOUR-LOGON (T1078) carry it. Never a failed logon, whose
+// user name is text the attacker picked, and never `explicit_credentials` / `privileged_session`
+// (`su`, `sudo -u`, a successful `sudo`): an attacker already on the host chooses the account
+// they name there. Both would make an identity a way to link hosts on demand.
+function authFacts(context: EventContext): Graph {
+  const { event } = context;
+  const user = event.outcome === "success" && event.kind === "logon" ? nonEmptyString(event.target_user) : null;
+  if (!user) return emptyGraph();
+  // The Windows SID names the account in every language; the name does not (`Système`).
+  const sid = nonEmptyString(event.target_user_sid);
+  return identityLoggedIn(context, user, sid ? { sid } : {});
+}
+
+/** A `Map`, not an object literal: an attacker-chosen `type` such as `"constructor"` must not
+ * resolve to an inherited property. */
+const EXTRACTORS = new Map<unknown, FactExtractor>([
+  ["exec", execFacts],
+  ["file_open", fileOpenFacts],
+  ["connect", connectFacts],
+  ["dns_query", dnsQueryFacts],
+  ["session", sessionFacts],
+  ["auth", authFacts],
+]);
+
 /**
  * Graph facts implied by one event on one host. Pure and tolerant, same
  * discipline as `lib/prevalence/prevalence.ts`'s `extractObservations`: an event of a
@@ -91,107 +234,19 @@ function fileKey(sha256: unknown, path: unknown): NodeRef | null {
  * stored.
  */
 export function extractGraphFacts(hostKey: string, event: unknown, at: Date): Graph {
-  const nodes: GraphNode[] = [];
-  const edges: GraphEdge[] = [];
-  if (typeof event !== "object" || event === null) return { nodes, edges };
-  const e = event as Record<string, unknown>;
-  const meta = typeof e.meta === "object" && e.meta !== null ? (e.meta as Record<string, unknown>) : {};
-
-  // Pushed only by a branch that actually ends up referencing it (an edge to
-  // or from it): an event of a type this function does not recognize must
-  // yield nothing at all, not a lone host node, same tolerance as every
-  // other node/edge here.
-  const host: NodeRef = { kind: "host", key: hostKey };
-  const addHost = (): void => {
-    nodes.push({ ...host, label: hostKey, attrs: {}, at });
-  };
-
-  const self = processKey(hostKey, meta.pid, meta.process_generation, meta.timestamp_ns);
-  const comm = nonEmptyString(meta.comm);
-
-  if (e.type === "exec") {
-    const image = nonEmptyString(e.image_path);
-    if (self && image) {
-      const proc: NodeRef = { kind: "process", key: self };
-      nodes.push({ ...proc, label: image, attrs: { comm: comm ?? "", image_path: image }, at });
-
-      const file = fileKey(e.sha256, image);
-      if (file) {
-        addHost();
-        nodes.push({ ...file, label: image, attrs: {}, at });
-        edges.push({ kind: "ran_on", from: file, to: host, at });
-        edges.push({ kind: "opened", from: proc, to: file, at });
-      }
-
-      const parentImage = nonEmptyString(e.parent_image_path);
-      const parentComm = nonEmptyString(e.parent_comm);
-      const parentGeneration = meta.parent_process_generation;
-      const parentLabel = parentImage ?? parentComm;
-      if (parentLabel && typeof meta.ppid === "number") {
-        const parentSelf = processKey(hostKey, meta.ppid, parentGeneration, undefined);
-        if (parentSelf) {
-          const parent: NodeRef = { kind: "process", key: parentSelf };
-          nodes.push({ ...parent, label: parentLabel, attrs: {}, at });
-          edges.push({ kind: "spawned", from: parent, to: proc, at });
-        }
-      }
-    }
-  } else if (e.type === "file_open") {
-    const path = nonEmptyString(e.path);
-    if (self && path && comm) {
-      const proc: NodeRef = { kind: "process", key: self };
-      nodes.push({ ...proc, label: comm, attrs: { comm }, at });
-      const file = fileKey(undefined, path);
-      if (file) {
-        nodes.push({ ...file, label: path, attrs: {}, at });
-        edges.push({ kind: "opened", from: proc, to: file, at });
-      }
-    }
-  } else if (e.type === "connect") {
-    const daddr = nonEmptyString(e.daddr);
-    const dport = e.dport;
-    if (self && comm && daddr && (typeof dport === "number" || typeof dport === "string")) {
-      const proc: NodeRef = { kind: "process", key: self };
-      nodes.push({ ...proc, label: comm, attrs: { comm }, at });
-      const net: NodeRef = { kind: "network", key: `tcp:${daddr}:${dport}` };
-      nodes.push({ ...net, label: `${daddr}:${dport}`, attrs: {}, at });
-      edges.push({ kind: "connected_to", from: proc, to: net, at });
-    }
-  } else if (e.type === "dns_query") {
-    const query = nonEmptyString(e.query)?.toLowerCase().replace(/\.$/, "");
-    if (self && comm && query) {
-      const proc: NodeRef = { kind: "process", key: self };
-      nodes.push({ ...proc, label: comm, attrs: { comm }, at });
-      const domain: NodeRef = { kind: "network", key: `dns:${query}` };
-      nodes.push({ ...domain, label: query, attrs: {}, at });
-      edges.push({ kind: "resolved", from: proc, to: domain, at });
-    }
-  } else if (e.type === "session") {
-    const user = nonEmptyString(e.target_user);
-    if (user) {
-      addHost();
-      const identity: NodeRef = { kind: "identity", key: user };
-      nodes.push({ ...identity, label: user, attrs: {}, at });
-      edges.push({ kind: "logged_in", from: identity, to: host, at });
-    }
-  } else if (e.type === "auth") {
-    // A logon the host accepted (Linux sshd `Accepted`, Windows 4624), as FIRST-SEEN-LOGON and
-    // ODD-HOUR-LOGON (T1078) carry it. Never a failed logon, whose
-    // user name is text the attacker picked, and never `explicit_credentials` / `privileged_session`
-    // (`su`, `sudo -u`, a successful `sudo`): an attacker already on the host chooses the account
-    // they name there. Both would make an identity a way to link hosts on demand.
-    const user = e.outcome === "success" && e.kind === "logon" ? nonEmptyString(e.target_user) : null;
-    if (user) {
-      addHost();
-      const identity: NodeRef = { kind: "identity", key: user };
-      // The Windows SID names the account in every language; the name does not (`Système`).
-      const sid = nonEmptyString(e.target_user_sid);
-      nodes.push({ ...identity, label: user, attrs: sid ? { sid } : {}, at });
-      edges.push({ kind: "logged_in", from: identity, to: host, at });
-    }
-  }
-
-  return { nodes, edges };
+  const record = asRecord(event);
+  const extractor = record ? EXTRACTORS.get(record.type) : undefined;
+  if (!record || !extractor) return emptyGraph();
+  const meta = asRecord(record.meta) ?? {};
+  return extractor({
+    hostKey,
+    host: { kind: "host", key: hostKey },
+    event: record,
+    meta,
+    self: processKey(hostKey, meta.pid, meta.process_generation, meta.timestamp_ns),
+    comm: nonEmptyString(meta.comm),
+    at,
+  });
 }
 
 /** Picks the fact that should win a merge tie: the later `at`, or — when two
