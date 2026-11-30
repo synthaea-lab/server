@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { getPrevalence, PREVALENCE_KINDS, type PrevalenceKind } from "@/lib/prevalence/prevalence";
 
@@ -30,7 +30,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "Missing 'key' query parameter" }, { status: 400 });
     }
 
-    const prevalence = await getPrevalence(prisma, tenantId, kind as PrevalenceKind, key);
+    const prevalence = await getPrevalence(db, tenantId, kind as PrevalenceKind, key);
     if (!prevalence) return NextResponse.json({ kind, key, seen: false });
     return NextResponse.json({ kind, key, seen: true, ...prevalence });
   } catch (error) {

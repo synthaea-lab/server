@@ -4,18 +4,21 @@ import { NextRequest } from "next/server";
 const db = vi.hoisted(() => ({
   agent: { findUnique: vi.fn(), update: vi.fn() },
   detection: { create: vi.fn() },
-  prevalenceSighting: { aggregate: vi.fn(), findMany: vi.fn() },
   $executeRaw: vi.fn(),
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
-import {
-  extractObservations,
-  getPrevalence,
-  getSightingsOf,
-  MAX_PIVOT_HOSTS,
-  recordObservations,
-} from "@/lib/prevalence/prevalence";
+/** Prevalence runs on Drizzle: the routes are tested against what they call there, the queries in tests/integration/prevalence.test.ts. */
+const drizzle = vi.hoisted(() => ({}));
+vi.mock("@/lib/db", () => ({ db: drizzle }));
+const store = vi.hoisted(() => ({ getPrevalence: vi.fn(), recordObservations: vi.fn() }));
+vi.mock("@/lib/prevalence/prevalence", async (actual) => ({
+  ...(await actual<typeof import("@/lib/prevalence/prevalence")>()),
+  getPrevalence: store.getPrevalence,
+  recordObservations: store.recordObservations,
+}));
+
+import { extractObservations } from "@/lib/prevalence/prevalence";
 import { GET as getPrevalenceRoute } from "@/app/api/prevalence/route";
 import { POST as ingestDetection } from "@/app/api/ingest/detection/route";
 
@@ -77,94 +80,6 @@ describe("extractObservations", () => {
   });
 });
 
-describe("recordObservations", () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  it("writes an event's observations in one statement", async () => {
-    await recordObservations(db as never, "t1", "a1", new Date(0), extractObservations(exec()));
-    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
-  });
-
-  it("does nothing for an event with no observations", async () => {
-    await recordObservations(db as never, "t1", "a1", new Date(0), []);
-    expect(db.$executeRaw).not.toHaveBeenCalled();
-  });
-});
-
-describe("getPrevalence", () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  it("reports hosts, events and the first/last sighting across the fleet", async () => {
-    db.prevalenceSighting.aggregate.mockResolvedValue({
-      _count: { _all: 3 },
-      _sum: { count: 10 },
-      _min: { firstSeen: new Date("2026-09-01") },
-      _max: { lastSeen: new Date("2026-09-29") },
-    });
-    expect(await getPrevalence(db as never, "t1", "sha256", SHA)).toEqual({
-      hostCount: 3,
-      eventCount: 10,
-      firstSeen: new Date("2026-09-01"),
-      lastSeen: new Date("2026-09-29"),
-    });
-    expect(db.prevalenceSighting.aggregate.mock.calls[0][0].where).toEqual({
-      tenantId: "t1",
-      kind: "sha256",
-      key: SHA,
-    });
-  });
-
-  it("returns null for a key this tenant has never seen", async () => {
-    db.prevalenceSighting.aggregate.mockResolvedValue({
-      _count: { _all: 0 },
-      _sum: { count: null },
-      _min: { firstSeen: null },
-      _max: { lastSeen: null },
-    });
-    expect(await getPrevalence(db as never, "t1", "domain", "never.example")).toBeNull();
-  });
-});
-
-describe("getSightingsOf", () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  const row = (agentId: string) => ({
-    agentId,
-    firstSeen: new Date("2026-09-01"),
-    lastSeen: new Date("2026-09-29"),
-    count: 1,
-  });
-
-  it("returns null for a key this tenant has never seen", async () => {
-    db.prevalenceSighting.findMany.mockResolvedValue([]);
-    expect(await getSightingsOf(db as never, "t1", "sha256", SHA)).toBeNull();
-  });
-
-  it("reports the rows unflagged when under the cap", async () => {
-    db.prevalenceSighting.findMany.mockResolvedValue([row("a1"), row("a2")]);
-    const page = await getSightingsOf(db as never, "t1", "sha256", SHA);
-    expect(page?.sightings).toHaveLength(2);
-    expect(page?.truncated).toBe(false);
-  });
-
-  it("caps at MAX_PIVOT_HOSTS and reports the truncation, not a silent cut", async () => {
-    // One row past the cap is exactly what the one-extra `take` is for: it is
-    // what tells `getSightingsOf` there was more to cut, not just that the
-    // fleet happened to have precisely `MAX_PIVOT_HOSTS` hosts.
-    const rows = Array.from({ length: MAX_PIVOT_HOSTS + 1 }, (_, i) => row(`a${i}`));
-    db.prevalenceSighting.findMany.mockResolvedValue(rows);
-    const page = await getSightingsOf(db as never, "t1", "sha256", SHA);
-    expect(page?.sightings).toHaveLength(MAX_PIVOT_HOSTS);
-    expect(page?.truncated).toBe(true);
-  });
-
-  it("queries MAX_PIVOT_HOSTS + 1 rows so truncation is detectable", async () => {
-    db.prevalenceSighting.findMany.mockResolvedValue([row("a1")]);
-    await getSightingsOf(db as never, "t1", "image_path", "/usr/bin/curl");
-    expect(db.prevalenceSighting.findMany.mock.calls[0][0].take).toBe(MAX_PIVOT_HOSTS + 1);
-  });
-});
-
 describe("GET /api/prevalence", () => {
   beforeEach(() => vi.clearAllMocks());
 
@@ -172,20 +87,18 @@ describe("GET /api/prevalence", () => {
     new NextRequest(`http://localhost/api/prevalence${qs}`, { headers });
 
   it("answers seen:false, not 404, for an unknown key", async () => {
-    db.prevalenceSighting.aggregate.mockResolvedValue({
-      _count: { _all: 0 }, _sum: { count: null }, _min: { firstSeen: null }, _max: { lastSeen: null },
-    });
+    store.getPrevalence.mockResolvedValue(null);
     const res = await getPrevalenceRoute(req("?kind=domain&key=x.example"));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ kind: "domain", key: "x.example", seen: false });
   });
 
   it("scopes the lookup to the caller's tenant", async () => {
-    db.prevalenceSighting.aggregate.mockResolvedValue({
-      _count: { _all: 2 }, _sum: { count: 2 }, _min: { firstSeen: new Date(0) }, _max: { lastSeen: new Date(0) },
-    });
-    await getPrevalenceRoute(req("?kind=domain&key=x.example", { "x-tenant-id": "tenant-b", "x-user-id": "u1" }));
-    expect(db.prevalenceSighting.aggregate.mock.calls[0][0].where.tenantId).toBe("tenant-b");
+    const seen = { hostCount: 2, eventCount: 2, firstSeen: new Date(0), lastSeen: new Date(0) };
+    store.getPrevalence.mockResolvedValue(seen);
+    const res = await getPrevalenceRoute(req("?kind=domain&key=x.example", { "x-tenant-id": "tenant-b", "x-user-id": "u1" }));
+    expect(store.getPrevalence).toHaveBeenCalledWith(drizzle, "tenant-b", "domain", "x.example");
+    expect(await res.json()).toEqual({ kind: "domain", key: "x.example", seen: true, ...seen, firstSeen: seen.firstSeen.toISOString(), lastSeen: seen.lastSeen.toISOString() });
   });
 
   it("rejects an unknown kind and a missing key", async () => {
@@ -224,15 +137,15 @@ describe("detection ingest feeds prevalence", () => {
 
   it("records the event's observations for the agent's tenant", async () => {
     expect((await ingest()).status).toBe(200);
-    // The ingest stats (#899) are the other write; the prevalence one is the first.
-    const written = db.$executeRaw.mock.calls.filter((c) => String(c[0].sql).includes("prevalence_sightings"));
-    expect(written).toHaveLength(1);
+    expect(store.recordObservations).toHaveBeenCalledTimes(1);
+    expect(store.recordObservations).toHaveBeenCalledWith(drizzle, "t1", "a1", expect.any(Date), extractObservations(exec()));
   });
 
   // Regression guard: the detection is already stored when counters run, and a
   // 500 here would make the agent retry and duplicate it.
   it("still accepts the detection when the counter update fails", async () => {
-    db.$executeRaw.mockRejectedValue(new Error("db down"));
+    store.recordObservations.mockRejectedValue(new Error("db down"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
     const res = await ingest();
     expect(res.status).toBe(200);
     expect(db.detection.create).toHaveBeenCalledTimes(1);

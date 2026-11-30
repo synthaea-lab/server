@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
+import { db as drizzleDb } from "@/lib/db";
 import { buildCommonSetSnapshot, SnapshotTooLargeError } from "@/lib/content/common-set-snapshot";
 import { positiveNumberFromEnv, type Environment } from "@/lib/env";
 import { countReportingHosts, getCommonHashes } from "@/lib/prevalence/prevalence";
@@ -86,7 +87,7 @@ export function guardFailure(
  * signing failure propagates, and the caller isolates it per tenant.
  */
 export async function publishCommonSetSnapshot(
-  db: Pick<PrismaClient, "$queryRaw" | "commonSetSnapshot">,
+  db: Pick<PrismaClient, "commonSetSnapshot">,
   tenantId: string,
   signer: SnapshotSigner,
   now: Date,
@@ -99,12 +100,13 @@ export async function publishCommonSetSnapshot(
     select: { builtAt: true, hostsCovered: true, entryCount: true },
   });
 
-  const hostsCovered = await countReportingHosts(db, tenantId);
+  // Prevalence has moved to Drizzle; the snapshot rows have not yet.
+  const hostsCovered = await countReportingHosts(drizzleDb, tenantId);
   // Cheap refusal first: nothing is read or built for a tenant that cannot pass.
   const early = guardFailure(params, { hostsCovered, entryCount: Number.MAX_SAFE_INTEGER, builtAt }, previous);
   if (early) return { status: "skipped", reason: early };
 
-  const { hashes, truncated } = await getCommonHashes(db, tenantId, params.minHosts, params.maxEntries);
+  const { hashes, truncated } = await getCommonHashes(drizzleDb, tenantId, params.minHosts, params.maxEntries);
   // A filter missing common hashes reads them as rare: refuse, never drop.
   if (truncated) {
     return { status: "skipped", reason: `more than ${params.maxEntries} common hashes: raise K or the entry cap` };

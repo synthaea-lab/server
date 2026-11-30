@@ -2,23 +2,30 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 const db = vi.hoisted(() => ({
-  prevalenceSighting: { groupBy: vi.fn(), deleteMany: vi.fn() },
   ingestStat: { deleteMany: vi.fn() },
   case: { findFirst: vi.fn() },
   caseNarrative: { findFirst: vi.fn() },
-  $executeRaw: vi.fn(),
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
+
+/** Prevalence runs on Drizzle: the routes are tested against what they call there, the queries in tests/integration/prevalence-triage.test.ts. */
+const drizzle = vi.hoisted(() => ({}));
+vi.mock("@/lib/db", () => ({ db: drizzle }));
+const store = vi.hoisted(() => ({ getPrevalenceBatch: vi.fn(), prunePrevalence: vi.fn() }));
+vi.mock("@/lib/prevalence/prevalence", async (actual) => ({
+  ...(await actual<typeof import("@/lib/prevalence/prevalence")>()),
+  getPrevalenceBatch: store.getPrevalenceBatch,
+  prunePrevalence: store.prunePrevalence,
+}));
 
 import {
   MAX_LOOKUPS,
   describePrevalence,
+  extractObservations,
   lookedUpKeys,
-  getPrevalenceBatch,
   observationsOfDetections,
   type PrevalenceKind,
   prevalenceKey,
-  prunePrevalence,
   triageLines,
   type Prevalence,
 } from "@/lib/prevalence/prevalence";
@@ -122,55 +129,11 @@ describe("triageLines", () => {
   });
 });
 
-describe("getPrevalenceBatch", () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  it("looks all keys up in one grouped, tenant-scoped query", async () => {
-    db.prevalenceSighting.groupBy.mockResolvedValue([
-      {
-        kind: "sha256",
-        key: SHA,
-        _count: { _all: 2 },
-        _sum: { count: 5 },
-        _min: { firstSeen: day(3) },
-        _max: { lastSeen: day(20) },
-      },
-    ]);
-    const found = await getPrevalenceBatch(db as never, "t1", [
-      { kind: "sha256", key: SHA },
-      { kind: "domain", key: "x.example" },
-      { kind: "sha256", key: SHA }, // duplicate
-    ]);
-    expect(db.prevalenceSighting.groupBy).toHaveBeenCalledTimes(1);
-    const args = db.prevalenceSighting.groupBy.mock.calls[0][0];
-    expect(args.where.tenantId).toBe("t1");
-    expect(args.where.OR).toHaveLength(2);
-    expect(found.get(prevalenceKey("sha256", SHA))).toMatchObject({ hostCount: 2, eventCount: 5 });
-    expect(found.has(prevalenceKey("domain", "x.example"))).toBe(false);
-  });
-
-  it("makes no query at all when there is nothing to look up", async () => {
-    expect((await getPrevalenceBatch(db as never, "t1", [])).size).toBe(0);
-    expect(db.prevalenceSighting.groupBy).not.toHaveBeenCalled();
-  });
-
-  it("never asks for more than MAX_LOOKUPS keys", async () => {
-    db.prevalenceSighting.groupBy.mockResolvedValue([]);
-    const many = Array.from({ length: MAX_LOOKUPS + 50 }, (_, i) => ({
-      kind: "domain" as const,
-      key: `d${i}.example`,
-    }));
-    await getPrevalenceBatch(db as never, "t1", many);
-    expect(db.prevalenceSighting.groupBy.mock.calls[0][0].where.OR).toHaveLength(MAX_LOOKUPS);
-  });
-});
-
 describe("GET /api/cases/[id] prevalence", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     db.caseNarrative.findFirst.mockResolvedValue(null);
-    db.prevalenceSighting.groupBy.mockResolvedValue([]);
-    db.ingestStat.deleteMany.mockResolvedValue({ count: 0 });
+    store.getPrevalenceBatch.mockResolvedValue(new Map());
   });
 
   const call = (tenant = "t1") =>
@@ -189,7 +152,7 @@ describe("GET /api/cases/[id] prevalence", () => {
       expect.arrayContaining(["sha256", "image_path", "transition"])
     );
     expect(body.prevalence.d1.lines[0].text).toBe("never seen on this fleet before");
-    expect(db.prevalenceSighting.groupBy.mock.calls[0][0].where.tenantId).toBe("tenant-b");
+    expect(store.getPrevalenceBatch).toHaveBeenCalledWith(drizzle, "tenant-b", extractObservations(exec()));
   });
 
   it("gives a detection with no usable event an empty list", async () => {
@@ -201,49 +164,14 @@ describe("GET /api/cases/[id] prevalence", () => {
   });
 });
 
-describe("prunePrevalence", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    db.prevalenceSighting.deleteMany.mockResolvedValue({ count: 7 });
-    db.prevalenceSighting.groupBy.mockResolvedValue([
-      { tenantId: "small", _count: { _all: 10 } },
-      { tenantId: "huge", _count: { _all: 1500 } },
-    ]);
-    db.$executeRaw.mockResolvedValue(500);
-  });
-
-  it("drops what has not been renewed since the cutoff", async () => {
-    const olderThan = day(1);
-    const r = await prunePrevalence(db as never, { olderThan, maxRowsPerTenant: 1000 });
-    expect(db.prevalenceSighting.deleteMany.mock.calls[0][0]).toEqual({
-      where: { lastSeen: { lt: olderThan } },
-    });
-    expect(r.expired).toBe(7);
-  });
-
-  it("trims only a tenant that is over the cap, and only past the cap", async () => {
-    const r = await prunePrevalence(db as never, { olderThan: day(1), maxRowsPerTenant: 1000 });
-    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
-    const values = db.$executeRaw.mock.calls[0].slice(1);
-    expect(values).toEqual(["huge", 1000]);
-    expect(r.overCap).toBe(500);
-  });
-
-  it("does nothing further when every tenant is within the cap", async () => {
-    db.prevalenceSighting.groupBy.mockResolvedValue([{ tenantId: "a", _count: { _all: 1000 } }]);
-    await prunePrevalence(db as never, { olderThan: day(1), maxRowsPerTenant: 1000 });
-    expect(db.$executeRaw).not.toHaveBeenCalled();
-  });
-});
-
 describe("GET /api/cron/prune-prevalence", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.CRON_SECRET = "cron-secret";
     delete process.env.PREVALENCE_RETENTION_DAYS;
     delete process.env.PREVALENCE_MAX_ROWS_PER_TENANT;
-    db.prevalenceSighting.deleteMany.mockResolvedValue({ count: 0 });
-    db.prevalenceSighting.groupBy.mockResolvedValue([]);
+    store.prunePrevalence.mockResolvedValue({ expired: 0, overCap: 0 });
+    db.ingestStat.deleteMany.mockResolvedValue({ count: 0 });
   });
 
   const call = (auth: string | null = "Bearer cron-secret") =>
@@ -256,18 +184,19 @@ describe("GET /api/cron/prune-prevalence", () => {
   it("refuses a call without the cron secret and deletes nothing", async () => {
     expect((await call(null)).status).toBe(401);
     expect((await call("Bearer nope")).status).toBe(401);
-    expect(db.prevalenceSighting.deleteMany).not.toHaveBeenCalled();
+    expect(store.prunePrevalence).not.toHaveBeenCalled();
   });
 
   it("fails closed when no cron secret is configured", async () => {
     delete process.env.CRON_SECRET;
     expect((await call("Bearer undefined")).status).toBe(500);
-    expect(db.prevalenceSighting.deleteMany).not.toHaveBeenCalled();
+    expect(store.prunePrevalence).not.toHaveBeenCalled();
   });
 
   it("uses the documented defaults and reports what it applied", async () => {
     const body = await (await call()).json();
     expect(body).toMatchObject({ retentionDays: 180, maxRowsPerTenant: 5_000_000, expired: 0, overCap: 0 });
+    expect(store.prunePrevalence).toHaveBeenCalledWith(drizzle, { olderThan: new Date(body.olderThan), maxRowsPerTenant: 5_000_000 });
   });
 
   it("honours the environment, and refuses a value that is set but wrong", async () => {
@@ -275,9 +204,9 @@ describe("GET /api/cron/prune-prevalence", () => {
     expect((await (await call()).json()).retentionDays).toBe(30);
     for (const bad of ["abc", "0", "-5", "1.5"]) {
       process.env.PREVALENCE_RETENTION_DAYS = bad;
-      db.prevalenceSighting.deleteMany.mockClear();
+      store.prunePrevalence.mockClear();
       expect((await call()).status, bad).toBe(500);
-      expect(db.prevalenceSighting.deleteMany).not.toHaveBeenCalled();
+      expect(store.prunePrevalence).not.toHaveBeenCalled();
     }
   });
 });

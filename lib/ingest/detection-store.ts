@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
+import { db as drizzleDb } from "@/lib/db";
 import type { AuthenticatedAgent } from "@/lib/access/agent-auth";
 import { extractObservations, recordObservations } from "@/lib/prevalence/prevalence";
 import type { StoredDetectionPayload } from "@/lib/ingest/detection-payload";
@@ -54,7 +55,7 @@ export async function storeDetection(
     return settleKeyCollision(db, agent, key);
   }
   logEvidenceCut(agent, detection);
-  await recordPrevalence(db, agent, detection);
+  await recordPrevalence(agent, detection);
   await touchLastSeen(db, agent);
   return { kind: "stored" };
 }
@@ -112,14 +113,11 @@ function logEvidenceCut(agent: Agent, detection: StoredDetectionPayload): void {
  * Fleet prevalence (issue #76). Best effort: the detection is already stored, and a counter
  * failure must not make the agent retry and duplicate it.
  */
-async function recordPrevalence(
-  db: PrismaClient,
-  agent: Agent,
-  detection: StoredDetectionPayload
-): Promise<void> {
+async function recordPrevalence(agent: Agent, detection: StoredDetectionPayload): Promise<void> {
   try {
+    // Prevalence has moved to Drizzle; the rest of this store has not yet.
     await recordObservations(
-      db,
+      drizzleDb,
       agent.tenantId,
       agent.id,
       detection.timestamp,

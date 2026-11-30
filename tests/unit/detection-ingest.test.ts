@@ -11,6 +11,14 @@ const db = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
+/** Prevalence runs on Drizzle: the route is tested against what it calls there. */
+vi.mock("@/lib/db", () => ({ db: {} }));
+const prevalence = vi.hoisted(() => ({ recordObservations: vi.fn() }));
+vi.mock("@/lib/prevalence/prevalence", async (actual) => ({
+  ...(await actual<typeof import("@/lib/prevalence/prevalence")>()),
+  recordObservations: prevalence.recordObservations,
+}));
+
 import { POST } from "@/app/api/ingest/detection/route";
 import {
   MAX_BODY_DEPTH,
@@ -33,10 +41,8 @@ const headers = {
 };
 
 
-/** The `$executeRaw` calls that wrote `table`: the ingest stats (#899) share the mock with prevalence. */
-const writesTo = (table: string) =>
-  db.$executeRaw.mock.calls.filter((c) => String(c[0].sql).includes(table));
-const stats = () => writesTo("ingest_stats").map((c) => c[0].values as unknown[]);
+/** The values of the ingest stats statements (#899). */
+const stats = () => db.$executeRaw.mock.calls.filter((c) => String(c[0].sql).includes("ingest_stats")).map((c) => c[0].values as unknown[]);
 
 const post = (body: unknown, extraHeaders: Record<string, string> = {}) => POST(new NextRequest("http://localhost/api/ingest/detection", {
   method: "POST",
@@ -644,7 +650,7 @@ describe("POST /api/ingest/detection", () => {
       where: { agentId_ingestId: { agentId: "agent-db", ingestId: key } },
       select: { ingestPayloadHash: true },
     });
-    expect(writesTo("prevalence_sightings")).toHaveLength(0);
+    expect(prevalence.recordObservations).not.toHaveBeenCalled();
   });
 
   it("rejects reuse of an idempotency key for different evidence", async () => {
@@ -658,7 +664,7 @@ describe("POST /api/ingest/detection", () => {
       meta: {},
     }, { "Idempotency-Key": "b9628fc1-2134-4d4d-bbe6-83fdd1929d7a" });
     expect(response.status).toBe(409);
-    expect(writesTo("prevalence_sightings")).toHaveLength(0);
+    expect(prevalence.recordObservations).not.toHaveBeenCalled();
   });
 
   it("rejects a malformed idempotency key", async () => {

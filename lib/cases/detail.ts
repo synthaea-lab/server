@@ -1,6 +1,7 @@
 import type { CaseNarrative, PrismaClient } from "@prisma/client";
 import type { NarrativeCitation } from "@/lib/cases/narrative";
 import { citationsOf } from "@/lib/cases/narrative";
+import { db as drizzleDb } from "@/lib/db";
 import {
   getPrevalenceBatch,
   lookedUpKeys,
@@ -15,7 +16,7 @@ import {
  * the tenant, so another tenant's case is "not found". Server only.
  */
 
-type CaseDetailDb = Pick<PrismaClient, "case" | "caseNarrative" | "prevalenceSighting">;
+type CaseDetailDb = Pick<PrismaClient, "case" | "caseNarrative">;
 
 type CaseWithDetections = NonNullable<Awaited<ReturnType<typeof findCase>>>;
 
@@ -67,17 +68,14 @@ export async function loadCaseDetail(
       }
     : null;
 
-  return { case: caseFields, detections, narrative, prevalence: await prevalenceOf(db, tenantId, detections) };
+  return { case: caseFields, detections, narrative, prevalence: await prevalenceOf(tenantId, detections) };
 }
 
 /** One grouped prevalence lookup for the whole case, not one per detection. */
-async function prevalenceOf(
-  db: Pick<PrismaClient, "prevalenceSighting">,
-  tenantId: string,
-  detections: CaseDetailDetection[]
-): Promise<CaseDetail["prevalence"]> {
+async function prevalenceOf(tenantId: string, detections: CaseDetailDetection[]): Promise<CaseDetail["prevalence"]> {
   const observations = observationsOfDetections(detections);
-  const found = await getPrevalenceBatch(db, tenantId, observations);
+  // Prevalence has moved to Drizzle; the case rows have not yet.
+  const found = await getPrevalenceBatch(drizzleDb, tenantId, observations);
   const lookedUp = new Set(lookedUpKeys(observations).map((o) => prevalenceKey(o.kind, o.key)));
   return Object.fromEntries(
     detections.map((d) => [d.id, triageLines(observationsOfDetections([d]), found, lookedUp)])

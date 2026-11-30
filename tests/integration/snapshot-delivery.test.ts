@@ -10,6 +10,7 @@ import { signerFromSeed, SnapshotManifest, TEST_SNAPSHOT_SEED, verifySnapshotMan
 import { GET as getManifest } from "@/app/api/snapshot/manifest/route";
 import { GET as getArtifact } from "@/app/api/snapshot/artifact/route";
 import { GET as cron } from "@/app/api/cron/build-snapshots/route";
+import { db } from "@/lib/db";
 
 const signer = signerFromSeed(TEST_SNAPSHOT_SEED);
 const SHA_COMMON = "a".repeat(64);
@@ -20,8 +21,8 @@ const later = (s: number) => new Date(T0.getTime() + s * 1000);
 /** Three hosts: SHA_COMMON on all of them, SHA_RARE on one. */
 async function fleet(tenantId: string) {
   const agents = [await createTestAgent(tenantId), await createTestAgent(tenantId), await createTestAgent(tenantId)];
-  for (const a of agents) await recordObservations(prisma, tenantId, a.id, T0, [{ kind: "sha256", key: SHA_COMMON }]);
-  await recordObservations(prisma, tenantId, agents[0].id, T0, [{ kind: "sha256", key: SHA_RARE }]);
+  for (const a of agents) await recordObservations(db, tenantId, a.id, T0, [{ kind: "sha256", key: SHA_COMMON }]);
+  await recordObservations(db, tenantId, agents[0].id, T0, [{ kind: "sha256", key: SHA_RARE }]);
   return agents;
 }
 
@@ -114,7 +115,7 @@ describe("snapshot delivery (real database)", () => {
     const t = await createTestTenant();
     const agents = await fleet(t.id);
     for (let i = 0; i < 9; i++) {
-      for (const a of agents) await recordObservations(prisma, t.id, a.id, T0, [{ kind: "sha256", key: String(i).repeat(64) }]);
+      for (const a of agents) await recordObservations(db, t.id, a.id, T0, [{ kind: "sha256", key: String(i).repeat(64) }]);
     }
     const p = { minHosts: 2, minHostsCovered: 2 };
     await publishCommonSetSnapshot(prisma, t.id, signer, T0, p);
@@ -131,7 +132,7 @@ describe("snapshot delivery (real database)", () => {
   it("builds nothing for a tenant with too few hosts, and refuses to truncate a huge set", async () => {
     const t = await createTestTenant();
     const a = await createTestAgent(t.id);
-    await recordObservations(prisma, t.id, a.id, T0, [{ kind: "sha256", key: SHA_COMMON }]);
+    await recordObservations(db, t.id, a.id, T0, [{ kind: "sha256", key: SHA_COMMON }]);
     expect(await publishCommonSetSnapshot(prisma, t.id, signer, T0, { minHosts: 1, minHostsCovered: 2 })).toMatchObject({
       status: "skipped",
       reason: expect.stringMatching(/only 1 hosts/),

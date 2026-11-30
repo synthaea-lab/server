@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
 import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { authenticateAgent, type AuthenticatedAgent } from "@/lib/access/agent-auth";
 import { acceptedOutcome, recordIngest, refusedOutcome, lagOf } from "@/lib/ingest/stats";
 import { acceptWellFormedEvents, parseEventBatch, type AcceptedEvents } from "@/lib/ingest/event-batch";
@@ -67,7 +68,7 @@ async function recordAcceptedBatch(
 ): Promise<void> {
   // Like the detection route: the agent must not retry a batch over a counter failure.
   try {
-    await recordSightings(prisma, agent.tenantId, agent.id, aggregateSightings(batch.items));
+    await recordSightings(db, agent.tenantId, agent.id, aggregateSightings(batch.items));
   } catch (error) {
     console.error("Prevalence update failed:", error);
   }

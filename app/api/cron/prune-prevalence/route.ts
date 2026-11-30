@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
 import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { positiveIntFromEnv } from "@/lib/env";
 import { pruneIngestStats } from "@/lib/ingest/stats";
 import {
@@ -28,7 +29,7 @@ export async function GET(req: NextRequest) {
     const maxRowsPerTenant = positiveIntFromEnv(process.env, "PREVALENCE_MAX_ROWS_PER_TENANT", DEFAULT_MAX_ROWS_PER_TENANT);
     const olderThan = new Date(Date.now() - retentionDays * DAY_MS);
 
-    const result = await prunePrevalence(prisma, { olderThan, maxRowsPerTenant });
+    const result = await prunePrevalence(db, { olderThan, maxRowsPerTenant });
     const ingestStatsExpired = await pruneIngestStats(prisma, new Date());
     return NextResponse.json({ ...result, ingestStatsExpired, retentionDays, maxRowsPerTenant, olderThan: olderThan.toISOString() });
   } catch (error) {

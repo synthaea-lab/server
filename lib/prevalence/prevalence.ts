@@ -1,4 +1,6 @@
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { and, count, countDistinct, desc, eq, gte, inArray, lt, max, min, or, sql, sum, type AnyColumn, type SQL } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { prevalenceSightings } from "@/lib/db/schema";
 
 /**
  * Fleet prevalence (issue #76, Layer 5): how many hosts of a tenant have
@@ -102,18 +104,22 @@ export function aggregateSightings(
   return Array.from(folded.values());
 }
 
-/** 7 bound parameters per row against Postgres's 32767 limit, with headroom. */
+/** 8 bound parameters per row against Postgres's 32767 limit, with headroom. */
 const ROWS_PER_STATEMENT = 1000;
+
+/** The value a conflicting insert proposed for `column`: Postgres's `excluded.<column>`, which the builder has no call for. */
+function excluded(column: AnyColumn): SQL {
+  return sql`excluded.${sql.identifier(column.name)}`;
+}
 
 /**
  * Writes sightings for `agentId`. `first_seen` only ever moves earlier and
  * `last_seen` later, so events arriving out of order (an agent flushing a
- * spool after an outage) cannot make something look newer than it is;
- * Prisma's upsert cannot express LEAST/GREATEST, hence SQL. `sightings` must
- * hold each `(kind, key)` once ([`aggregateSightings`]).
+ * spool after an outage) cannot make something look newer than it is.
+ * `sightings` must hold each `(kind, key)` once ([`aggregateSightings`]).
  */
 export async function recordSightings(
-  db: Pick<PrismaClient, "$executeRaw">,
+  db: Executor,
   tenantId: string,
   agentId: string,
   sightings: Sighting[]
@@ -121,23 +127,24 @@ export async function recordSightings(
   for (let i = 0; i < sightings.length; i += ROWS_PER_STATEMENT) {
     const rows = sightings
       .slice(i, i + ROWS_PER_STATEMENT)
-      .map(
-        (s) =>
-          Prisma.sql`(gen_random_uuid()::text, ${tenantId}, ${agentId}, ${s.kind}, ${s.key}, ${s.firstSeen}, ${s.lastSeen}, ${s.count})`
-      );
-    await db.$executeRaw(Prisma.sql`
-      INSERT INTO prevalence_sightings (id, tenant_id, agent_id, kind, key, first_seen, last_seen, count)
-      VALUES ${Prisma.join(rows)}
-      ON CONFLICT (tenant_id, kind, key, agent_id) DO UPDATE SET
-        first_seen = LEAST(prevalence_sightings.first_seen, EXCLUDED.first_seen),
-        last_seen = GREATEST(prevalence_sightings.last_seen, EXCLUDED.last_seen),
-        count = prevalence_sightings.count + EXCLUDED.count`);
+      .map((s) => ({ tenantId, agentId, kind: s.kind, key: s.key, firstSeen: s.firstSeen, lastSeen: s.lastSeen, count: s.count }));
+    await db
+      .insert(prevalenceSightings)
+      .values(rows)
+      .onConflictDoUpdate({
+        target: [prevalenceSightings.tenantId, prevalenceSightings.kind, prevalenceSightings.key, prevalenceSightings.agentId],
+        set: {
+          firstSeen: sql<Date>`least(${prevalenceSightings.firstSeen}, ${excluded(prevalenceSightings.firstSeen)})`,
+          lastSeen: sql<Date>`greatest(${prevalenceSightings.lastSeen}, ${excluded(prevalenceSightings.lastSeen)})`,
+          count: sql<number>`${prevalenceSightings.count} + ${excluded(prevalenceSightings.count)}`,
+        },
+      });
   }
 }
 
 /** Records that `agentId` showed each observation at `at` (one event's worth). */
 export async function recordObservations(
-  db: Pick<PrismaClient, "$executeRaw">,
+  db: Executor,
   tenantId: string,
   agentId: string,
   at: Date,
@@ -146,27 +153,41 @@ export async function recordObservations(
   await recordSightings(db, tenantId, agentId, aggregateSightings([{ at, observations }]));
 }
 
+/** What the fleet's sightings of one `(kind, key)` add up to: the columns of a {@link Prevalence}. */
+function prevalenceAggregates() {
+  return {
+    hostCount: count(),
+    eventCount: sum(prevalenceSightings.count).mapWith(Number),
+    firstSeen: min(prevalenceSightings.firstSeen),
+    lastSeen: max(prevalenceSightings.lastSeen),
+  };
+}
+
+type PrevalenceAggregates = { hostCount: number; eventCount: number | null; firstSeen: Date | null; lastSeen: Date | null };
+
+/** The aggregates as a {@link Prevalence}, or `null` when no sighting was folded into them. */
+function toPrevalence({ hostCount, eventCount, firstSeen, lastSeen }: PrevalenceAggregates): Prevalence | null {
+  if (hostCount === 0 || !firstSeen || !lastSeen) return null;
+  return { hostCount, eventCount: eventCount ?? 0, firstSeen, lastSeen };
+}
+
+function isKey({ kind, key }: Observation): SQL | undefined {
+  return and(eq(prevalenceSightings.kind, kind), eq(prevalenceSightings.key, key));
+}
+
+function isTenantSightingOf(tenantId: string, observation: Observation): SQL | undefined {
+  return and(eq(prevalenceSightings.tenantId, tenantId), isKey(observation));
+}
+
 /** The fleet's prevalence of one key, or `null` if this tenant has never seen it. */
 export async function getPrevalence(
-  db: Pick<PrismaClient, "prevalenceSighting">,
+  db: Executor,
   tenantId: string,
   kind: PrevalenceKind,
   key: string
 ): Promise<Prevalence | null> {
-  const agg = await db.prevalenceSighting.aggregate({
-    where: { tenantId, kind, key },
-    _count: { _all: true },
-    _sum: { count: true },
-    _min: { firstSeen: true },
-    _max: { lastSeen: true },
-  });
-  if (agg._count._all === 0 || !agg._min.firstSeen || !agg._max.lastSeen) return null;
-  return {
-    hostCount: agg._count._all,
-    eventCount: agg._sum.count ?? 0,
-    firstSeen: agg._min.firstSeen,
-    lastSeen: agg._max.lastSeen,
-  };
+  const [aggregates] = await db.select(prevalenceAggregates()).from(prevalenceSightings).where(isTenantSightingOf(tenantId, { kind, key }));
+  return aggregates ? toPrevalence(aggregates) : null;
 }
 
 /**
@@ -176,18 +197,19 @@ export async function getPrevalence(
  * must treat as a failure, not drop: a filter missing common hashes reads them as rare.
  */
 export async function getCommonHashes(
-  db: Pick<PrismaClient, "$queryRaw">,
+  db: Executor,
   tenantId: string,
   minHosts: number,
   limit: number
 ): Promise<{ hashes: string[]; truncated: boolean }> {
-  const rows = await db.$queryRaw<{ key: string }[]>(Prisma.sql`
-    SELECT key FROM prevalence_sightings
-    WHERE tenant_id = ${tenantId} AND kind = 'sha256'
-    GROUP BY key
-    HAVING COUNT(*) >= ${minHosts}
-    ORDER BY COUNT(*) DESC, key
-    LIMIT ${limit + 1}`);
+  const rows = await db
+    .select({ key: prevalenceSightings.key })
+    .from(prevalenceSightings)
+    .where(and(eq(prevalenceSightings.tenantId, tenantId), eq(prevalenceSightings.kind, "sha256")))
+    .groupBy(prevalenceSightings.key)
+    .having(gte(count(), minHosts))
+    .orderBy(desc(count()), prevalenceSightings.key)
+    .limit(limit + 1);
   return { hashes: rows.slice(0, limit).map((r) => r.key), truncated: rows.length > limit };
 }
 
@@ -197,13 +219,12 @@ export async function getCommonHashes(
  * agents with at least one sighting of any kind, so a host whose events carried nothing
  * countable is not counted.
  */
-export async function countReportingHosts(
-  db: Pick<PrismaClient, "$queryRaw">,
-  tenantId: string
-): Promise<number> {
-  const rows = await db.$queryRaw<{ hosts: bigint }[]>(Prisma.sql`
-    SELECT COUNT(DISTINCT agent_id) AS hosts FROM prevalence_sightings WHERE tenant_id = ${tenantId}`);
-  return Number(rows[0]?.hosts ?? 0);
+export async function countReportingHosts(db: Executor, tenantId: string): Promise<number> {
+  const [row] = await db
+    .select({ hosts: countDistinct(prevalenceSightings.agentId) })
+    .from(prevalenceSightings)
+    .where(eq(prevalenceSightings.tenantId, tenantId));
+  return row?.hosts ?? 0;
 }
 
 /** Row cap for one `(kind, key)` pivot — a hash that somehow showed up on every
@@ -226,17 +247,22 @@ export type SightingsPage = {
  * silent cut a console would read as the whole fleet.
  */
 export async function getSightingsOf(
-  db: Pick<PrismaClient, "prevalenceSighting">,
+  db: Executor,
   tenantId: string,
   kind: PrevalenceKind,
   key: string
 ): Promise<SightingsPage | null> {
-  const rows = await db.prevalenceSighting.findMany({
-    where: { tenantId, kind, key },
-    select: { agentId: true, firstSeen: true, lastSeen: true, count: true },
-    orderBy: { lastSeen: "desc" },
-    take: MAX_PIVOT_HOSTS + 1,
-  });
+  const rows = await db
+    .select({
+      agentId: prevalenceSightings.agentId,
+      firstSeen: prevalenceSightings.firstSeen,
+      lastSeen: prevalenceSightings.lastSeen,
+      count: prevalenceSightings.count,
+    })
+    .from(prevalenceSightings)
+    .where(isTenantSightingOf(tenantId, { kind, key }))
+    .orderBy(desc(prevalenceSightings.lastSeen))
+    .limit(MAX_PIVOT_HOSTS + 1);
   if (rows.length === 0) return null;
   const truncated = rows.length > MAX_PIVOT_HOSTS;
   return { sightings: truncated ? rows.slice(0, MAX_PIVOT_HOSTS) : rows, truncated };
@@ -267,7 +293,7 @@ export function lookedUpKeys(observations: Observation[]): Observation[] {
  * the result, which a caller must not read as "never seen").
  */
 export async function getPrevalenceBatch(
-  db: Pick<PrismaClient, "prevalenceSighting">,
+  db: Executor,
   tenantId: string,
   observations: Observation[]
 ): Promise<Map<string, Prevalence>> {
@@ -275,22 +301,14 @@ export async function getPrevalenceBatch(
   const found = new Map<string, Prevalence>();
   if (keys.length === 0) return found;
 
-  const rows = await db.prevalenceSighting.groupBy({
-    by: ["kind", "key"],
-    where: { tenantId, OR: keys.map(({ kind, key }) => ({ kind, key })) },
-    _count: { _all: true },
-    _sum: { count: true },
-    _min: { firstSeen: true },
-    _max: { lastSeen: true },
-  });
-  for (const row of rows) {
-    if (!row._min.firstSeen || !row._max.lastSeen) continue;
-    found.set(prevalenceKey(row.kind as PrevalenceKind, row.key), {
-      hostCount: row._count._all,
-      eventCount: row._sum.count ?? 0,
-      firstSeen: row._min.firstSeen,
-      lastSeen: row._max.lastSeen,
-    });
+  const rows = await db
+    .select({ kind: prevalenceSightings.kind, key: prevalenceSightings.key, ...prevalenceAggregates() })
+    .from(prevalenceSightings)
+    .where(and(eq(prevalenceSightings.tenantId, tenantId), or(...keys.map(isKey))))
+    .groupBy(prevalenceSightings.kind, prevalenceSightings.key);
+  for (const { kind, key, ...aggregates } of rows) {
+    const prevalence = toPrevalence(aggregates);
+    if (prevalence) found.set(prevalenceKey(kind as PrevalenceKind, key), prevalence);
   }
   return found;
 }
@@ -373,28 +391,30 @@ export type PruneResult = { expired: number; overCap: number };
  *    down to the cap, so one tenant flooding the table cannot starve the rest.
  */
 export async function prunePrevalence(
-  db: Pick<PrismaClient, "prevalenceSighting" | "$executeRaw">,
+  db: Executor,
   opts: { olderThan: Date; maxRowsPerTenant: number }
 ): Promise<PruneResult> {
-  const expired = (
-    await db.prevalenceSighting.deleteMany({ where: { lastSeen: { lt: opts.olderThan } } })
-  ).count;
+  const expired = (await db.delete(prevalenceSightings).where(lt(prevalenceSightings.lastSeen, opts.olderThan))).rowCount ?? 0;
 
   let overCap = 0;
-  const perTenant = await db.prevalenceSighting.groupBy({
-    by: ["tenantId"],
-    _count: { _all: true },
-  });
-  for (const { tenantId, _count } of perTenant) {
-    if (_count._all <= opts.maxRowsPerTenant) continue;
-    // Keep the newest `maxRowsPerTenant`; everything past that offset goes.
-    overCap += await db.$executeRaw`
-      DELETE FROM prevalence_sightings WHERE id IN (
-        SELECT id FROM prevalence_sightings
-        WHERE tenant_id = ${tenantId}
-        ORDER BY last_seen DESC, id
-        OFFSET ${opts.maxRowsPerTenant})`;
+  const perTenant = await db
+    .select({ tenantId: prevalenceSightings.tenantId, rows: count() })
+    .from(prevalenceSightings)
+    .groupBy(prevalenceSightings.tenantId);
+  for (const { tenantId, rows } of perTenant) {
+    if (rows <= opts.maxRowsPerTenant) continue;
+    overCap += await deleteOldestPastCap(db, tenantId, opts.maxRowsPerTenant);
   }
   return { expired, overCap };
 }
 
+/** Keeps the tenant's newest `cap` sightings; everything past that offset goes. Returns how many went. */
+async function deleteOldestPastCap(db: Executor, tenantId: string, cap: number): Promise<number> {
+  const pastCap = db
+    .select({ id: prevalenceSightings.id })
+    .from(prevalenceSightings)
+    .where(eq(prevalenceSightings.tenantId, tenantId))
+    .orderBy(desc(prevalenceSightings.lastSeen), prevalenceSightings.id)
+    .offset(cap);
+  return (await db.delete(prevalenceSightings).where(inArray(prevalenceSightings.id, pastCap))).rowCount ?? 0;
+}

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { getSightingsOf, PREVALENCE_KINDS, type PrevalenceKind } from "@/lib/prevalence/prevalence";
 import { hashPivot, sortGraph, type PivotKind } from "@/lib/graph";
@@ -48,7 +48,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "Missing 'key' query parameter" }, { status: 400 });
     }
 
-    const page = await getSightingsOf(prisma, tenantId, kind as PrevalenceKind, key);
+    const page = await getSightingsOf(db, tenantId, kind as PrevalenceKind, key);
     if (!page) return NextResponse.json({ nodes: [], edges: [], truncated: false });
 
     const graph = sortGraph(hashPivot(kind as PivotKind, key, page.sightings));

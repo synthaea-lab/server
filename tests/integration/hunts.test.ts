@@ -21,6 +21,7 @@ import {
 import { dueHunts, pruneHuntRuns, runHunt } from "@/lib/hunt/runner";
 import { recordObservations } from "@/lib/prevalence/prevalence";
 import { Prisma } from "@prisma/client";
+import { db } from "@/lib/db";
 
 const HOUR = 3_600_000;
 const query = { version: 1, lastHours: 24, techniques: ["T1059"] };
@@ -408,8 +409,8 @@ describe("POST /api/hunts/[id]/graduate (#618)", () => {
     const common = "c".repeat(64);
     const rare = "d".repeat(64);
     const at = new Date();
-    for (const agent of agents) await recordObservations(prisma, tenant.id, agent.id, at, [{ kind: "sha256", key: common }]);
-    await recordObservations(prisma, tenant.id, agents[0].id, at, [{ kind: "domain", key: "c2.evil.example" }]);
+    for (const agent of agents) await recordObservations(db, tenant.id, agent.id, at, [{ kind: "sha256", key: common }]);
+    await recordObservations(db, tenant.id, agents[0].id, at, [{ kind: "domain", key: "c2.evil.example" }]);
     for (const [sha256, image] of [[common, "/usr/bin/wget"], [rare, "/tmp/dropper"]]) {
       await createTestDetection(tenant.id, agents[0].id, {
         technique: "T1105",

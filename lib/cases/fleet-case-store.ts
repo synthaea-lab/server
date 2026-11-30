@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { candidateHashes, type FleetGroup, joinDetections } from "@/lib/cases/fleet-case";
+import { db } from "@/lib/db";
 import { loadFleetPrevalence } from "@/lib/prevalence/fleet";
 import { ranksAtLeast } from "@/lib/cases/severity";
 
@@ -38,7 +39,9 @@ export async function joinOneTenant(tx: Prisma.TransactionClient, tenantId: stri
     take: JOIN_BATCH_SIZE,
   });
   const moreWorkLikely = detections.length === JOIN_BATCH_SIZE;
-  const prevalence = await loadFleetPrevalence(tx, tenantId, candidateHashes(detections));
+  // A read on Drizzle's client, outside `tx`: prevalence has moved, and a transaction never spans the
+  // two clients. Nothing in `tx` writes sightings, so it reads what it read inside.
+  const prevalence = await loadFleetPrevalence(db, tenantId, candidateHashes(detections));
   const groups = joinDetections(detections, prevalence);
 
   let fleetCasesCreated = 0;
