@@ -63,6 +63,23 @@ describe("loadDetectionFeed (real database)", () => {
     expect(seen).toEqual(expected.map((d) => d.id));
   });
 
+  it("loses no detection when the last one of a page leaves the filter before the next page", async () => {
+    const tenant = await createTestTenant();
+    const agent = await createTestAgent(tenant.id);
+    const case_ = await createTestCase(tenant.id);
+    const rows = [];
+    for (const minute of [3, 2, 1]) rows.push(await createTestDetection(tenant.id, agent.id, { timestamp: at(minute) }));
+    const ungrouped: FeedFilter = { ...everything, ungrouped: true };
+
+    const first = await loadDetectionFeed(db, tenant.id, ungrouped, 1);
+    expect(first.rows.map((row) => row.id)).toEqual([rows[0].id]);
+    // Grouped into a case between two page loads: it no longer matches the ungrouped view.
+    await prisma.detection.update({ where: { id: rows[0].id }, data: { caseId: case_.id } });
+    const second = await loadDetectionFeed(db, tenant.id, first.older ?? everything, 1);
+
+    expect(second.rows.map((row) => row.id)).toEqual([rows[1].id]);
+  });
+
   it("answers an empty page for a page start no detection has", async () => {
     const tenant = await createTestTenant();
     await createTestDetection(tenant.id, (await createTestAgent(tenant.id)).id);

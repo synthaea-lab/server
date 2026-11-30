@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, lt, lte, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lt, or } from "drizzle-orm";
 import type { Executor } from "@/lib/db";
 import { agents, detections } from "@/lib/db/schema";
 import { detectionTitle } from "@/lib/detections/view";
@@ -96,12 +96,10 @@ async function loadFeedRows(db: Executor, tenantId: string, filter: FeedFilter, 
         eq(detections.tenantId, tenantId),
         filter.severity ? eq(detections.severity, filter.severity) : undefined,
         filter.ungrouped ? isNull(detections.caseId) : undefined,
-        start ? atOrAfterInFeedOrder(start) : undefined
+        start ? afterInFeedOrder(start) : undefined
       )
     )
     .orderBy(desc(detections.timestamp), desc(detections.id))
-    // A page start is the detection the previous page ended on: it is listed here first, and skipped.
-    .offset(start ? 1 : 0)
     .limit(limit);
 }
 
@@ -114,11 +112,14 @@ async function pageStart(db: Executor, after: string): Promise<FeedPosition | un
 }
 
 /**
- * The detections at `start` or after it in the feed's order (newest first, then by id): a cursor
+ * The detections strictly after `start` in the feed's order (newest first, then by id): a cursor
  * on the id, not a timestamp bound, so detections of one moment are neither skipped nor repeated.
+ * Strictly after, not "from it, then skip one": the start (the previous page's last row) may no
+ * longer match the filter (grouped since, on the ungrouped view), and skipping it then dropped a
+ * real detection from the page.
  */
-function atOrAfterInFeedOrder(start: FeedPosition) {
-  return or(lt(detections.timestamp, start.timestamp), and(eq(detections.timestamp, start.timestamp), lte(detections.id, start.id)));
+function afterInFeedOrder(start: FeedPosition) {
+  return or(lt(detections.timestamp, start.timestamp), and(eq(detections.timestamp, start.timestamp), lt(detections.id, start.id)));
 }
 
 /** The hostname of each host the detections were seen on. */
