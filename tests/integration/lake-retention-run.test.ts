@@ -49,6 +49,20 @@ const deletions = () => prisma.lakeDeletion.findMany();
 
 type DatabaseFailures = { insert?: (n: number) => boolean; update?: boolean; seen?: (call: "create" | "update") => void };
 
+/**
+ * A query chain (`insert(t).values(v).returning(…)`) that fails when it is awaited, as a real
+ * query does when the database is down. Failing earlier, at `insert()`, would leave a rejected
+ * promise no one awaits while the code under test fails on the chain instead.
+ */
+function failingQuery(message: string): unknown {
+  const chain: unknown = new Proxy(() => chain, {
+    get: (_target, property) =>
+      property === "then" ? (_resolve: unknown, reject: (error: Error) => void) => reject(new Error(message)) : () => chain,
+    apply: () => chain,
+  });
+  return chain;
+}
+
 /** `db`, with its n-th insert or every update failing as if the database were down; `seen` hears each one. */
 function databaseFailing({ insert, update, seen }: DatabaseFailures): Db {
   let inserts = 0;
@@ -56,11 +70,11 @@ function databaseFailing({ insert, update, seen }: DatabaseFailures): Db {
     get(target, property) {
       if (property === "insert") {
         seen?.("create");
-        if (insert?.(++inserts)) return () => Promise.reject(new Error("db down (create)"));
+        if (insert?.(++inserts)) return () => failingQuery("db down (create)");
       }
       if (property === "update") {
         seen?.("update");
-        if (update) return () => Promise.reject(new Error("db down (update)"));
+        if (update) return () => failingQuery("db down (update)");
       }
       const value = Reflect.get(target, property, target);
       return typeof value === "function" ? value.bind(target) : value;

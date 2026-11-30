@@ -24,8 +24,25 @@ export type Executor = Db | Tx;
 
 const cache = globalThis as unknown as { synthaeaPool?: Pool };
 
+/**
+ * A connection the database ends on its own (a transaction past its time limit, a database
+ * restart) emits `error` on its client. Unheard, Node takes that for an uncaught exception and the
+ * server process exits; the query running on it fails on its own, so here it is only logged. An
+ * idle client's error reaches the pool's own `error` event, heard the same way.
+ */
+function logConnectionLoss(error: Error): void {
+  console.error("database connection lost:", error.message);
+}
+
+function openPool(): Pool {
+  const opened = new Pool({ connectionString: process.env.DATABASE_URL });
+  opened.on("error", logConnectionLoss);
+  opened.on("connect", (client) => client.on("error", logConnectionLoss));
+  return opened;
+}
+
 function pool(): Pool {
-  cache.synthaeaPool ??= new Pool({ connectionString: process.env.DATABASE_URL });
+  cache.synthaeaPool ??= openPool();
   return cache.synthaeaPool;
 }
 
