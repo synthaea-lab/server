@@ -12,6 +12,7 @@ import { DefinitionList } from "@/components/ui/DefinitionList";
 import { Footnote, PageHeader, Section } from "@/components/ui/Page";
 import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
 import { HostLink } from "@/components/EntityLinks";
+import { CaseStatusActions } from "@/components/CaseStatusActions";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Fleet case" };
@@ -31,7 +32,7 @@ export default async function FleetCasePage({ params }: { params: { id: string }
   return (
     <div>
       <PageHeader
-        back={{ href: "/console/fleet-cases", label: "Fleet cases" }}
+        back={{ href: "/console/cases", label: "Cases" }}
         title={`Fleet case ${fleetCase.id.slice(0, 8)}`}
         meta={
           <>
@@ -40,6 +41,7 @@ export default async function FleetCasePage({ params }: { params: { id: string }
           </>
         }
         description="Detections of several hosts, joined on what they share."
+        actions={<CaseStatusActions kind="fleet_case" id={fleetCase.id} status={fleetCase.status} />}
       />
 
       <DefinitionList

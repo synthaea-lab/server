@@ -15,10 +15,3 @@ export type CaseView = (typeof CASE_VIEWS)[number];
 export function caseView(param: string | string[] | undefined): CaseView {
   return CASE_VIEWS.find((view) => view.key === param) ?? CASE_VIEWS[0];
 }
-
-/** How many cases each view holds, from a count per stored status. */
-export function countByView(byStatus: Record<string, number>): Record<CaseView["key"], number> {
-  const total = Object.values(byStatus).reduce((sum, n) => sum + n, 0);
-  const sum = (statuses: readonly string[]) => statuses.reduce((n, status) => n + (byStatus[status] ?? 0), 0);
-  return { open: sum(CASE_VIEWS[0].statuses), closed: sum(CASE_VIEWS[1].statuses), all: total };
-}

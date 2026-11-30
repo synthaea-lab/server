@@ -2,100 +2,122 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { prisma } from "@/lib/prisma";
 import { requireConsoleTenant } from "@/lib/access/console-session";
-import { CASE_VIEWS, caseView, countByView } from "@/lib/cases/case-views";
+import { CASE_VIEWS, caseView, type CaseView } from "@/lib/cases/case-views";
+import { loadQueue, QUEUE_LIMIT, queueHref, type Queue, type QueueItem } from "@/lib/cases/queue";
+import { severityTone } from "@/lib/ui/tone";
 import { formatAge, formatTime } from "@/lib/ui/time";
 import { NoOrganization } from "@/components/NoOrganization";
-import { CaseTabs } from "@/components/CaseTabs";
-import { CaseStatusBadge, SeverityBadge } from "@/components/StateBadges";
+import { CasePreview } from "@/components/cases/CasePreview";
+import { CaseStatusBadge } from "@/components/StateBadges";
+import { Badge, Dot } from "@/components/ui/Badge";
 import { EmptyState, Footnote, PageHeader } from "@/components/ui/Page";
-import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
 
 // Read per request: the session needs a database, which does not exist at build time.
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Cases" };
 
-/** The most cases one view lists, newest first. */
-const LIST_LIMIT = 100;
+type Params = { view?: string | string[]; case?: string | string[]; fleet?: string | string[] };
 
-export default async function CasesPage({ searchParams = {} }: { searchParams?: { view?: string | string[] } }) {
+/**
+ * The triage queue: every case, host and fleet, most severe first, with the chosen one previewed
+ * beside the list so an analyst reads, decides and moves on without leaving it. A row is a link
+ * (`?case=` / `?fleet=`), so a chosen case can be shared.
+ */
+export default async function CasesPage({ searchParams }: { searchParams: Params }) {
   const caller = await requireConsoleTenant();
   if ("noOrganization" in caller) return <NoOrganization />;
-  const { tenantId } = caller;
   const view = caseView(searchParams.view);
-  const now = new Date();
-
-  const [cases, byStatus] = await Promise.all([
-    prisma.case.findMany({
-      where: { tenantId, ...(view.statuses && { status: { in: [...view.statuses] } }) },
-      orderBy: { createdAt: "desc" },
-      take: LIST_LIMIT,
-      include: { _count: { select: { detections: true } } },
-    }),
-    prisma.case.groupBy({ by: ["status"], where: { tenantId }, _count: { _all: true } }),
-  ]);
-  const counts = countByView(Object.fromEntries(byStatus.map((row) => [row.status, row._count._all])));
+  const queue = await loadQueue(prisma, caller.tenantId, view);
+  const selected = chosen(queue.items, searchParams) ?? queue.items[0] ?? null;
 
   return (
     <div>
-      <PageHeader title="Cases" description="A host's detections, grouped into one incident to investigate. Detections of several hosts that share a file or an account are joined in fleet cases." />
-      <CaseTabs current="/console/cases" />
-      <nav aria-label="Case status" className="mb-4 flex gap-1.5">
-        {CASE_VIEWS.map((option) => (
-          <Link
-            key={option.key}
-            href={option.key === "open" ? "/console/cases" : `/console/cases?view=${option.key}`}
-            aria-current={option.key === view.key ? "page" : undefined}
-            className={`rounded-full px-3 py-1 text-xs font-medium ring-1 ring-inset transition-colors ${
-              option.key === view.key ? "bg-fg text-canvas ring-fg" : "text-fg-muted ring-line-strong hover:text-fg"
-            }`}
-          >
-            {option.label} <span className="ml-1 tabular-nums opacity-70">{counts[option.key]}</span>
-          </Link>
-        ))}
-      </nav>
-
-      {cases.length === 0 ? (
-        <EmptyState title={view.key === "open" ? "No open case" : "No cases yet"}>
-          Cases appear here when the agents&apos; detections on a host are grouped.
-        </EmptyState>
+      <PageHeader title="Cases" description="A host's detections grouped into one incident, and detections of several hosts joined on a file or an account they share. Most severe first." />
+      <ViewChips view={view} queue={queue} />
+      {queue.items.length === 0 || !selected ? (
+        <EmptyState title={view.key === "open" ? "No open case" : "No case in this view"}>Cases appear here when the agents&apos; detections on a host are grouped.</EmptyState>
       ) : (
-        <Table label="Cases">
-          <THead>
-            <Th>Severity</Th>
-            <Th>Case</Th>
-            <Th>Status</Th>
-            <Th align="right">Detections</Th>
-            <Th align="right">Opened</Th>
-            <Th align="right">Updated</Th>
-          </THead>
-          <TBody>
-            {cases.map((case_) => (
-              <Tr key={case_.id}>
-                <Td>
-                  <SeverityBadge severity={case_.severity} />
-                </Td>
-                <Td className="max-w-xl">
-                  <Link href={`/console/cases/${case_.id}`} className="font-medium text-fg hover:text-accent">
-                    {case_.title}
-                  </Link>
-                  {case_.description && <p className="mt-0.5 line-clamp-1 text-xs text-fg-subtle">{case_.description}</p>}
-                </Td>
-                <Td>
-                  <CaseStatusBadge status={case_.status} />
-                </Td>
-                <Td numeric>{case_._count.detections}</Td>
-                <Td className="whitespace-nowrap text-right text-xs" title={formatTime(case_.createdAt)}>
-                  {formatAge(case_.createdAt, now)}
-                </Td>
-                <Td className="whitespace-nowrap text-right text-xs" title={formatTime(case_.updatedAt)}>
-                  {formatAge(case_.updatedAt, now)}
-                </Td>
-              </Tr>
-            ))}
-          </TBody>
-        </Table>
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+          <QueueList items={queue.items} view={view} selected={selected} now={new Date()} />
+          <CasePreview tenantId={caller.tenantId} item={selected} />
+        </div>
       )}
-      {cases.length === LIST_LIMIT && <Footnote>Only the {LIST_LIMIT} newest cases of this view are listed.</Footnote>}
+      {queue.truncated && <Footnote>Only the {QUEUE_LIMIT} newest cases of each kind are read for this view.</Footnote>}
     </div>
+  );
+}
+
+function single(param: string | string[] | undefined): string | undefined {
+  return typeof param === "string" ? param : undefined;
+}
+
+/** The row the query string names, when it is in this view. */
+function chosen(items: QueueItem[], params: Params): QueueItem | undefined {
+  const wanted = { case: single(params.case), fleet_case: single(params.fleet) };
+  return items.find((item) => item.id === wanted[item.kind]);
+}
+
+function ViewChips({ view, queue }: { view: CaseView; queue: Queue }) {
+  return (
+    <nav aria-label="Case status" className="mb-4 flex gap-1.5">
+      {CASE_VIEWS.map((option) => (
+        <Link
+          key={option.key}
+          href={queueHref(option.key, null)}
+          aria-current={option.key === view.key ? "page" : undefined}
+          className={`rounded-full px-3 py-1 text-xs font-medium ring-1 ring-inset transition-colors ${
+            option.key === view.key ? "bg-fg text-canvas ring-fg" : "text-fg-muted ring-line-strong hover:text-fg"
+          }`}
+        >
+          {option.label} <span className="ml-1 tabular-nums opacity-70">{queue.counts[option.key]}</span>
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
+function QueueList({ items, view, selected, now }: { items: QueueItem[]; view: CaseView; selected: QueueItem; now: Date }) {
+  return (
+    <ol aria-label="Case queue" className="divide-y divide-line self-start overflow-hidden rounded-lg border border-line bg-surface shadow-panel">
+      {items.map((item) => (
+        <li key={`${item.kind}-${item.id}`}>
+          <QueueRow item={item} view={view} active={selected.kind === item.kind && selected.id === item.id} now={now} />
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function QueueRow({ item, view, active, now }: { item: QueueItem; view: CaseView; active: boolean; now: Date }) {
+  return (
+    <Link
+      href={queueHref(view.key, item)}
+      scroll={false}
+      aria-current={active ? "true" : undefined}
+      className={`relative flex items-start gap-3 px-4 py-3 transition-colors ${active ? "bg-raised" : "hover:bg-raised/50"}`}
+    >
+      {active && <span aria-hidden className="absolute inset-y-0 left-0 w-0.5 bg-accent" />}
+      <span className="mt-1.5">
+        <Dot tone={severityTone(item.severity)} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm font-medium text-fg">{item.title}</span>
+        <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-subtle">
+          <span>{item.severity}</span>
+          <span aria-hidden>·</span>
+          {item.kind === "fleet_case" ? <Badge tone="accent">Fleet · {item.hosts.count} hosts</Badge> : <span className="font-mono">{item.hosts.first?.hostname ?? "host"}</span>}
+          <span aria-hidden>·</span>
+          <span>
+            {item.detections} detection{item.detections === 1 ? "" : "s"}
+          </span>
+        </span>
+      </span>
+      <span className="flex shrink-0 flex-col items-end gap-1.5">
+        <CaseStatusBadge status={item.status} />
+        <span className="text-2xs text-fg-subtle" title={formatTime(item.createdAt)}>
+          {formatAge(item.createdAt, now)}
+        </span>
+      </span>
+    </Link>
   );
 }

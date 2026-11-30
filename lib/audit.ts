@@ -4,6 +4,7 @@ import { Prisma, PrismaClient } from "@prisma/client";
 export type AuditAction =
   | "agent.ring.assignment"
   | "case.narrative.generate"
+  | "case.status.change"
   | "content.ioc_feed.stage"
   | "content.release.auto_halt"
   | "content.release.create"
