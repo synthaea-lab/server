@@ -1,5 +1,5 @@
 import type { Case, PrismaClient } from "@prisma/client";
-import { UNSETTLED_CASE_STATUSES } from "@/lib/console/overview";
+import { UNSETTLED_CASE_STATUSES } from "@/lib/cases/unsettled";
 import { detectionTitle } from "@/lib/detections/view";
 
 /**

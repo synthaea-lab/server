@@ -7,6 +7,7 @@ import { caseEntities, type CaseEntities } from "@/lib/cases/case-entities";
 import { formatAge, formatTime } from "@/lib/ui/time";
 import { NoOrganization } from "@/components/NoOrganization";
 import { CaseStatusActions } from "@/components/CaseStatusActions";
+import { LiveUpdates } from "@/components/LiveUpdates";
 import { GenerateNarrativeButton } from "@/components/GenerateNarrativeButton";
 import { HostLink } from "@/components/EntityLinks";
 import { CaseStatusBadge, SeverityBadge } from "@/components/StateBadges";
@@ -92,7 +93,12 @@ function CaseHeader({ detail }: { detail: CaseDetail }) {
         </>
       }
       description={case_.description}
-      actions={<CaseStatusActions kind="case" id={case_.id} status={case_.status} />}
+      actions={
+        <div className="flex flex-col items-end gap-3">
+          <CaseStatusActions kind="case" id={case_.id} status={case_.status} />
+          <LiveUpdates />
+        </div>
+      }
     />
   );
 }

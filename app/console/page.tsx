@@ -2,19 +2,21 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { prisma } from "@/lib/prisma";
 import { requireConsoleTenant } from "@/lib/access/console-session";
-import { loadOverview, type Overview } from "@/lib/console/overview";
+import { loadFleet } from "@/lib/fleet/fleet";
+import { loadFleetPosture, type FleetPosture, type HostPosture } from "@/lib/fleet/posture";
+import { countByStatus } from "@/lib/fleet/view";
 import { queueHref } from "@/lib/cases/queue";
-import { FLEET_STATUS_LABEL, FLEET_STATUS_ORDER, FLEET_STATUS_TONE } from "@/lib/fleet/view";
-import { ROLLOUT_LABEL, ROLLOUT_TONE } from "@/lib/content/ring-view";
-import { SEVERITY_ORDER, severityTone } from "@/lib/ui/tone";
+import { loadDetectionFeed, type FeedRow } from "@/lib/detections/feed";
+import { severityTone, type Tone } from "@/lib/ui/tone";
 import { formatAge, formatTime } from "@/lib/ui/time";
 import { NoOrganization } from "@/components/NoOrganization";
-import { CaseStatusBadge, HostStatusBadge, SeverityBadge } from "@/components/StateBadges";
-import { Badge, Dot } from "@/components/ui/Badge";
-import { EmptyState, PageHeader, Panel, Section } from "@/components/ui/Page";
-import { Stat } from "@/components/ui/Stat";
-import { loadDetectionFeed, type FeedRow } from "@/lib/detections/feed";
 import { HostLink } from "@/components/EntityLinks";
+import { SeverityBadge } from "@/components/StateBadges";
+import { FleetMap } from "@/components/home/FleetMap";
+import { KillChain } from "@/components/home/KillChain";
+import { LiveUpdates } from "@/components/LiveUpdates";
+import { Dot } from "@/components/ui/Badge";
+import { EmptyState, Footnote, Panel, Section } from "@/components/ui/Page";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Home" };
@@ -22,168 +24,118 @@ export const metadata: Metadata = { title: "Home" };
 /** How many detections the home page lists; the feed has the rest. */
 const LATEST_DETECTIONS = 8;
 
+/** The fleet, and who in it is under attack: the first thing an analyst or an operator needs to know. */
 export default async function HomePage() {
   const caller = await requireConsoleTenant();
   if ("noOrganization" in caller) return <NoOrganization />;
   const now = new Date();
-  const [overview, latest] = await Promise.all([
-    loadOverview(prisma, caller.tenantId, now),
+  const agents = await loadFleet(prisma, caller.tenantId, now);
+  const [posture, latest] = await Promise.all([
+    loadFleetPosture(prisma, caller.tenantId, agents),
     loadDetectionFeed(prisma, caller.tenantId, { severity: null, ungrouped: false, after: null }, LATEST_DETECTIONS),
   ]);
 
   return (
     <div>
-      <PageHeader title="Home" description="What needs a person now: the cases nobody has closed, the hosts that stopped reporting well, and the latest detections." />
-      <Stats overview={overview} />
-      <div className="mt-10 grid gap-10 lg:grid-cols-[3fr_2fr] lg:gap-8">
-        <TriageList overview={overview} now={now} />
-        <AttentionList overview={overview} now={now} />
+      <Headline posture={posture} />
+      <UnderAttack hosts={posture.underAttack} now={now} />
+      <Section title="Fleet" description="Every host. Filled tiles are under attack, in their threat's color; a colored dot alone is a host that is not reporting well.">
+        {posture.hosts.length === 0 ? (
+          <EmptyState title="No agents enrolled yet">An agent appears here after it enrolls and sends its first heartbeat.</EmptyState>
+        ) : (
+          <FleetMap hosts={posture.hosts} now={now} />
+        )}
+        {posture.truncated && <Footnote>The posture reads the newest open-case detections only; open the queue for every case.</Footnote>}
+      </Section>
+      <LatestDetections rows={latest.rows} now={now} />
+    </div>
+  );
+}
+
+/** One sentence and four numbers: how many hosts are under attack, not reporting, and fine. */
+function Headline({ posture }: { posture: FleetPosture }) {
+  const total = posture.hosts.length;
+  const attacked = posture.underAttack.length;
+  const counts = countByStatus(posture.hosts.map((h) => h.agent));
+  const quiet = posture.hosts.filter((h) => !h.threat && h.agent.status === "healthy").length;
+  return (
+    <header className="mb-10">
+      <div className="flex items-center justify-between gap-4">
+        <p className="text-xs font-medium uppercase tracking-wider text-fg-subtle">Fleet posture</p>
+        <LiveUpdates />
       </div>
-      <LatestDetections rows={latest.rows} />
-      <RingStrip overview={overview} />
-    </div>
+      <h1 className="mt-2 text-2xl font-semibold tracking-tight text-fg text-balance">
+        {attacked === 0 ? (
+          "No host is under attack."
+        ) : (
+          <>
+            <span className="text-danger">
+              {attacked} host{attacked === 1 ? " is" : "s are"} under attack
+            </span>{" "}
+            of {total}.
+          </>
+        )}
+      </h1>
+      <dl className="mt-5 flex flex-wrap gap-x-8 gap-y-3 text-sm">
+        <Figure tone="danger" label="Under attack" value={attacked} href="/console/cases" />
+        <Figure tone="warning" label="Not reporting well" value={counts.silent + counts.degraded} href="/console/hosts" />
+        <Figure tone="neutral" label="No health data" value={counts.no_beacon} href="/console/hosts" />
+        <Figure tone="success" label="Healthy and quiet" value={quiet} href="/console/hosts" />
+      </dl>
+    </header>
   );
 }
 
-function Stats({ overview }: { overview: Overview }) {
-  const bySeverity = SEVERITY_ORDER.filter((s) => overview.unsettledBySeverity[s])
-    .map((s) => `${overview.unsettledBySeverity[s]} ${s}`)
-    .join(" · ");
-  const worst = SEVERITY_ORDER.find((s) => overview.unsettledBySeverity[s]);
-  const { silent, degraded } = overview.hostsByStatus;
+function Figure({ tone, label, value, href }: { tone: Tone; label: string; value: number; href: string }) {
   return (
-    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-      <Stat
-        label="Open cases"
-        value={overview.unsettledCases}
-        tone={worst ? severityTone(worst) : "success"}
-        detail={bySeverity || "Nothing waiting"}
-        href="/console/cases"
-      />
-      <Stat label="Detections, last 24 h" value={overview.recentDetections} detail="Across every host" href="/console/hunts/search?source=detections&hours=24" />
-      <Stat
-        label="Hosts"
-        value={overview.hosts}
-        tone={silent ? "danger" : degraded ? "warning" : overview.hosts ? "success" : undefined}
-        detail={overview.hosts ? `${overview.hostsByStatus.healthy} healthy` : "No agent enrolled yet"}
-        href="/console/hosts"
-      />
-      <Stat
-        label="Need attention"
-        value={silent + degraded}
-        tone={silent + degraded ? "warning" : "success"}
-        detail={`${silent} silent · ${degraded} degraded`}
-        href="/console/hosts"
-      />
-    </div>
+    <Link href={href} className="group flex items-center gap-2">
+      <Dot tone={tone} />
+      <dt className="text-fg-muted group-hover:text-fg">{label}</dt>
+      <dd className="font-semibold tabular-nums text-fg">{value}</dd>
+    </Link>
   );
 }
 
-function TriageList({ overview, now }: { overview: Overview; now: Date }) {
+/** The hosts with an open case, worst first: how bad, how far the attack got, and where to start. */
+function UnderAttack({ hosts, now }: { hosts: HostPosture[]; now: Date }) {
+  if (hosts.length === 0) return null;
   return (
-    <Section
-      title="Cases to triage"
-      description="Open and investigating, most severe first."
-      aside={<Link href="/console/cases" className="text-xs font-medium text-accent hover:underline">All cases →</Link>}
-    >
-      {overview.triage.length === 0 ? (
-        <EmptyState title="No open case">A case opens when the agents&apos; detections on a host are grouped.</EmptyState>
-      ) : (
-        <Panel className="divide-y divide-line">
-          {overview.triage.map((item) => (
-            <Link key={`${item.kind}-${item.id}`} href={queueHref("open", item)} className="flex items-center gap-4 px-4 py-3 transition-colors hover:bg-raised/60">
-              <SeverityBadge severity={item.severity} />
-              <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">{item.title}</span>
-              {item.kind === "fleet_case" && <Badge tone="accent">Fleet</Badge>}
-              <CaseStatusBadge status={item.status} />
-              <span className="w-20 shrink-0 text-right text-xs text-fg-subtle" title={formatTime(item.createdAt)}>
-                {formatAge(item.createdAt, now)}
-              </span>
-            </Link>
-          ))}
-        </Panel>
-      )}
-    </Section>
-  );
-}
-
-function AttentionList({ overview, now }: { overview: Overview; now: Date }) {
-  return (
-    <Section
-      title="Hosts needing attention"
-      description="Silent, or degraded by a quiet sensor or lost telemetry."
-      aside={<Link href="/console/hosts" className="text-xs font-medium text-accent hover:underline">All hosts →</Link>}
-    >
-      {overview.attention.length === 0 ? (
-        <Panel className="p-4">
-          <ul className="space-y-2.5">
-            {FLEET_STATUS_ORDER.map((status) => (
-              <li key={status} className="flex items-center justify-between text-sm">
-                <span className="flex items-center gap-2 text-fg-muted">
-                  <Dot tone={FLEET_STATUS_TONE[status]} /> {FLEET_STATUS_LABEL[status]}
-                </span>
-                <span className="tabular-nums text-fg">{overview.hostsByStatus[status]}</span>
-              </li>
-            ))}
-          </ul>
-        </Panel>
-      ) : (
-        <Panel className="divide-y divide-line">
-          {overview.attention.map((agent) => (
-            <div key={agent.id} className="flex items-center gap-3 px-4 py-3">
-              <span className="min-w-0 flex-1 truncate">
-                <HostLink id={agent.id} hostname={agent.hostname} />
-              </span>
-              <HostStatusBadge status={agent.status} />
-              <span className="w-20 shrink-0 text-right text-xs text-fg-subtle" title={formatTime(new Date(agent.lastSeen))}>
-                {formatAge(new Date(agent.lastSeen), now)}
-              </span>
-            </div>
-          ))}
-        </Panel>
-      )}
-    </Section>
-  );
-}
-
-function RingStrip({ overview }: { overview: Overview }) {
-  return (
-    <Section
-      title="Content rollout"
-      description="The rule and model content each ring is offered."
-      aside={<Link href="/console/content" className="text-xs font-medium text-accent hover:underline">Content →</Link>}
-    >
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        {overview.rings.map((ring) => (
-          <Panel key={ring.ring} className="flex items-center justify-between px-4 py-3">
-            <div>
-              <p className="font-mono text-xs text-fg">{ring.ring}</p>
-              <p className="mt-1 text-xs text-fg-subtle">
-                {ring.servedVersion === null ? "nothing offered" : `v${ring.servedVersion}`} · {ring.agents} host{ring.agents === 1 ? "" : "s"}
-              </p>
-            </div>
-            <Badge tone={ROLLOUT_TONE[ring.rollout]} dot>
-              {ROLLOUT_LABEL[ring.rollout]}
-            </Badge>
-          </Panel>
+    <Section title="Under attack" description="Hosts with an open case, worst first. The bar is how far through the ATT&CK stages the detections reached.">
+      <Panel className="divide-y divide-line">
+        {hosts.map((host) => (
+          <div key={host.agent.id} className="grid grid-cols-[minmax(0,1.2fr)_auto_minmax(0,2fr)_auto_auto] items-center gap-4 px-4 py-3">
+            <HostLink id={host.agent.id} hostname={host.agent.hostname} />
+            {host.threat && <SeverityBadge severity={host.threat} />}
+            <KillChain reached={host.tactics} tone={severityTone(host.threat ?? "")} />
+            <span className="whitespace-nowrap text-xs text-fg-subtle" title={host.lastActivity ? formatTime(host.lastActivity) : undefined}>
+              {host.openCases} case{host.openCases === 1 ? "" : "s"} · {host.lastActivity ? formatAge(host.lastActivity, now) : "–"}
+            </span>
+            {host.latestCaseId ? (
+              <Link href={queueHref("open", { kind: "case", id: host.latestCaseId })} className="whitespace-nowrap text-xs font-medium text-accent hover:underline">
+                Triage →
+              </Link>
+            ) : (
+              <span />
+            )}
+          </div>
         ))}
-      </div>
+      </Panel>
     </Section>
   );
 }
 
-function LatestDetections({ rows }: { rows: FeedRow[] }) {
+/** A detection younger than this is marked as just in, so a live page shows what arrived. */
+const FRESH_MS = 2 * 60 * 1000;
+
+function LatestDetections({ rows, now }: { rows: FeedRow[]; now: Date }) {
   return (
-    <Section
-      title="Latest detections"
-      aside={<Link href="/console/detections" className="text-xs font-medium text-accent hover:underline">All detections →</Link>}
-    >
+    <Section title="Latest detections" aside={<Link href="/console/detections" className="text-xs font-medium text-accent hover:underline">All detections →</Link>}>
       {rows.length === 0 ? (
         <EmptyState title="No detection yet">Detections appear here as the agents upload them.</EmptyState>
       ) : (
         <Panel className="divide-y divide-line">
           {rows.map((row) => (
-            <div key={row.id} className="flex items-center gap-4 px-4 py-2.5 text-sm">
+            <div key={row.id} className={`flex items-center gap-4 px-4 py-2.5 text-sm ${now.getTime() - row.timestamp.getTime() < FRESH_MS ? "bg-accent/[0.07]" : ""}`}>
               <span className="w-36 shrink-0 text-xs text-fg-subtle">{formatTime(row.timestamp)}</span>
               <SeverityBadge severity={row.severity} />
               <span className="min-w-0 flex-1 truncate text-fg">{row.title ?? row.technique}</span>

@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { needingAttention } from "@/lib/console/overview";
 import { triageOrder } from "@/lib/cases/queue";
 
 const at = (iso: string) => new Date(iso);
@@ -21,17 +20,5 @@ describe("triageOrder", () => {
     ];
     expect(triageOrder(cases).map((c) => c.id)).toEqual(["low", "odd"]);
     expect(cases[0].id).toBe("odd");
-  });
-});
-
-describe("needingAttention", () => {
-  it("keeps silent and degraded hosts, in the order given", () => {
-    const agents = [
-      { id: "a", status: "silent" as const },
-      { id: "b", status: "healthy" as const },
-      { id: "c", status: "degraded" as const },
-      { id: "d", status: "no_beacon" as const },
-    ];
-    expect(needingAttention(agents).map((a) => a.id)).toEqual(["a", "c"]);
   });
 });

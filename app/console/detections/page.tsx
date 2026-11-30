@@ -11,6 +11,7 @@ import { SeverityBadge } from "@/components/StateBadges";
 import { LinkButton } from "@/components/ui/Button";
 import { EmptyState, PageHeader } from "@/components/ui/Page";
 import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
+import { LiveUpdates } from "@/components/LiveUpdates";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Detections" };
@@ -26,6 +27,7 @@ export default async function DetectionsPage({ searchParams }: { searchParams: P
   return (
     <div>
       <PageHeader
+        actions={<LiveUpdates />}
         title="Detections"
         description="Every detection the agents raised, newest first. A case groups a host's detections; the ungrouped ones are evidence no case holds yet."
       />

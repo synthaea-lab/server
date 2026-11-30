@@ -11,6 +11,7 @@ import { CasePreview, loadPreview } from "@/components/cases/CasePreview";
 import { CaseStatusBadge } from "@/components/StateBadges";
 import { Badge, Dot } from "@/components/ui/Badge";
 import { EmptyState, Footnote, PageHeader } from "@/components/ui/Page";
+import { LiveUpdates } from "@/components/LiveUpdates";
 
 // Read per request: the session needs a database, which does not exist at build time.
 export const dynamic = "force-dynamic";
@@ -33,7 +34,8 @@ export default async function CasesPage({ searchParams }: { searchParams: Params
 
   return (
     <div>
-      <PageHeader title="Cases" description="A host's detections grouped into one incident, and detections of several hosts joined on a file or an account they share. Most severe first." />
+      <PageHeader
+        actions={<LiveUpdates />} title="Cases" description="A host's detections grouped into one incident, and detections of several hosts joined on a file or an account they share. Most severe first." />
       <ViewChips view={view} queue={queue} />
       {!selected || !preview ? (
         <EmptyState title={view.key === "open" ? "No open case" : "No case in this view"}>Cases appear here when the agents&apos; detections on a host are grouped.</EmptyState>

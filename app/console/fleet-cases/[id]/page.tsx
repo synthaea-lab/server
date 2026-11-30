@@ -16,6 +16,7 @@ import { SpreadMap } from "@/components/story/SpreadMap";
 import { Timeline } from "@/components/story/Timeline";
 import { spreadOrder } from "@/lib/cases/spread";
 import { CaseStatusActions } from "@/components/CaseStatusActions";
+import { LiveUpdates } from "@/components/LiveUpdates";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Fleet case" };
@@ -44,7 +45,12 @@ export default async function FleetCasePage({ params }: { params: { id: string }
           </>
         }
         description="Detections of several hosts, joined on what they share."
-        actions={<CaseStatusActions kind="fleet_case" id={fleetCase.id} status={fleetCase.status} />}
+        actions={
+          <div className="flex flex-col items-end gap-3">
+            <CaseStatusActions kind="fleet_case" id={fleetCase.id} status={fleetCase.status} />
+            <LiveUpdates />
+          </div>
+        }
       />
 
       <DefinitionList
