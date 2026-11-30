@@ -1,5 +1,5 @@
-import type { PrismaClient } from "@prisma/client";
-import { fleetStatus, sensorsOf, lostRecently, type FleetStatus } from "@/lib/fleet/health";
+import type { NotificationChannel, Prisma, PrismaClient } from "@prisma/client";
+import { fleetStatus, sensorsOf, lostRecently, type FleetStatus, type SensorState } from "@/lib/fleet/health";
 import { enqueueForChannel, type NotifyEvent } from "./outbox";
 import { consoleUrl } from "./urls";
 import { findActiveSilentCases } from "@/lib/cases/silent-agent-case";
@@ -45,6 +45,31 @@ function isNotifyState(v: string | null | undefined): v is NotifyState {
   return v === "healthy" || v === "degraded" || v === "silent";
 }
 
+type HostEvent = Extract<Transition, { kind: "event" }>["event"];
+type HostChannel = Pick<NotificationChannel, "id" | "tenantId" | "events" | "cooldownSeconds">;
+type Tally = { evaluated: number; baselined: number; enqueued: number };
+
+/** What one tick works with: the same for every tenant and host it looks at. */
+interface Run {
+  db: PrismaClient;
+  now: Date;
+  env: Record<string, string | undefined>;
+  tally: Tally;
+}
+
+interface Host {
+  agent: Prisma.AgentGetPayload<{ include: { health: true } }>;
+  health: { sensors: SensorState[]; lossObservedAt: Date | null } | null;
+  current: NotifyState;
+}
+
+/** One tenant's view: its channels, and what each channel was last told about each host. */
+interface TenantView {
+  tenantId: string;
+  channels: HostChannel[];
+  told: Map<string, string>;
+}
+
 /**
  * Looks at every host of every tenant that has a channel subscribed to a host event and, for
  * each such channel, enqueues one message per change from what that channel was told.
@@ -60,103 +85,135 @@ export async function evaluateHostTransitions(
   db: PrismaClient,
   now = new Date(),
   env: Record<string, string | undefined> = process.env
-): Promise<{ evaluated: number; baselined: number; enqueued: number }> {
-  const tally = { evaluated: 0, baselined: 0, enqueued: 0 };
-
+): Promise<Tally> {
+  const run: Run = { db, now, env, tally: { evaluated: 0, baselined: 0, enqueued: 0 } };
   const channels = await db.notificationChannel.findMany({
     where: { kind: "webhook", status: { in: ["active", "paused"] }, events: { hasSome: HOST_EVENTS } },
   });
-  if (channels.length === 0) return tally;
-
-  const byTenant = new Map<string, typeof channels>();
-  for (const c of channels) byTenant.set(c.tenantId, [...(byTenant.get(c.tenantId) ?? []), c]);
-
-  for (const [tenantId, tenantChannels] of Array.from(byTenant.entries())) {
-    const agents = await db.agent.findMany({ where: { tenantId }, include: { health: true } });
-    const states = await db.notificationState.findMany({
-      where: { channelId: { in: tenantChannels.map((c) => c.id) } },
-    });
-    const told = new Map(states.map((s) => [`${s.channelId}|${s.subject}`, s.state]));
-
-    const hosts = agents.map((agent) => {
-      const health = agent.health
-        ? { sensors: sensorsOf(agent.health.sensors), lossObservedAt: agent.health.lossObservedAt }
-        : null;
-      return { agent, health, current: notifyState(fleetStatus(agent, health, now)) };
-    });
-    // The silent-agent cron's cases, when it has opened them by now: looked up once per tenant,
-    // for every silent host, and only if a silent message is built.
-    let silentCases: ReturnType<typeof findActiveSilentCases> | undefined;
-    const caseLinkOf = async (enrollmentId: string) => {
-      silentCases ??= findActiveSilentCases(
-        db,
-        tenantId,
-        hosts.filter((h) => h.current === "silent").map((h) => h.agent.enrollmentId)
-      );
-      const c = (await silentCases).get(enrollmentId);
-      return c ? consoleUrl(env, `/console/cases/${c.id}`) : null;
-    };
-
-    for (const { agent, health, current } of hosts) {
-      tally.evaluated++;
-      const silentSensors = health ? health.sensors.filter((s) => s.silent).map((s) => s.name) : [];
-      let caseLink: string | null | undefined; // looked up once per host, only if a silent message is built
-
-      for (const channel of tenantChannels) {
-        const key = `${channel.id}|${agent.id}`;
-        const was = told.get(key);
-        const notified = isNotifyState(was) ? was : null;
-        const t = transitionFor(notified, current);
-        if (t.kind === "none") continue;
-
-        const advance = () =>
-          db.notificationState.upsert({
-            where: { channelId_subject: { channelId: channel.id, subject: agent.id } },
-            create: { channelId: channel.id, subject: agent.id, state: current },
-            update: { state: current },
-          });
-
-        if (t.kind === "baseline") {
-          await advance();
-          tally.baselined++;
-          continue;
-        }
-        if (!channel.events.includes(t.event)) {
-          await advance(); // nothing to tell this channel about this change
-          continue;
-        }
-
-        if (t.event === "host.silent" && caseLink === undefined) {
-          caseLink = await caseLinkOf(agent.enrollmentId);
-        }
-        const written = await enqueueForChannel(
-          db,
-          channel,
-          {
-            tenantId,
-            event: t.event,
-            subject: agent.id,
-            occurredAt: now,
-            data: {
-              subject: { id: agent.id, hostname: agent.hostname ?? null, console_url: consoleUrl(env, `/console/hosts/${agent.id}`) },
-              change: {
-                from: notified,
-                to: current,
-                ...(t.event === "host.degraded"
-                  ? { silent_sensors: silentSensors, telemetry_loss: lostRecently(health?.lossObservedAt, now) }
-                  : {}),
-                ...(t.event === "host.silent" ? { last_seen: agent.lastSeen.toISOString(), case_url: caseLink ?? null } : {}),
-              },
-            },
-          },
-          now
-        );
-        if (written > 0) {
-          await advance();
-          tally.enqueued += written;
-        }
-      }
-    }
+  for (const [tenantId, tenantChannels] of Array.from(groupByTenant(channels).entries())) {
+    await evaluateTenant(run, tenantId, tenantChannels);
   }
-  return tally;
+  return run.tally;
+}
+
+function groupByTenant<T extends { tenantId: string }>(channels: T[]): Map<string, T[]> {
+  const byTenant = new Map<string, T[]>();
+  for (const c of channels) byTenant.set(c.tenantId, [...(byTenant.get(c.tenantId) ?? []), c]);
+  return byTenant;
+}
+
+async function evaluateTenant(run: Run, tenantId: string, channels: HostChannel[]): Promise<void> {
+  const agents = await run.db.agent.findMany({ where: { tenantId }, include: { health: true } });
+  const states = await run.db.notificationState.findMany({
+    where: { channelId: { in: channels.map((c) => c.id) } },
+  });
+  const view: TenantView = { tenantId, channels, told: new Map(states.map((s) => [`${s.channelId}|${s.subject}`, s.state])) };
+  const hosts = agents.map((agent) => hostOf(agent, run.now));
+  const caseLinkOf = silentCaseLinker(run, tenantId, hosts);
+
+  for (const host of hosts) {
+    run.tally.evaluated++;
+    // Looked up once per host, and only if a silent message is built.
+    const caseLink = once(() => caseLinkOf(host.agent.enrollmentId));
+    for (const channel of channels) await evaluateChannel(run, view, channel, host, caseLink);
+  }
+}
+
+function hostOf(agent: Host["agent"], now: Date): Host {
+  const health = agent.health
+    ? { sensors: sensorsOf(agent.health.sensors), lossObservedAt: agent.health.lossObservedAt }
+    : null;
+  return { agent, health, current: notifyState(fleetStatus(agent, health, now)) };
+}
+
+/**
+ * The console link of a silent host's case. The silent-agent cron's cases, when it has opened
+ * them by now, are looked up once per tenant, for every silent host, and only if a silent
+ * message is built.
+ */
+function silentCaseLinker(run: Run, tenantId: string, hosts: Host[]): (enrollmentId: string) => Promise<string | null> {
+  const silentCases = once(() =>
+    findActiveSilentCases(
+      run.db,
+      tenantId,
+      hosts.filter((h) => h.current === "silent").map((h) => h.agent.enrollmentId)
+    )
+  );
+  return async (enrollmentId) => {
+    const c = (await silentCases()).get(enrollmentId);
+    return c ? consoleUrl(run.env, `/console/cases/${c.id}`) : null;
+  };
+}
+
+/** The first call runs `produce`; every later call returns that first call's promise. */
+function once<T>(produce: () => Promise<T>): () => Promise<T> {
+  let result: Promise<T> | undefined;
+  return () => (result ??= produce());
+}
+
+async function evaluateChannel(
+  run: Run,
+  view: TenantView,
+  channel: HostChannel,
+  host: Host,
+  caseLink: () => Promise<string | null>
+): Promise<void> {
+  const { agent, current } = host;
+  const was = view.told.get(`${channel.id}|${agent.id}`);
+  const notified = isNotifyState(was) ? was : null;
+  const t = transitionFor(notified, current);
+  if (t.kind === "none") return;
+
+  const advance = () =>
+    run.db.notificationState.upsert({
+      where: { channelId_subject: { channelId: channel.id, subject: agent.id } },
+      create: { channelId: channel.id, subject: agent.id, state: current },
+      update: { state: current },
+    });
+
+  if (t.kind === "baseline") {
+    await advance();
+    run.tally.baselined++;
+    return;
+  }
+  if (!channel.events.includes(t.event)) {
+    await advance(); // nothing to tell this channel about this change
+    return;
+  }
+
+  const caseUrl = t.event === "host.silent" ? await caseLink() : null;
+  const written = await enqueueForChannel(
+    run.db,
+    channel,
+    { tenantId: view.tenantId, event: t.event, subject: agent.id, occurredAt: run.now, data: messageData(run, t.event, host, notified, caseUrl) },
+    run.now
+  );
+  if (written > 0) {
+    await advance();
+    run.tally.enqueued += written;
+  }
+}
+
+/** The subject block and the state change; the fields of the change depend on where the host went. */
+function messageData(
+  run: Run,
+  event: HostEvent,
+  host: Host,
+  notified: NotifyState | null,
+  caseUrl: string | null
+): Prisma.InputJsonObject {
+  const { agent, current } = host;
+  return {
+    subject: { id: agent.id, hostname: agent.hostname ?? null, console_url: consoleUrl(run.env, `/console/hosts/${agent.id}`) },
+    change: { from: notified, to: current, ...changeDetails(event, host, run.now, caseUrl) },
+  };
+}
+
+function changeDetails(event: HostEvent, host: Host, now: Date, caseUrl: string | null): Prisma.InputJsonObject {
+  if (event === "host.degraded") {
+    const silentSensors = host.health ? host.health.sensors.filter((s) => s.silent).map((s) => s.name) : [];
+    return { silent_sensors: silentSensors, telemetry_loss: lostRecently(host.health?.lossObservedAt, now) };
+  }
+  if (event === "host.silent") return { last_seen: host.agent.lastSeen.toISOString(), case_url: caseUrl };
+  return {};
 }

@@ -218,6 +218,14 @@ describe("an allowlisted private host is still never the server's own loopback, 
     expect(isNeverAllowed("169.254.169.254")).toBe(true);
     expect(isNeverAllowed("not-an-ip")).toBe(true);
   });
+  it("of :: to ::ff, all are private but only the unspecified and loopback addresses are never allowed", () => {
+    for (const a of ["::", "::1", "::2", "::ff"]) expect(isPrivateAddress(a), a).toBe(true);
+    expect(["::", "::1", "::2", "::ff"].map(isNeverAllowed)).toEqual([true, true, false, false]);
+  });
+  it("judges an address with a zone id by the address", () => {
+    expect(isPrivateAddress("fe80::1%eth0")).toBe(true);
+    expect(isNeverAllowed("fe80::1%eth0")).toBe(true);
+  });
   it("returns every validated address, not only the first", async () => {
     const t = await resolvePublicTarget("https://hooks.example.com/", { resolve: async () => ["93.184.216.34", "2606:4700:4700::1111"] });
     expect(t.addresses.map((a) => a.address)).toEqual(["93.184.216.34", "2606:4700:4700::1111"]);
