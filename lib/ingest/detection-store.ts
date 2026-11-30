@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
-import { db as drizzleDb } from "@/lib/db";
+import type { Executor } from "@/lib/db";
+import { isUniqueViolation } from "@/lib/db/errors";
 import type { AuthenticatedAgent } from "@/lib/access/agent-auth";
+import { findKeyedDetection, insertDetection } from "@/lib/ingest/detection-rows";
+import { markAgentSeen } from "@/lib/ingest/last-seen";
 import { extractObservations, recordObservations } from "@/lib/prevalence/prevalence";
 import type { StoredDetectionPayload } from "@/lib/ingest/detection-payload";
 
@@ -26,9 +28,6 @@ export type DetectionStoreOutcome =
 
 type Agent = Pick<AuthenticatedAgent, "id" | "tenantId">;
 
-/** Prisma's code for a unique constraint violation. */
-const UNIQUE_VIOLATION_CODE = "P2002";
-
 /**
  * The retry key of `rawKey` (the `Idempotency-Key` header), `null` when the agent sent none.
  * Throws a `ZodError` for a key that is not a UUID.
@@ -43,56 +42,46 @@ export function parseIngestKey(rawKey: string | null, body: unknown): IngestKey 
 
 /** Writes `detection` for `agent`, then its prevalence and the agent's last-seen time. */
 export async function storeDetection(
-  db: PrismaClient,
+  db: Executor,
   agent: Agent,
   detection: StoredDetectionPayload,
   key: IngestKey | null
 ): Promise<DetectionStoreOutcome> {
   try {
-    await insertDetection(db, agent, detection, key);
+    await insertDetection(db, detectionRow(agent, detection, key));
   } catch (error) {
     if (key === null || !isUniqueViolation(error)) throw error;
     return settleKeyCollision(db, agent, key);
   }
   logEvidenceCut(agent, detection);
-  await recordPrevalence(agent, detection);
-  await touchLastSeen(db, agent);
+  await recordPrevalence(db, agent, detection);
+  await markAgentSeen(db, agent.id);
   return { kind: "stored" };
 }
 
-async function insertDetection(
-  db: PrismaClient,
-  agent: Agent,
-  detection: StoredDetectionPayload,
-  key: IngestKey | null
-): Promise<void> {
-  await db.detection.create({
-    data: {
-      tenantId: agent.tenantId,
-      agentId: agent.id,
-      ingestId: key?.id ?? null,
-      ingestPayloadHash: key?.payloadHash ?? null,
-      timestamp: detection.timestamp,
-      technique: detection.technique,
-      severity: detection.severity,
-      event: detection.event,
-      meta: detection.meta,
-    },
-  });
+function detectionRow(agent: Agent, detection: StoredDetectionPayload, key: IngestKey | null) {
+  return {
+    tenantId: agent.tenantId,
+    agentId: agent.id,
+    ingestId: key?.id ?? null,
+    ingestPayloadHash: key?.payloadHash ?? null,
+    timestamp: detection.timestamp,
+    technique: detection.technique,
+    severity: detection.severity,
+    event: detection.event,
+    meta: detection.meta,
+  };
 }
 
 /** A key already stored: a replay of the same body, or a reuse for a different one. */
 async function settleKeyCollision(
-  db: PrismaClient,
+  db: Executor,
   agent: Agent,
   key: IngestKey
 ): Promise<DetectionStoreOutcome> {
-  const existing = await db.detection.findUnique({
-    where: { agentId_ingestId: { agentId: agent.id, ingestId: key.id } },
-    select: { ingestPayloadHash: true },
-  });
+  const existing = await findKeyedDetection(db, agent.id, key.id);
   if (!existing || existing.ingestPayloadHash !== key.payloadHash) return { kind: "keyConflict" };
-  await touchLastSeen(db, agent);
+  await markAgentSeen(db, agent.id);
   return { kind: "replayed" };
 }
 
@@ -113,11 +102,10 @@ function logEvidenceCut(agent: Agent, detection: StoredDetectionPayload): void {
  * Fleet prevalence (issue #76). Best effort: the detection is already stored, and a counter
  * failure must not make the agent retry and duplicate it.
  */
-async function recordPrevalence(agent: Agent, detection: StoredDetectionPayload): Promise<void> {
+async function recordPrevalence(db: Executor, agent: Agent, detection: StoredDetectionPayload): Promise<void> {
   try {
-    // Prevalence has moved to Drizzle; the rest of this store has not yet.
     await recordObservations(
-      drizzleDb,
+      db,
       agent.tenantId,
       agent.id,
       detection.timestamp,
@@ -126,16 +114,4 @@ async function recordPrevalence(agent: Agent, detection: StoredDetectionPayload)
   } catch (error) {
     console.error("Prevalence update failed:", error);
   }
-}
-
-async function touchLastSeen(db: PrismaClient, agent: Agent): Promise<void> {
-  await db.agent.update({
-    where: { id: agent.id },
-    data: { lastSeen: new Date() },
-  });
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return typeof error === "object" && error !== null
-    && "code" in error && error.code === UNIQUE_VIOLATION_CODE;
 }

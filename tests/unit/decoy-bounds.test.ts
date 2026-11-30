@@ -1,6 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-import type { PrismaClient } from "@prisma/client";
+import type { Db } from "@/lib/db";
+
+const store = vi.hoisted(() => ({
+  findDecoyHolders: vi.fn(),
+  hasDecoyAlarmSince: vi.fn(),
+  insertDecoyAlarm: vi.fn(),
+  decoyTableExists: vi.fn(),
+}));
+vi.mock("@/lib/ingest/decoy-store", async (actual) => ({ ...(await actual<object>()), ...store }));
+
 import {
   MAX_ALARMS_PER_PRESENTATION,
   MAX_CONCURRENT_LOOKUPS,
@@ -27,18 +36,20 @@ const request = () =>
   });
 const bearer = "Bearer syn_dk_0123456789abcdef0123456789abcdef";
 
-/** A database whose decoy lookup waits until `release()`; counts the lookups started. */
+/** The client the store functions are handed: they are mocked, so it is never queried. */
+const database = {} as Db;
+
+/** A decoy lookup that waits until `release()`; `findMany` counts the lookups started. */
 function slowDatabase() {
   let release: () => void = () => {};
   const blocked = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const findMany = vi.fn(async (_args: unknown) => {
+  store.findDecoyHolders.mockReset().mockImplementation(async () => {
     await blocked;
     return [];
   });
-  const prisma = { decoyToken: { findMany } } as unknown as PrismaClient;
-  return { prisma, findMany, release: () => release() };
+  return { client: database, findMany: store.findDecoyHolders, release: () => release() };
 }
 
 describe("a flood of decoy-shaped bearers", () => {
@@ -48,7 +59,7 @@ describe("a flood of decoy-shaped bearers", () => {
     const db = slowDatabase();
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     for (let i = 0; i < MAX_CONCURRENT_LOOKUPS + 9; i++) {
-      scheduleDecoyReport(db.prisma, request(), bearer);
+      scheduleDecoyReport(db.client, request(), bearer);
     }
     expect(db.findMany).toHaveBeenCalledTimes(MAX_CONCURRENT_LOOKUPS);
     expect(droppedDecoyReports(), "queued, not shed").toBe(0);
@@ -59,7 +70,7 @@ describe("a flood of decoy-shaped bearers", () => {
     );
     // Room again once they finish.
     const again = slowDatabase();
-    scheduleDecoyReport(again.prisma, request(), bearer);
+    scheduleDecoyReport(again.client, request(), bearer);
     expect(again.findMany).toHaveBeenCalledTimes(1);
     again.release();
     await flushDecoyReports();
@@ -74,14 +85,12 @@ describe("a flood of decoy-shaped bearers", () => {
     const real = "Bearer syn_dk_the_real_stolen_token";
     // 16 junk lookups hold every slot, then enough junk to fill the queue, then the real one.
     const flood = MAX_CONCURRENT_LOOKUPS + MAX_QUEUED_LOOKUPS;
-    for (let i = 0; i < flood; i++) scheduleDecoyReport(db.prisma, request(), junk(i));
-    scheduleDecoyReport(db.prisma, request(), real);
+    for (let i = 0; i < flood; i++) scheduleDecoyReport(db.client, request(), junk(i));
+    scheduleDecoyReport(db.client, request(), real);
     expect(droppedDecoyReports(), "one shed to make room for the real one").toBe(1);
     db.release();
     await flushDecoyReports();
-    const looked = db.findMany.mock.calls.map(
-      (c) => (c[0] as { where: { tokenSha256: string } }).where.tokenSha256
-    );
+    const looked = db.findMany.mock.calls.map((c) => c[1] as string);
     expect(looked).toContain(hashToken("syn_dk_the_real_stolen_token"));
     expect(looked, "the oldest waiting junk is the one shed").not.toContain(
       hashToken(`syn_dk_junk${MAX_CONCURRENT_LOOKUPS}`)
@@ -94,7 +103,7 @@ describe("a flood of decoy-shaped bearers", () => {
     const db = slowDatabase();
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     const total = MAX_CONCURRENT_LOOKUPS + MAX_QUEUED_LOOKUPS + 9;
-    for (let i = 0; i < total; i++) scheduleDecoyReport(db.prisma, request(), bearer);
+    for (let i = 0; i < total; i++) scheduleDecoyReport(db.client, request(), bearer);
     expect(droppedDecoyReports()).toBe(9);
     expect(spy).toHaveBeenCalledTimes(4); // 1, 2, 4, 8
     db.release();
@@ -105,7 +114,7 @@ describe("a flood of decoy-shaped bearers", () => {
   it("does nothing at all for a bearer that is not decoy-shaped", async () => {
     const db = slowDatabase();
     for (const header of ["Bearer nope", "Basic syn_dk_x", "Bearer ", null]) {
-      scheduleDecoyReport(db.prisma, request(), header);
+      scheduleDecoyReport(db.client, request(), header);
     }
     expect(db.findMany).not.toHaveBeenCalled();
     expect(droppedDecoyReports()).toBe(0);
@@ -113,8 +122,8 @@ describe("a flood of decoy-shaped bearers", () => {
 
   it("asks for at most one alarm's worth of holders per presentation", async () => {
     const db = slowDatabase();
-    scheduleDecoyReport(db.prisma, request(), bearer);
-    expect(db.findMany.mock.calls[0][0]).toMatchObject({ take: MAX_ALARMS_PER_PRESENTATION });
+    scheduleDecoyReport(db.client, request(), bearer);
+    expect(db.findMany.mock.calls[0][2]).toBe(MAX_ALARMS_PER_PRESENTATION);
     db.release();
     await flushDecoyReports();
   });
@@ -136,7 +145,7 @@ describe("shutdown", () => {
 
   it("lets the pending alarms finish before the process exits on SIGTERM", async () => {
     const db = slowDatabase();
-    scheduleDecoyReport(db.prisma, request(), bearer);
+    scheduleDecoyReport(db.client, request(), bearer);
     const { proc, handlers, exit } = fakeProcess();
     installDecoyShutdownFlush(proc);
     expect(Array.from(handlers.keys()).sort()).toEqual(["SIGINT", "SIGTERM"]);
@@ -150,7 +159,7 @@ describe("shutdown", () => {
 
   it("exits anyway after the wait when the database never answers", async () => {
     const db = slowDatabase();
-    scheduleDecoyReport(db.prisma, request(), bearer);
+    scheduleDecoyReport(db.client, request(), bearer);
     const { proc, handlers, exit } = fakeProcess();
     installDecoyShutdownFlush(proc, 30);
     handlers.get("SIGINT")!();
@@ -192,32 +201,22 @@ describe("shutdown ownership", () => {
 
 describe("the planting host recorded in an alarm", () => {
   it("is cut and stripped of control characters, whatever the row holds", async () => {
-    const created: { data: { meta: { planting_host: string } } }[] = [];
-    const prisma = {
-      decoyToken: {
-        findMany: async () => [
-          {
-            id: "d1",
-            tokenSha256: "a".repeat(64),
-            agentId: "agent-1",
-            agent: {
-              id: "agent-1",
-              tenantId: "t1",
-              hostname: "dc01\n\u0007" + "x".repeat(400),
-              enrollmentId: "e1",
-            },
-          },
-        ],
-      },
-      detection: {
-        findFirst: async () => null,
-        create: async (args: (typeof created)[number]) => {
-          created.push(args);
+    store.findDecoyHolders.mockReset().mockResolvedValue([
+      {
+        id: "d1",
+        tokenSha256: "a".repeat(64),
+        agentId: "agent-1",
+        agent: {
+          id: "agent-1",
+          tenantId: "t1",
+          hostname: "dc01\n\u0007" + "x".repeat(400),
+          enrollmentId: "e1",
         },
       },
-    } as unknown as PrismaClient;
-    await reportDecoyUse(prisma, request(), bearer);
-    const host = created[0].data.meta.planting_host;
+    ]);
+    store.hasDecoyAlarmSince.mockResolvedValue(false);
+    await reportDecoyUse(database, request(), bearer);
+    const host = store.insertDecoyAlarm.mock.calls[0][1].meta.planting_host as string;
     expect(host.length).toBeLessThanOrEqual(253);
     expect(host).not.toMatch(/[\x00-\x1f\x7f]/);
     expect(host.startsWith("dc01x")).toBe(true);
@@ -226,29 +225,26 @@ describe("the planting host recorded in an alarm", () => {
 });
 
 describe("the decoy_tokens table check", () => {
-  const database = (query: () => Promise<unknown>) =>
-    ({ $queryRaw: vi.fn(query) }) as unknown as PrismaClient;
-
   it("is true when the table exists and silent", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(await checkDecoyTable(database(async () => [{ present: true }]))).toBe(true);
+    store.decoyTableExists.mockResolvedValue(true);
+    expect(await checkDecoyTable(database)).toBe(true);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
   });
 
   it("is false and says how to fix it when the table is missing", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(await checkDecoyTable(database(async () => [{ present: false }]))).toBe(false);
+    store.decoyTableExists.mockResolvedValue(false);
+    expect(await checkDecoyTable(database)).toBe(false);
     expect(String(spy.mock.calls[0][0])).toContain("prisma db push");
     spy.mockRestore();
   });
 
   it("is false, never throws, when the database cannot be reached", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const down = database(async () => {
-      throw new Error("connection refused");
-    });
-    expect(await checkDecoyTable(down)).toBe(false);
+    store.decoyTableExists.mockRejectedValue(new Error("connection refused"));
+    expect(await checkDecoyTable(database)).toBe(false);
     expect(spy).toHaveBeenCalled();
     spy.mockRestore();
   });

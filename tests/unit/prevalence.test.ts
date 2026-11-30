@@ -1,11 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-const db = vi.hoisted(() => ({
-  agent: { findUnique: vi.fn(), update: vi.fn() },
-  detection: { create: vi.fn() },
-  $executeRaw: vi.fn(),
-}));
+/** Agent authentication still reads the agent through Prisma. */
+const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
 /** Prevalence runs on Drizzle: the routes are tested against what they call there, the queries in tests/integration/prevalence.test.ts. */
@@ -16,6 +13,13 @@ vi.mock("@/lib/prevalence/prevalence", async (actual) => ({
   ...(await actual<typeof import("@/lib/prevalence/prevalence")>()),
   getPrevalence: store.getPrevalence,
   recordObservations: store.recordObservations,
+}));
+const ingestStore = vi.hoisted(() => ({ insertDetection: vi.fn(), markAgentSeen: vi.fn(), recordIngest: vi.fn() }));
+vi.mock("@/lib/ingest/detection-rows", () => ({ insertDetection: ingestStore.insertDetection, findKeyedDetection: vi.fn() }));
+vi.mock("@/lib/ingest/last-seen", () => ({ markAgentSeen: ingestStore.markAgentSeen }));
+vi.mock("@/lib/ingest/stats", async (actual) => ({
+  ...(await actual<typeof import("@/lib/ingest/stats")>()),
+  recordIngest: ingestStore.recordIngest,
 }));
 
 import { extractObservations } from "@/lib/prevalence/prevalence";
@@ -148,6 +152,6 @@ describe("detection ingest feeds prevalence", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const res = await ingest();
     expect(res.status).toBe(200);
-    expect(db.detection.create).toHaveBeenCalledTimes(1);
+    expect(ingestStore.insertDetection).toHaveBeenCalledTimes(1);
   });
 });

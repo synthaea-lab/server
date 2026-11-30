@@ -1,9 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-const db = vi.hoisted(() => ({ ingestStat: { deleteMany: vi.fn() } }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
-
 /** Prevalence and cases run on Drizzle: the routes are tested against what they call there, the queries in tests/integration/prevalence-triage.test.ts. */
 const drizzle = vi.hoisted(() => ({
   query: { cases: { findFirst: vi.fn() }, caseNarratives: { findFirst: vi.fn() } },
@@ -14,6 +11,11 @@ vi.mock("@/lib/prevalence/prevalence", async (actual) => ({
   ...(await actual<typeof import("@/lib/prevalence/prevalence")>()),
   getPrevalenceBatch: store.getPrevalenceBatch,
   prunePrevalence: store.prunePrevalence,
+}));
+const ingestStats = vi.hoisted(() => ({ pruneIngestStats: vi.fn() }));
+vi.mock("@/lib/ingest/stats", async (actual) => ({
+  ...(await actual<typeof import("@/lib/ingest/stats")>()),
+  pruneIngestStats: ingestStats.pruneIngestStats,
 }));
 
 import {
@@ -169,7 +171,7 @@ describe("GET /api/cron/prune-prevalence", () => {
     delete process.env.PREVALENCE_RETENTION_DAYS;
     delete process.env.PREVALENCE_MAX_ROWS_PER_TENANT;
     store.prunePrevalence.mockResolvedValue({ expired: 0, overCap: 0 });
-    db.ingestStat.deleteMany.mockResolvedValue({ count: 0 });
+    ingestStats.pruneIngestStats.mockResolvedValue(0);
   });
 
   const call = (auth: string | null = "Bearer cron-secret") =>

@@ -4,15 +4,21 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { itWithSibling, siblingPath } from "../helpers/siblings";
 
-const db = vi.hoisted(() => ({
-  agent: { findUnique: vi.fn(), update: vi.fn() },
-  detection: { create: vi.fn(), findUnique: vi.fn() },
-  $executeRaw: vi.fn(),
-}));
+/** Agent authentication still reads the agent through Prisma. */
+const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() } }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
-/** Prevalence runs on Drizzle: the route is tested against what it calls there. */
+/** The ingest runs on Drizzle: the route is tested against the store functions it calls there. */
 vi.mock("@/lib/db", () => ({ db: {} }));
+const rows = vi.hoisted(() => ({ insertDetection: vi.fn(), findKeyedDetection: vi.fn() }));
+vi.mock("@/lib/ingest/detection-rows", () => rows);
+const seen = vi.hoisted(() => ({ markAgentSeen: vi.fn() }));
+vi.mock("@/lib/ingest/last-seen", () => seen);
+const ingestStats = vi.hoisted(() => ({ recordIngest: vi.fn() }));
+vi.mock("@/lib/ingest/stats", async (actual) => ({
+  ...(await actual<typeof import("@/lib/ingest/stats")>()),
+  recordIngest: ingestStats.recordIngest,
+}));
 const prevalence = vi.hoisted(() => ({ recordObservations: vi.fn() }));
 vi.mock("@/lib/prevalence/prevalence", async (actual) => ({
   ...(await actual<typeof import("@/lib/prevalence/prevalence")>()),
@@ -41,8 +47,11 @@ const headers = {
 };
 
 
-/** The values of the ingest stats statements (#899). */
-const stats = () => db.$executeRaw.mock.calls.filter((c) => String(c[0].sql).includes("ingest_stats")).map((c) => c[0].values as unknown[]);
+/** A unique violation, as PostgreSQL reports a retry key already stored. */
+const keyTaken = { code: "23505" };
+
+/** What each request added to the ingest stats (#899): the arguments of `recordIngest`. */
+const stats = () => ingestStats.recordIngest.mock.calls.map(([, tenantId, agentId, kind, outcome]) => ({ tenantId, agentId, kind, ...outcome }));
 
 const post = (body: unknown, extraHeaders: Record<string, string> = {}) => POST(new NextRequest("http://localhost/api/ingest/detection", {
   method: "POST",
@@ -54,9 +63,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   process.env.NGINX_PROXY_SECRET = "test-proxy-secret";
   db.agent.findUnique.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db" });
-  db.agent.update.mockResolvedValue({});
-  db.detection.create.mockResolvedValue({ id: "detection-db" });
-  db.$executeRaw.mockResolvedValue(1);
+  seen.markAgentSeen.mockResolvedValue({});
+  rows.insertDetection.mockResolvedValue(undefined);
+  rows.findKeyedDetection.mockResolvedValue(null);
+  ingestStats.recordIngest.mockResolvedValue(undefined);
 });
 
 describe("POST /api/ingest/detection", () => {
@@ -65,7 +75,7 @@ describe("POST /api/ingest/detection", () => {
     const fixturePath = siblingPath("agent", ML_FIXTURE);
     const response = await post(JSON.parse(readFileSync(fixturePath, "utf8")));
     expect(response.status).toBe(200);
-    expect(db.detection.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+    expect(rows.insertDetection).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       technique: "ML",
       meta: expect.objectContaining({
         source: { engine: "ml", tier: 0, model_id: "t0-cmdline-linux", model_version: "2026.09.0" },
@@ -75,7 +85,7 @@ describe("POST /api/ingest/detection", () => {
           { feature: "max_token_length", value: 812, contribution: 0.27 },
         ],
       }),
-    }) });
+    }));
   });
 
   it("accepts schema::Detection and preserves source, attributions, and all evidence", async () => {
@@ -94,7 +104,7 @@ describe("POST /api/ingest/detection", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: "accepted" });
-    expect(db.detection.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+    expect(rows.insertDetection).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       tenantId: "tenant-db",
       agentId: "agent-db",
       technique: "T1059",
@@ -109,7 +119,7 @@ describe("POST /api/ingest/detection", () => {
         techniques: ["T1059", "T1071"],
         additional_events: [second],
       },
-    }) });
+    }));
   });
 
   it("accepts an IOC detection and keeps the indicator and feed provenance in meta", async () => {
@@ -130,10 +140,10 @@ describe("POST /api/ingest/detection", () => {
     });
 
     expect(response.status).toBe(200);
-    expect(db.detection.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+    expect(rows.insertDetection).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       technique: "T1071",
       meta: expect.objectContaining({ source, indicator: "203.0.113.7", feed: "internal-blocklist" }),
-    }) });
+    }));
   });
 
   it("rejects an IOC detection without feed provenance", async () => {
@@ -145,7 +155,7 @@ describe("POST /api/ingest/detection", () => {
       events: [],
     });
     expect(response.status).toBe(400);
-    expect(db.detection.create).not.toHaveBeenCalled();
+    expect(rows.insertDetection).not.toHaveBeenCalled();
   });
 
   it("keeps accepting the legacy detection shape", async () => {
@@ -157,10 +167,10 @@ describe("POST /api/ingest/detection", () => {
       meta: { hostname: "host-a" },
     });
     expect(response.status).toBe(200);
-    expect(db.detection.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+    expect(rows.insertDetection).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       technique: "T1059",
       meta: { hostname: "host-a" },
-    }) });
+    }));
   });
 
   describe("bounded technique fields (#1058)", () => {
@@ -201,13 +211,13 @@ describe("POST /api/ingest/detection", () => {
     it("rejects an oversized technique id before storage", async () => {
       expect((await post(structured(["T".repeat(65)]))).status).toBe(400);
       expect((await post(legacy("T".repeat(129)))).status).toBe(400);
-      expect(db.detection.create).not.toHaveBeenCalled();
+      expect(rows.insertDetection).not.toHaveBeenCalled();
     });
 
     it("rejects more technique ids than any rule emits", async () => {
       const seventeen = Array.from({ length: 17 }, (_, i) => `T${1000 + i}`);
       expect((await post(structured(seventeen))).status).toBe(400);
-      expect(db.detection.create).not.toHaveBeenCalled();
+      expect(rows.insertDetection).not.toHaveBeenCalled();
     });
 
     it("rejects characters no technique id carries", async () => {
@@ -217,7 +227,7 @@ describe("POST /api/ingest/detection", () => {
       for (const bad of ["T1059 T1071", "T1059\u0000", ""]) {
         expect((await post(legacy(bad))).status, JSON.stringify(bad)).toBe(400);
       }
-      expect(db.detection.create).not.toHaveBeenCalled();
+      expect(rows.insertDetection).not.toHaveBeenCalled();
     });
   });
 
@@ -231,7 +241,7 @@ describe("POST /api/ingest/detection", () => {
       events: [],
       ...overrides,
     });
-    const stored = () => db.detection.create.mock.calls[0][0].data.meta;
+    const stored = () => rows.insertDetection.mock.calls[0][1].meta;
 
     it("keeps a title cut at its bound, so a padded command line cannot erase the detection", async () => {
       const title = `T1059 cmdline=${"A".repeat(3 * MAX_TITLE_BYTES)}`;
@@ -249,7 +259,7 @@ describe("POST /api/ingest/detection", () => {
 
       vi.clearAllMocks();
       db.agent.findUnique.mockResolvedValue({ id: "agent-db", tenantId: "tenant-db" });
-      db.detection.create.mockResolvedValue({ id: "detection-db" });
+      rows.insertDetection.mockResolvedValue(undefined);
       const padded = `12345:${"x".repeat(5000)}`;
       expect((await post(structured({ source: { engine: "correlator", case_id: padded } }))).status).toBe(200);
       expect(stored().case_id).toMatch(/^12345:x+… \[truncated, 5006 bytes\]$/);
@@ -265,15 +275,15 @@ describe("POST /api/ingest/detection", () => {
       const other = structured({ title: `${head}-other-${tail}` });
       const key = { "Idempotency-Key": "b9628fc1-2134-4d4d-bbe6-83fdd1929d7a" };
       expect((await post(first, key)).status).toBe(200);
-      const { ingestPayloadHash, meta } = db.detection.create.mock.calls[0][0].data;
+      const { ingestPayloadHash, meta } = rows.insertDetection.mock.calls[0][1];
 
-      db.detection.create.mockRejectedValueOnce({ code: "P2002" });
-      db.detection.findUnique.mockResolvedValueOnce({ ingestPayloadHash });
+      rows.insertDetection.mockRejectedValueOnce(keyTaken);
+      rows.findKeyedDetection.mockResolvedValueOnce({ ingestPayloadHash });
       expect((await post(other, key)).status).toBe(409);
-      expect(db.detection.create.mock.calls[1][0].data.meta.title).toBe(meta.title);
+      expect(rows.insertDetection.mock.calls[1][1].meta.title).toBe(meta.title);
 
-      db.detection.create.mockRejectedValueOnce({ code: "P2002" });
-      db.detection.findUnique.mockResolvedValueOnce({ ingestPayloadHash });
+      rows.insertDetection.mockRejectedValueOnce(keyTaken);
+      rows.findKeyedDetection.mockResolvedValueOnce({ ingestPayloadHash });
       expect((await post(first, key)).status, "a true retry is still accepted").toBe(200);
     });
 
@@ -281,7 +291,7 @@ describe("POST /api/ingest/detection", () => {
       const cmdline = `sh -c ${"\u0001".repeat(3 * MAX_EVENT_STRING_BYTES)}`;
       const exec = { type: "exec", cmdline, argv: ["sh", "-c", cmdline.slice(6)] };
       expect((await post(structured({ events: [exec] }))).status).toBe(200);
-      const { event, meta } = db.detection.create.mock.calls[0][0].data;
+      const { event, meta } = rows.insertDetection.mock.calls[0][1];
       expect(event.cmdline.startsWith("sh -c \u0001")).toBe(true);
       expect(event.cmdline).toMatch(/ … \[truncated, \d+ bytes\] … /);
       expect(Buffer.byteLength(event.cmdline)).toBeLessThanOrEqual(MAX_EVENT_STRING_BYTES);
@@ -292,7 +302,7 @@ describe("POST /api/ingest/detection", () => {
     it("keeps the trigger and the first evidence when a detection carries more events than any rule emits", async () => {
       const events = Array.from({ length: MAX_EVENTS + 50 }, (_, i) => ({ type: "file_rename", n: i }));
       expect((await post(structured({ events }))).status).toBe(200);
-      const { event, meta } = db.detection.create.mock.calls[0][0].data;
+      const { event, meta } = rows.insertDetection.mock.calls[0][1];
       expect(event.n).toBe(0);
       expect(meta.additional_events).toHaveLength(MAX_EVENTS - 1);
       expect(meta.events_cut).toEqual({ droppedEvents: 50, cutStrings: 0, cutArrays: 0, nulStrings: 0 });
@@ -301,7 +311,7 @@ describe("POST /api/ingest/detection", () => {
     it("keeps a ransomware damage manifest whole: 101 events is within the bound", async () => {
       const events = Array.from({ length: 101 }, (_, i) => ({ type: "file_rename", n: i }));
       expect((await post(structured({ events }))).status).toBe(200);
-      const { meta } = db.detection.create.mock.calls[0][0].data;
+      const { meta } = rows.insertDetection.mock.calls[0][1];
       expect(meta.additional_events).toHaveLength(100);
       expect(meta.events_cut).toBeUndefined();
     });
@@ -309,7 +319,7 @@ describe("POST /api/ingest/detection", () => {
     it("cuts an argv flood to its bound instead of refusing the event", async () => {
       const argv = Array.from({ length: MAX_EVENT_ARRAY_ITEMS + 10 }, () => "");
       expect((await post(structured({ events: [{ type: "exec", argv }] }))).status).toBe(200);
-      const { event, meta } = db.detection.create.mock.calls[0][0].data;
+      const { event, meta } = rows.insertDetection.mock.calls[0][1];
       expect(event.argv).toHaveLength(MAX_EVENT_ARRAY_ITEMS);
       expect(meta.events_cut).toEqual({ droppedEvents: 0, cutStrings: 0, cutArrays: 1, nulStrings: 0 });
     });
@@ -318,7 +328,7 @@ describe("POST /api/ingest/detection", () => {
       let deep: Record<string, unknown> = { leaf: 1 };
       for (let i = 0; i < MAX_EVENT_DEPTH; i++) deep = { deep };
       expect((await post(structured({ events: [deep] }))).status).toBe(400);
-      expect(db.detection.create).not.toHaveBeenCalled();
+      expect(rows.insertDetection).not.toHaveBeenCalled();
     });
 
     it("bounds the legacy shape's event the same way", async () => {
@@ -330,7 +340,7 @@ describe("POST /api/ingest/detection", () => {
         meta: { hostname: "host-a" },
       });
       expect(response.status).toBe(200);
-      const { event, meta } = db.detection.create.mock.calls[0][0].data;
+      const { event, meta } = rows.insertDetection.mock.calls[0][1];
       expect(event.cmdline).toMatch(/ … \[truncated, \d+ bytes\] … /);
       expect(meta).toEqual({
         hostname: "host-a",
@@ -363,7 +373,7 @@ describe("POST /api/ingest/detection", () => {
       const argv = [...Array.from({ length: MAX_EVENT_ARRAY_ITEMS + 5 }, () => ""), payload];
       const title = `T1059 cmdline=${cmdline}`;
       expect((await post(structured({ title, events: [{ type: "exec", cmdline, argv }] }))).status).toBe(200);
-      const { event, meta } = db.detection.create.mock.calls[0][0].data;
+      const { event, meta } = rows.insertDetection.mock.calls[0][1];
       expect(event.cmdline.startsWith("bash -c '")).toBe(true);
       expect(event.cmdline.endsWith(`; ${payload}'`)).toBe(true);
       expect(event.argv).toHaveLength(MAX_EVENT_ARRAY_ITEMS);
@@ -379,7 +389,7 @@ describe("POST /api/ingest/detection", () => {
       expect(stored().events_cut).toBeUndefined();
 
       vi.clearAllMocks();
-      db.detection.create.mockResolvedValue({ id: "detection-db" });
+      rows.insertDetection.mockResolvedValue(undefined);
       expect((await post(structured({ events: events(MAX_EVENTS + 1) }))).status).toBe(200);
       expect(stored().additional_events).toHaveLength(MAX_EVENTS - 1);
       expect(stored().events_cut.droppedEvents).toBe(1);
@@ -388,13 +398,13 @@ describe("POST /api/ingest/detection", () => {
     it("keeps a string exactly at its bound and cuts one byte more", async () => {
       const exact = "A".repeat(MAX_EVENT_STRING_BYTES);
       expect((await post(structured({ events: [{ type: "exec", cmdline: exact }] }))).status).toBe(200);
-      expect(db.detection.create.mock.calls[0][0].data.event.cmdline).toBe(exact);
+      expect(rows.insertDetection.mock.calls[0][1].event.cmdline).toBe(exact);
       expect(stored().events_cut).toBeUndefined();
 
       vi.clearAllMocks();
-      db.detection.create.mockResolvedValue({ id: "detection-db" });
+      rows.insertDetection.mockResolvedValue(undefined);
       expect((await post(structured({ events: [{ type: "exec", cmdline: `${exact}B` }] }))).status).toBe(200);
-      const kept: string = db.detection.create.mock.calls[0][0].data.event.cmdline;
+      const kept: string = rows.insertDetection.mock.calls[0][1].event.cmdline;
       expect(Buffer.byteLength(kept)).toBeLessThanOrEqual(MAX_EVENT_STRING_BYTES);
       expect(kept.endsWith("AB")).toBe(true);
       expect(stored().events_cut.cutStrings).toBe(1);
@@ -403,13 +413,13 @@ describe("POST /api/ingest/detection", () => {
     it("keeps an array exactly at its bound and cuts one item more, head and tail kept", async () => {
       const argv = Array.from({ length: MAX_EVENT_ARRAY_ITEMS }, (_, i) => String(i));
       expect((await post(structured({ events: [{ type: "exec", argv }] }))).status).toBe(200);
-      expect(db.detection.create.mock.calls[0][0].data.event.argv).toEqual(argv);
+      expect(rows.insertDetection.mock.calls[0][1].event.argv).toEqual(argv);
       expect(stored().events_cut).toBeUndefined();
 
       vi.clearAllMocks();
-      db.detection.create.mockResolvedValue({ id: "detection-db" });
+      rows.insertDetection.mockResolvedValue(undefined);
       expect((await post(structured({ events: [{ type: "exec", argv: [...argv, "last"] }] }))).status).toBe(200);
-      const kept: string[] = db.detection.create.mock.calls[0][0].data.event.argv;
+      const kept: string[] = rows.insertDetection.mock.calls[0][1].event.argv;
       expect(kept).toHaveLength(MAX_EVENT_ARRAY_ITEMS);
       expect(kept[0]).toBe("0");
       expect(kept.at(-1)).toBe("last");
@@ -426,7 +436,7 @@ describe("POST /api/ingest/detection", () => {
     it("cuts a non-ASCII string through the route without splitting a character", async () => {
       const cmdline = "é".repeat(MAX_EVENT_STRING_BYTES) + "😀".repeat(1000);
       expect((await post(structured({ events: [{ type: "exec", cmdline }] }))).status).toBe(200);
-      const kept: string = db.detection.create.mock.calls[0][0].data.event.cmdline;
+      const kept: string = rows.insertDetection.mock.calls[0][1].event.cmdline;
       expect(kept.startsWith("éé")).toBe(true);
       expect(kept.endsWith("😀😀")).toBe(true);
       expect(kept).not.toContain("�");
@@ -437,11 +447,11 @@ describe("POST /api/ingest/detection", () => {
       const body = structured({ events: [{ type: "exec", cmdline: "A".repeat(2 * MAX_EVENT_STRING_BYTES) }] });
       const key = { "Idempotency-Key": "b9628fc1-2134-4d4d-bbe6-83fdd1929d7a" };
       expect((await post(body, key)).status).toBe(200);
-      const { ingestPayloadHash } = db.detection.create.mock.calls[0][0].data;
+      const { ingestPayloadHash } = rows.insertDetection.mock.calls[0][1];
       expect(ingestPayloadHash).toBe(createHash("sha256").update(JSON.stringify(body)).digest("hex"));
 
-      db.detection.create.mockRejectedValueOnce({ code: "P2002" });
-      db.detection.findUnique.mockResolvedValueOnce({ ingestPayloadHash });
+      rows.insertDetection.mockRejectedValueOnce(keyTaken);
+      rows.findKeyedDetection.mockResolvedValueOnce({ ingestPayloadHash });
       expect((await post(body, key)).status).toBe(200);
     });
 
@@ -449,21 +459,21 @@ describe("POST /api/ingest/detection", () => {
       const at = "k".repeat(MAX_EVENT_KEY_BYTES);
       expect((await post(structured({ events: [{ type: "exec", [at]: 1 }] }))).status).toBe(200);
       vi.clearAllMocks();
-      db.detection.create.mockResolvedValue({ id: "detection-db" });
+      rows.insertDetection.mockResolvedValue(undefined);
       expect((await post(structured({ events: [{ type: "exec", [`${at}k`]: 1 }] }))).status).toBe(400);
       const huge = { type: "exec", nested: { ["k".repeat(5_000_000)]: 1 } };
       expect((await post(structured({ events: [huge] }))).status).toBe(400);
-      expect(db.detection.create).not.toHaveBeenCalled();
+      expect(rows.insertDetection).not.toHaveBeenCalled();
     });
 
     it("refuses an object with more keys than any schema event, and accepts one at the bound", async () => {
       const keys = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, i]));
       expect((await post(structured({ events: [keys(MAX_EVENT_KEYS)] }))).status).toBe(200);
       vi.clearAllMocks();
-      db.detection.create.mockResolvedValue({ id: "detection-db" });
+      rows.insertDetection.mockResolvedValue(undefined);
       expect((await post(structured({ events: [keys(MAX_EVENT_KEYS + 1)] }))).status).toBe(400);
       expect((await post(structured({ events: [{ type: "exec", env: keys(300_000) }] }))).status).toBe(400);
-      expect(db.detection.create).not.toHaveBeenCalled();
+      expect(rows.insertDetection).not.toHaveBeenCalled();
     });
 
     it("refuses a body nested past what JSON.stringify can hash with a 400, not a 500", async () => {
@@ -487,7 +497,7 @@ describe("POST /api/ingest/detection", () => {
       // level `levels + 1`.
       expect((await post({ ...structured({}), unknown: nested(MAX_BODY_DEPTH) })).status).toBe(400);
       expect((await post({ ...structured({}), unknown: nested(MAX_BODY_DEPTH - 1) })).status).toBe(200);
-      expect(db.detection.create).toHaveBeenCalledTimes(1);
+      expect(rows.insertDetection).toHaveBeenCalledTimes(1);
     });
 
     it("bounds the legacy meta like an event", async () => {
@@ -499,15 +509,15 @@ describe("POST /api/ingest/detection", () => {
         meta,
       });
       expect((await post(legacy({ hostname: "host-a", note: "N".repeat(2 * MAX_EVENT_STRING_BYTES) }))).status).toBe(200);
-      const { meta } = db.detection.create.mock.calls[0][0].data;
+      const { meta } = rows.insertDetection.mock.calls[0][1];
       expect(meta.hostname).toBe("host-a");
       expect(Buffer.byteLength(meta.note)).toBeLessThanOrEqual(MAX_EVENT_STRING_BYTES);
       expect(meta.events_cut).toEqual({ droppedEvents: 0, cutStrings: 1, cutArrays: 0, nulStrings: 0 });
 
       vi.clearAllMocks();
-      db.detection.create.mockResolvedValue({ id: "detection-db" });
+      rows.insertDetection.mockResolvedValue(undefined);
       expect((await post(legacy({ ["k".repeat(MAX_EVENT_KEY_BYTES + 1)]: 1 }))).status).toBe(400);
-      expect(db.detection.create).not.toHaveBeenCalled();
+      expect(rows.insertDetection).not.toHaveBeenCalled();
     });
 
     it("replaces a NUL, which jsonb cannot store, instead of failing the insert", async () => {
@@ -516,7 +526,7 @@ describe("POST /api/ingest/detection", () => {
         events: [{ type: "dns_query", query: "evil\u0000.example" }],
       }));
       expect(response.status).toBe(200);
-      const { event, meta } = db.detection.create.mock.calls[0][0].data;
+      const { event, meta } = rows.insertDetection.mock.calls[0][1];
       expect(event.query).toBe("evil�.example");
       expect(meta.title).toBe("T1059 name=a�b");
       expect(meta.events_cut).toEqual({ droppedEvents: 0, cutStrings: 0, cutArrays: 0, nulStrings: 1 });
@@ -566,7 +576,7 @@ describe("POST /api/ingest/detection", () => {
       ]) {
         expect((await post(structured({ source }))).status, JSON.stringify(source).slice(0, 80)).toBe(400);
       }
-      expect(db.detection.create).not.toHaveBeenCalled();
+      expect(rows.insertDetection).not.toHaveBeenCalled();
     });
 
     it("accepts identifiers at their bounds", async () => {
@@ -594,7 +604,7 @@ describe("POST /api/ingest/detection", () => {
       expect((await post(structured({ source: ml, attributions: [attribution("f".repeat(129))] }))).status).toBe(400);
       const many = Array.from({ length: 65 }, (_, i) => attribution(`f${i}`));
       expect((await post(structured({ source: ml, attributions: many }))).status).toBe(400);
-      expect(db.detection.create).not.toHaveBeenCalled();
+      expect(rows.insertDetection).not.toHaveBeenCalled();
     });
   });
 
@@ -609,7 +619,7 @@ describe("POST /api/ingest/detection", () => {
       events: [],
     });
     expect(response.status).toBe(400);
-    expect(db.detection.create).not.toHaveBeenCalled();
+    expect(rows.insertDetection).not.toHaveBeenCalled();
   });
 
   it("stores a retry key scoped to the enrolled agent", async () => {
@@ -623,11 +633,11 @@ describe("POST /api/ingest/detection", () => {
     const key = "b9628fc1-2134-4d4d-bbe6-83fdd1929d7a";
     const response = await post(body, { "Idempotency-Key": key });
     expect(response.status).toBe(200);
-    expect(db.detection.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+    expect(rows.insertDetection).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       agentId: "agent-db",
       ingestId: key,
       ingestPayloadHash: createHash("sha256").update(JSON.stringify(body)).digest("hex"),
-    }) });
+    }));
   });
 
   it("acknowledges a retried detection without storing or counting it twice", async () => {
@@ -640,22 +650,19 @@ describe("POST /api/ingest/detection", () => {
     };
     const key = "b9628fc1-2134-4d4d-bbe6-83fdd1929d7a";
     const hash = createHash("sha256").update(JSON.stringify(body)).digest("hex");
-    db.detection.create.mockRejectedValueOnce({ code: "P2002" });
-    db.detection.findUnique.mockResolvedValueOnce({ ingestPayloadHash: hash });
+    rows.insertDetection.mockRejectedValueOnce(keyTaken);
+    rows.findKeyedDetection.mockResolvedValueOnce({ ingestPayloadHash: hash });
 
     const response = await post(body, { "Idempotency-Key": key });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: "accepted" });
-    expect(db.detection.findUnique).toHaveBeenCalledWith({
-      where: { agentId_ingestId: { agentId: "agent-db", ingestId: key } },
-      select: { ingestPayloadHash: true },
-    });
+    expect(rows.findKeyedDetection).toHaveBeenCalledWith(expect.anything(), "agent-db", key);
     expect(prevalence.recordObservations).not.toHaveBeenCalled();
   });
 
   it("rejects reuse of an idempotency key for different evidence", async () => {
-    db.detection.create.mockRejectedValueOnce({ code: "P2002" });
-    db.detection.findUnique.mockResolvedValueOnce({ ingestPayloadHash: "other" });
+    rows.insertDetection.mockRejectedValueOnce(keyTaken);
+    rows.findKeyedDetection.mockResolvedValueOnce({ ingestPayloadHash: "other" });
     const response = await post({
       timestamp_ns: 1_700_000_000_000_000_000,
       technique: "T1059",
@@ -676,7 +683,7 @@ describe("POST /api/ingest/detection", () => {
       meta: {},
     }, { "Idempotency-Key": "bad" });
     expect(response.status).toBe(400);
-    expect(db.detection.create).not.toHaveBeenCalled();
+    expect(rows.insertDetection).not.toHaveBeenCalled();
   });
 
   it("refuses a body that is not valid JSON with a 400 counted as a 4xx, not a 500", async () => {
@@ -687,9 +694,8 @@ describe("POST /api/ingest/detection", () => {
     }));
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: "Body is not valid JSON" });
-    expect(db.detection.create).not.toHaveBeenCalled();
-    // received, accepted, skipped, refused_4xx, refused_5xx
-    expect(stats().map((v) => v.slice(4, 9))).toEqual([[1, 0, 0, 1, 0]]);
+    expect(rows.insertDetection).not.toHaveBeenCalled();
+    expect(stats()).toEqual([expect.objectContaining({ received: 1, accepted: 0, skipped: 0, refusedStatus: 400 })]);
   });
 
   describe("ingest health (#899)", () => {
@@ -700,32 +706,32 @@ describe("POST /api/ingest/detection", () => {
       event: { type: "exec" },
       meta: {},
     };
-    // tenant, agent, kind, bucket, received, accepted, skipped, refused_4xx, refused_5xx, lag_max_ms, last_accepted_at
-    const counted = () => stats().map((v) => [v[2], ...v.slice(4, 9)]);
+    // kind, received, accepted, skipped, refused status
+    const counted = () => stats().map((v) => [v.kind, v.received, v.accepted, v.skipped, v.refusedStatus]);
 
     it("counts a stored detection as accepted, with its lag", async () => {
       await post(body);
       const [row] = stats();
-      expect(row.slice(0, 3)).toEqual(["tenant-db", "agent-db", "detection"]);
-      expect(counted()).toEqual([["detection", 1, 1, 0, 0, 0]]);
-      expect(row[10]).toBe(1); // one event time counted
-      expect(row[11]).toBeGreaterThan(0); // lag_max_ms
+      expect([row.tenantId, row.agentId, row.kind]).toEqual(["tenant-db", "agent-db", "detection"]);
+      expect(counted()).toEqual([["detection", 1, 1, 0, null]]);
+      expect(row.lag?.count).toBe(1); // one event time counted
+      expect(row.lag?.maxMs).toBeGreaterThan(0);
     });
 
     it("counts a reused idempotency key as a 4xx refusal", async () => {
-      db.detection.create.mockRejectedValueOnce({ code: "P2002" });
-      db.detection.findUnique.mockResolvedValueOnce({ ingestPayloadHash: "other" });
+      rows.insertDetection.mockRejectedValueOnce(keyTaken);
+      rows.findKeyedDetection.mockResolvedValueOnce({ ingestPayloadHash: "other" });
       await post(body, { "Idempotency-Key": "b9628fc1-2134-4d4d-bbe6-83fdd1929d7a" });
-      expect(counted()).toEqual([["detection", 1, 0, 0, 1, 0]]);
+      expect(counted()).toEqual([["detection", 1, 0, 0, 409]]);
     });
 
     it("counts an invalid payload as a 4xx and a storage failure as a 5xx", async () => {
       await post({ ...body, technique: undefined });
-      db.detection.create.mockRejectedValueOnce(new Error("db down"));
+      rows.insertDetection.mockRejectedValueOnce(new Error("db down"));
       await post(body);
       expect(counted()).toEqual([
-        ["detection", 1, 0, 0, 1, 0],
-        ["detection", 1, 0, 0, 0, 1],
+        ["detection", 1, 0, 0, 400],
+        ["detection", 1, 0, 0, 500],
       ]);
     });
 
@@ -733,8 +739,13 @@ describe("POST /api/ingest/detection", () => {
       db.agent.findUnique.mockResolvedValueOnce(null);
       expect((await post(body)).status).toBe(403);
       expect(stats()).toHaveLength(0);
-      db.$executeRaw.mockRejectedValue(new Error("db down"));
+      // The real `recordIngest`, on a client that fails every query.
+      const actual = await vi.importActual<typeof import("@/lib/ingest/stats")>("@/lib/ingest/stats");
+      ingestStats.recordIngest.mockImplementation(actual.recordIngest);
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
       expect((await post(body)).status).toBe(200);
+      expect(logged).toHaveBeenCalledWith("Ingest stats update failed:", expect.any(Error));
+      logged.mockRestore();
     });
   });
 });

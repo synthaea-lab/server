@@ -1,6 +1,9 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { sql } from "drizzle-orm";
 import { NextRequest } from "next/server";
 import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
+import { decoyTableExists, findDecoyHolders } from "@/lib/ingest/decoy-store";
 import { createMtlsHeaders } from "../helpers/http";
 import { POST as register } from "@/app/api/ingest/decoy/route";
 import { GET as cronSilentAgents } from "@/app/api/cron/detect-silent-agents/route";
@@ -269,7 +272,29 @@ describe("decoy tokens (real database)", () => {
   });
 
   it("finds its table", async () => {
-    expect(await checkDecoyTable(prisma)).toBe(true);
+    expect(await checkDecoyTable(db)).toBe(true);
+  });
+
+  it("answers that the table is missing, rather than failing, when it was never created", async () => {
+    class RolledBack extends Error {}
+    // Dropped inside a transaction that is rolled back: the other tests keep their table.
+    const missing = db.transaction(async (tx) => {
+      await tx.execute(sql`drop table decoy_tokens`);
+      expect(await decoyTableExists(tx)).toBe(false);
+      throw new RolledBack();
+    });
+    await expect(missing).rejects.toBeInstanceOf(RolledBack);
+    expect(await decoyTableExists(db)).toBe(true);
+  });
+
+  it("looks up at most the holders it is asked for", async () => {
+    const tenant = await createTestTenant();
+    const hash = hashToken(TOKEN);
+    for (let i = 0; i < 3; i++) {
+      const agent = await createTestAgent(tenant.id);
+      await register(registration(agent.enrollmentId, [hash]));
+    }
+    expect(await findDecoyHolders(db, hash, 2)).toHaveLength(2);
   });
 
   it("refuses to delete an agent that holds decoy hashes", async () => {

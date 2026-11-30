@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { authenticateAgent } from "@/lib/access/agent-auth";
 import { DecoyLimitError, DecoyRegistration, registerDecoyTokens } from "@/lib/ingest/decoy";
+import { markAgentSeen } from "@/lib/ingest/last-seen";
 import { readJsonBody } from "@/lib/http/json-body";
 
 /**
@@ -19,9 +20,9 @@ export async function POST(req: NextRequest) {
     const read = await readJsonBody(req);
     if ("response" in read) return read.response;
     const body = DecoyRegistration.parse(read.body);
-    const result = await registerDecoyTokens(prisma, agent, body.tokens);
+    const result = await registerDecoyTokens(db, agent, body.tokens);
 
-    await prisma.agent.update({ where: { id: agent.id }, data: { lastSeen: new Date() } });
+    await markAgentSeen(db, agent.id);
     return NextResponse.json({ status: "accepted", ...result });
   } catch (error) {
     if (error instanceof z.ZodError) {

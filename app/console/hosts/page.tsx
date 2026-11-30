@@ -58,7 +58,7 @@ async function loadViewData(view: FleetView, tenantId: string, now: Date): Promi
   if (view === "ingest") {
     return {
       view,
-      ingest: await loadIngestHealth(prisma, tenantId, now),
+      ingest: await loadIngestHealth(db, tenantId, now),
       // Only when the archive is on: otherwise nothing is queued and the panel would say nothing true.
       lakeBacklog: lakeEnabled() ? await loadLakeBacklog(db, tenantId, now) : null,
     };

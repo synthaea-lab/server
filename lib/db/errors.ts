@@ -7,6 +7,7 @@
 const UNIQUE_VIOLATION = "23505";
 const FOREIGN_KEY_VIOLATION = "23503";
 const QUERY_CANCELED = "57014";
+const UNDEFINED_TABLE = "42P01";
 
 function sqlState(error: unknown): string | undefined {
   for (let current: unknown = error; current && typeof current === "object"; current = (current as { cause?: unknown }).cause) {
@@ -32,6 +33,11 @@ export function isForeignKeyViolation(error: unknown): boolean {
  */
 export function isStatementTimeout(error: unknown): boolean {
   return sqlState(error) === QUERY_CANCELED;
+}
+
+/** The statement names a table that does not exist (a schema never created, or not yet). */
+export function isUndefinedTable(error: unknown): boolean {
+  return sqlState(error) === UNDEFINED_TABLE;
 }
 
 /**

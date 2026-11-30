@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { authenticateAgent, type AuthenticatedAgent } from "@/lib/access/agent-auth";
 import { z } from "zod";
 import { parseDetectionPayload, type StoredDetectionPayload } from "@/lib/ingest/detection-payload";
@@ -42,7 +42,7 @@ async function ingestDetection(req: NextRequest, agent: AuthenticatedAgent): Pro
   const body = await readJsonBody(req);
   const detection = parseDetectionPayload(body);
   const key = parseIngestKey(req.headers.get("Idempotency-Key"), body);
-  const outcome = await storeDetection(prisma, agent, detection, key);
+  const outcome = await storeDetection(db, agent, detection, key);
   return answerOutcome(outcome, agent, detection);
 }
 
@@ -92,5 +92,5 @@ function refusalFor(error: unknown): Refusal {
 }
 
 function countIngest(agent: AuthenticatedAgent, outcome: IngestOutcome, now = new Date()): Promise<void> {
-  return recordIngest(prisma, agent.tenantId, agent.id, "detection", outcome, now);
+  return recordIngest(db, agent.tenantId, agent.id, "detection", outcome, now);
 }
