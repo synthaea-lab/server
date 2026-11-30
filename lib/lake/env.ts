@@ -4,33 +4,71 @@ import { S3LakeReader, S3LakeStore } from "@/lib/lake/s3-store";
 
 type Env = Record<string, string | undefined>;
 
+/** The names of the variables that hold one access key pair. */
+type CredentialNames = { id: string; secret: string };
+
+const WRITER_CREDS: CredentialNames = { id: "LAKE_S3_ACCESS_KEY_ID", secret: "LAKE_S3_SECRET_ACCESS_KEY" };
+
+export type S3Settings = {
+  bucket: string;
+  endpoint: string | undefined;
+  region: string;
+  prefix: string;
+  forcePathStyle: boolean;
+  accessKeyId: string | undefined;
+  secretAccessKey: string | undefined;
+};
+
 /** The S3 settings, from the environment. Documented in `server/datalake/README.md`. */
-export function s3Settings(env: Env, creds: { id: string; secret: string } = { id: "LAKE_S3_ACCESS_KEY_ID", secret: "LAKE_S3_SECRET_ACCESS_KEY" }) {
-  const bucket = env.LAKE_S3_BUCKET ?? "";
+export function s3Settings(env: Env, creds: CredentialNames = WRITER_CREDS): S3Settings {
   const endpoint = env.LAKE_S3_ENDPOINT || undefined;
-  const forcePath = env.LAKE_S3_FORCE_PATH_STYLE;
+  const forcePathStyle = pathStyleSetting(env.LAKE_S3_FORCE_PATH_STYLE, endpoint);
+  const { accessKeyId, secretAccessKey } = credentialPair(env, creds);
+  return {
+    bucket: env.LAKE_S3_BUCKET ?? "",
+    endpoint,
+    region: env.LAKE_S3_REGION || "us-east-1",
+    prefix: env.LAKE_S3_PREFIX ?? "",
+    forcePathStyle,
+    accessKeyId,
+    secretAccessKey,
+  };
+}
+
+/** @throws Error for a value other than "true", "false", empty or unset. */
+function pathStyleSetting(forcePath: string | undefined, endpoint: string | undefined): boolean {
   if (forcePath !== undefined && forcePath !== "" && forcePath !== "true" && forcePath !== "false") {
     throw new Error(`LAKE_S3_FORCE_PATH_STYLE must be "true" or "false", got "${forcePath}"`);
   }
+  // MinIO and most self-hosted stores need path-style addressing; a custom endpoint defaults to it.
+  return forcePath === "true" || (forcePath !== "false" && endpoint !== undefined);
+}
+
+/** @throws Error for one half of the pair without the other. */
+function credentialPair(env: Env, creds: CredentialNames): Pick<S3Settings, "accessKeyId" | "secretAccessKey"> {
   const accessKeyId = env[creds.id] || undefined;
   const secretAccessKey = env[creds.secret] || undefined;
   // One without the other is a misconfiguration, not a request for the default credential chain.
   if ((accessKeyId === undefined) !== (secretAccessKey === undefined)) {
     throw new Error(`${creds.id} and ${creds.secret} must be set together`);
   }
-  return {
-    bucket,
-    endpoint,
-    region: env.LAKE_S3_REGION || "us-east-1",
-    prefix: env.LAKE_S3_PREFIX ?? "",
-    // MinIO and most self-hosted stores need path-style addressing; a custom endpoint defaults to it.
-    forcePathStyle: forcePath === "true" || (forcePath !== "false" && endpoint !== undefined),
-    accessKeyId,
-    secretAccessKey,
-  };
+  return { accessKeyId, secretAccessKey };
 }
 
-function s3Client(s: ReturnType<typeof s3Settings>): S3Client {
+/**
+ * The directory the environment names, or "" for a bucket.
+ *
+ * @throws Error when both a directory and a bucket are set: writing to one while retention reads the
+ *   other would silently split the lake.
+ */
+function lakeDirectory(env: Env): string {
+  const dir = env.LAKE_DIR ?? "";
+  const bucket = env.LAKE_S3_BUCKET ?? "";
+  if (dir !== "" && bucket !== "") throw new Error("Set LAKE_DIR or LAKE_S3_BUCKET, not both");
+  return dir;
+}
+
+function s3Client(s: S3Settings): S3Client {
   return new S3Client({
     region: s.region,
     endpoint: s.endpoint,
@@ -53,11 +91,7 @@ let cached: { key: string; store: LakeStore } | null = null;
  */
 export function lakeStoreFromEnv(env: Env = process.env): LakeStore | null {
   if (!lakeEnabled(env)) return null;
-  const dir = env.LAKE_DIR ?? "";
-  const bucket = env.LAKE_S3_BUCKET ?? "";
-  if (dir !== "" && bucket !== "") {
-    throw new Error("Set LAKE_DIR or LAKE_S3_BUCKET, not both");
-  }
+  const dir = lakeDirectory(env);
   if (dir !== "") return new FsLakeStore(dir);
 
   const s = s3Settings(env);
@@ -82,7 +116,7 @@ export function lakeCompactionIoFromEnv(env: Env = process.env): { store: LakeSt
   return { store, reader: new S3LakeReader({ bucket: s.bucket, prefix: s.prefix, client: s3Client(s) }) };
 }
 
-const READER_CREDS = { id: "LAKE_S3_READER_ACCESS_KEY_ID", secret: "LAKE_S3_READER_SECRET_ACCESS_KEY" };
+const READER_CREDS: CredentialNames = { id: "LAKE_S3_READER_ACCESS_KEY_ID", secret: "LAKE_S3_READER_SECRET_ACCESS_KEY" };
 let cachedReader: { key: string; reader: LakeReader } | null = null;
 
 /**
@@ -101,9 +135,7 @@ let cachedReader: { key: string; reader: LakeReader } | null = null;
  */
 export function lakeReaderFromEnv(env: Env = process.env): LakeReader | null {
   if (!lakeEnabled(env)) return null;
-  const dir = env.LAKE_DIR ?? "";
-  const bucket = env.LAKE_S3_BUCKET ?? "";
-  if (dir !== "" && bucket !== "") throw new Error("Set LAKE_DIR or LAKE_S3_BUCKET, not both");
+  const dir = lakeDirectory(env);
   if (dir !== "") return new FsLakeStore(dir);
 
   const s = s3Settings(env, READER_CREDS);
