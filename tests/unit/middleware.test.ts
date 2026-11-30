@@ -69,17 +69,16 @@ describe("middleware identity headers", () => {
     expect(getSession).not.toHaveBeenCalled();
   });
 
-  it("treats the login page, the root and the prefix-matched families as public, prefix look-alikes included", async () => {
-    // Pins the matching as it stands: `/api/ingest`, `/api/auth` and `/api/health` are bare
-    // prefixes (no trailing slash), `/api/v1/ingest/` and `/api/cron/` are not.
-    for (const path of ["/login", "/", "/api/ingest", "/api/ingestx", "/api/auth", "/api/authz", "/api/healthz"]) {
+  it("treats the login page, the root and the public families as public, and no look-alike of them", async () => {
+    for (const path of ["/login", "/", "/api/ingest/detection", "/api/auth/sign-in/email", "/api/health"]) {
       const res = await middleware(spoofedRequest(path));
       expect(forwardedNames(res), path).not.toBeNull();
       expect(forwardedNames(res), path).not.toContain("x-tenant-id");
     }
     expect(getSession).not.toHaveBeenCalled();
     getSession.mockResolvedValue(null);
-    for (const path of ["/login/x", "/api/v1/ingest", "/api/v1/ingestx", "/console"]) {
+    // `/api/authz` and its kind were public while the prefixes had no trailing slash.
+    for (const path of ["/api/ingestx", "/api/authz", "/api/healthz", "/api/health/x", "/login/x", "/api/v1/ingest", "/api/v1/ingestx", "/console"]) {
       const res = await middleware(spoofedRequest(path));
       expect(res.headers.get("location"), path).toContain("/login");
     }

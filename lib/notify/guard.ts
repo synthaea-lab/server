@@ -256,18 +256,23 @@ function addressKey(address: string): string {
 const METADATA_KEYS = METADATA_ADDRESSES.map(addressKey);
 const METADATA_V4_KEYS = METADATA_ADDRESSES.filter((m) => isIP(m) === 4).map(addressKey);
 
-/** The embeddings through which a metadata IPv4 is recognised. */
-const METADATA_EMBEDDINGS: ReadonlySet<V4Embedding> = new Set<V4Embedding>(["mapped", "translated", "nat64", "6to4"]);
+/**
+ * Every IPv6 form that carries an IPv4 address: the metadata and never-allowed checks look
+ * through all of them. Two sets once each missed one, the metadata check the compatible form
+ * (`::168.63.129.16` passed) and the never-allowed check the translated one
+ * (`::ffff:0:127.0.0.1` passed for an allowlisted host).
+ */
+const EVERY_EMBEDDING: ReadonlySet<V4Embedding> = new Set<V4Embedding>(V4_EMBEDDINGS.map((e) => e.form));
 
 function isMetadataAddress(address: string): boolean {
   const target = addressKey(address);
   if (!target) return false;
   if (METADATA_KEYS.includes(target)) return true;
   if (isIP(address) !== 6) return false;
-  // The same addresses reached through a mapped, translated, NAT64 or 6to4 form.
+  // The same addresses reached through any form that carries an IPv4.
   const bytes = parseV6(address);
   const form = bytes ? v4EmbeddingOf(bytes) : null;
-  if (!bytes || !form || !METADATA_EMBEDDINGS.has(form)) return false;
+  if (!bytes || !form || !EVERY_EMBEDDING.has(form)) return false;
   return METADATA_V4_KEYS.includes(embeddedV4(bytes, form).join("."));
 }
 
@@ -275,21 +280,17 @@ function isNeverAllowedV4(b: number[]): boolean {
   return b[0] === 0 || b[0] === 127 || (b[0] === 169 && b[1] === 254);
 }
 
-/** The embeddings judged by the IPv4 they carry. */
-const NEVER_ALLOWED_EMBEDDINGS: ReadonlySet<V4Embedding> = new Set<V4Embedding>(["compatible", "mapped", "nat64", "6to4"]);
-
 function isNeverAllowedV6(b: number[]): boolean {
   const form = v4EmbeddingOf(b);
   // Of `::` to `::ff`, only the unspecified and the loopback address are never allowed.
   if (form === "compatible" && hasZeroCompatiblePrefix(b)) return b[15] <= 1;
-  if (form && NEVER_ALLOWED_EMBEDDINGS.has(form)) return isNeverAllowedV4(embeddedV4(b, form));
+  if (form && EVERY_EMBEDDING.has(form)) return isNeverAllowedV4(embeddedV4(b, form));
   return b[0] === 0xfe && (b[1] & 0xc0) === 0x80; // fe80::/10
 }
 
 /**
  * Addresses no allowlist can open: loopback, link-local (the cloud metadata address included) and
- * the unspecified address, judged by the embedded IPv4 for the mapped, compatible, NAT64 and
- * 6to4 forms. The operator allowlist (`NOTIFY_ALLOWED_PRIVATE_HOSTS`) is for an on-prem receiver
+ * the unspecified address, judged by the embedded IPv4 for every form that carries one. The operator allowlist (`NOTIFY_ALLOWED_PRIVATE_HOSTS`) is for an on-prem receiver
  * on a private network, not for the server's own host or its metadata service.
  */
 export function isNeverAllowed(address: string): boolean {

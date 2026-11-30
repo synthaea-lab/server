@@ -66,8 +66,9 @@ flowchart LR
 | Console user | better-auth session cookie with an active organization | [`middleware.ts`](../middleware.ts), then [`requireTenantMember`](../lib/access/admin-auth.ts) or [`requireTenantAdmin`](../lib/access/admin-auth.ts) in the route; [`requireConsoleTenant`](../lib/access/console-session.ts) in pages | The session's `activeOrganizationId` |
 | Scheduler | `Authorization: Bearer <CRON_SECRET>` | [`verifyCronRequest`](../lib/access/cron-auth.ts) | None: jobs iterate over every tenant |
 
-The middleware keeps a fixed list of public paths (agent ingest and downloads, `/api/auth`,
-`/api/health`, `/api/cron/*`, `/login`, `/`). On those it removes any client-supplied
+The middleware keeps a fixed list of public paths (agent ingest and downloads, `/api/auth/*`,
+`/api/health`, `/api/cron/*`, `/login`, `/`; a family is matched with its trailing `/`, so a
+look-alike such as `/api/authz` is not public). On those it removes any client-supplied
 `x-tenant-id` and `x-user-id` and lets the route authenticate the caller itself. On every other
 matched path it looks up the session, redirects to `/login` without one, and otherwise sets those
 two headers from the session. Route handlers read the tenant only from them, through

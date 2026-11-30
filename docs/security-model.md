@@ -75,7 +75,7 @@ a member of no organization can act on no tenant.
 
 [`middleware.ts`](../middleware.ts) runs before every `/api/*` and `/console/*` route:
 
-- On public paths (agent endpoints, `/api/auth`, `/api/health`, `/api/cron/*`, `/login`, `/`) it
+- On public paths (agent endpoints, `/api/auth/*`, `/api/health`, `/api/cron/*`, `/login`, `/`) it
   deletes any client-supplied `x-tenant-id` and `x-user-id` and passes the request on. Those
   routes authenticate their caller themselves.
 - Everywhere else it reads the session and redirects to `/login` without one. With one, it deletes
@@ -184,7 +184,9 @@ sets `NEXT_MANUAL_SIG_HANDLE` so that a pending alarm is written before the proc
   once, every address is checked, and the connection is made to the checked address with the
   original `Host` and SNI, so a DNS answer cannot change between check and connect. Private
   addresses are refused unless `NOTIFY_ALLOWED_PRIVATE_HOSTS` allows that host for that tenant;
-  loopback, link-local and known cloud metadata addresses are refused for everyone. Payloads carry
+  loopback, link-local and known cloud metadata addresses are refused for everyone, also when
+  written in any IPv6 form that carries an IPv4 address (mapped, compatible, translated, NAT64,
+  6to4). Payloads carry
   no detection content and are signed with HMAC-SHA256 (see the
   [integrations note](../integrations/README.md)).
 - **Case narratives** send the LLM endpoint only an allowlisted evidence graph built from the
