@@ -69,9 +69,15 @@ function errorResponse(name: string, error: unknown): NextResponse {
       : { error: error.message, details: error.details };
     return NextResponse.json(body, { status: error.status });
   }
-  if (error instanceof z.ZodError) {
-    return NextResponse.json({ error: "Invalid request", details: error.errors }, { status: 400 });
-  }
+  if (error instanceof z.ZodError) return invalidRequest(error);
   console.error(`${name} failed:`, error);
   return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+}
+
+/**
+ * The 400 for a body that failed its schema: `{ error: "Invalid request", details: issues }`.
+ * For the handlers that `safeParse` themselves; `route` answers a thrown `ZodError` with it.
+ */
+export function invalidRequest(error: z.ZodError): NextResponse {
+  return NextResponse.json({ error: "Invalid request", details: error.errors }, { status: 400 });
 }

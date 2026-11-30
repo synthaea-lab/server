@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { authenticateAgent } from "@/lib/access/agent-auth";
+import { authenticateAgent, type AuthenticatedAgent } from "@/lib/access/agent-auth";
 import { loadActiveManifest } from "@/lib/content/active-manifest";
 import { artifactFile } from "@/lib/content/storage-paths";
+import { artifactContentType, artifactResponse, hashMismatchResponse } from "@/lib/http/artifact-response";
 import fs from "fs/promises";
-import path from "path";
 import crypto from "crypto";
 
 /**
@@ -29,79 +29,73 @@ export async function GET(req: NextRequest) {
   try {
     const authenticated = await authenticateAgent(req);
     if ("response" in authenticated) return authenticated.response;
-    const { agent } = authenticated;
 
     const { searchParams } = new URL(req.url);
     const artifactPath = searchParams.get("path");
-    const expectedSha256 = searchParams.get("sha256");
-
     if (!artifactPath) {
-      return NextResponse.json(
-        { error: "Missing 'path' query parameter" },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: "Missing 'path' query parameter" }, { status: 400 });
     }
 
-    const active = await loadActiveManifest(agent);
-    if (!active.ok) {
-      return NextResponse.json({ error: active.error }, { status: active.status });
-    }
-    const entry = active.manifest.entries.find((e) => e.path === artifactPath);
-    if (!entry) {
-      return NextResponse.json({ error: "Artifact not found" }, { status: 404 });
-    }
-
-    if (expectedSha256 && expectedSha256 !== entry.sha256) {
-      return NextResponse.json(
-        { error: "Hash mismatch", expected: expectedSha256, actual: entry.sha256 },
-        { status: 409 }
-      );
-    }
-
-    // The manifest is signed but its entry paths are not trusted as filesystem
-    // paths: keep the traversal guard as defense in depth.
-    if (artifactPath.includes("..") || artifactPath.startsWith("/")) {
-      return NextResponse.json({ error: "Invalid artifact path" }, { status: 400 });
-    }
-
-    // TODO: Fetch from object store in production
-    // For now, serve from local filesystem (dev only)
-    let fileBuffer: Buffer;
-    try {
-      fileBuffer = await fs.readFile(artifactFile(entry.sha256));
-    } catch (error) {
-      if ((error as { code?: string }).code === "ENOENT") {
-        return NextResponse.json({ error: "Artifact not found" }, { status: 404 });
-      }
-      throw error;
-    }
-
-    const actualSha256 = crypto.createHash("sha256").update(fileBuffer).digest("hex");
-    if (actualSha256 !== entry.sha256) {
-      console.error(
-        `Stored artifact ${artifactPath} does not match the manifest: expected ${entry.sha256}, got ${actualSha256}`
-      );
-      return NextResponse.json({ error: "Stored artifact failed integrity check" }, { status: 502 });
-    }
-
-    const ext = path.extname(artifactPath);
-    let contentType = "application/octet-stream";
-    if (ext === ".sigma" || ext === ".yaml" || ext === ".yml") {
-      contentType = "application/x-yaml";
-    } else if (ext === ".json") {
-      contentType = "application/json";
-    }
-
-    return new NextResponse(new Uint8Array(fileBuffer), {
-      status: 200,
-      headers: {
-        "Content-Type": contentType,
-        "Content-Length": fileBuffer.length.toString(),
-        "X-Content-SHA256": actualSha256,
-      },
-    });
+    const listed = await listedHash(authenticated.agent, artifactPath, searchParams.get("sha256"));
+    if (typeof listed !== "string") return listed;
+    return await storedArtifact(artifactPath, listed);
   } catch (error) {
     console.error("Content artifact download error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+  }
+}
+
+/** The hash the agent's active manifest lists for `artifactPath`, or the refusal to serve it. */
+async function listedHash(
+  agent: AuthenticatedAgent,
+  artifactPath: string,
+  expectedSha256: string | null
+): Promise<string | NextResponse> {
+  const active = await loadActiveManifest(agent);
+  if (!active.ok) {
+    return NextResponse.json({ error: active.error }, { status: active.status });
+  }
+  const entry = active.manifest.entries.find((listedEntry) => listedEntry.path === artifactPath);
+  if (!entry) {
+    return NextResponse.json({ error: "Artifact not found" }, { status: 404 });
+  }
+  if (expectedSha256 && expectedSha256 !== entry.sha256) {
+    return hashMismatchResponse(expectedSha256, entry.sha256);
+  }
+  return entry.sha256;
+}
+
+/** The stored bytes of a listed artifact, sent only if they still hash to the manifest's value. */
+async function storedArtifact(artifactPath: string, sha256: string): Promise<NextResponse> {
+  // The manifest is signed but its entry paths are not trusted as filesystem
+  // paths: keep the traversal guard as defense in depth.
+  if (artifactPath.includes("..") || artifactPath.startsWith("/")) {
+    return NextResponse.json({ error: "Invalid artifact path" }, { status: 400 });
+  }
+
+  // TODO: Fetch from object store in production
+  // For now, serve from local filesystem (dev only)
+  const bytes = await readIfPresent(artifactFile(sha256));
+  if (!bytes) {
+    return NextResponse.json({ error: "Artifact not found" }, { status: 404 });
+  }
+
+  const actualSha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+  if (actualSha256 !== sha256) {
+    console.error(
+      `Stored artifact ${artifactPath} does not match the manifest: expected ${sha256}, got ${actualSha256}`
+    );
+    return NextResponse.json({ error: "Stored artifact failed integrity check" }, { status: 502 });
+  }
+  return artifactResponse(bytes, { contentType: artifactContentType(artifactPath), sha256: actualSha256 });
+}
+
+/** A file's bytes, or `undefined` when there is no such file. */
+async function readIfPresent(file: string): Promise<Buffer | undefined> {
+  try {
+    return await fs.readFile(file);
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return undefined;
+    throw error;
   }
 }
