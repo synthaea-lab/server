@@ -3,6 +3,7 @@ import Link from "next/link";
 import { Wordmark } from "@/components/brand/Logo";
 import { SidebarNav } from "@/components/shell/SidebarNav";
 import { SignOutButton } from "@/components/shell/SignOutButton";
+import { CommandBar } from "@/components/shell/CommandBar";
 import { loadConsoleIdentity } from "@/lib/access/console-session";
 
 // Read per request: the session needs a database, which does not exist at build time.
@@ -14,8 +15,13 @@ export default async function ConsoleLayout({ children }: { children: ReactNode 
     <div className="min-h-screen md:flex">
       <aside className="border-b border-line bg-surface/60 md:fixed md:inset-y-0 md:flex md:w-60 md:flex-col md:border-b-0 md:border-r">
         <div className="flex h-14 items-center justify-between px-4">
-          <Link href="/console" aria-label="Synthaea overview">
+          <Link href="/console" aria-label="Synthaea home" className="flex min-w-0 items-center gap-3">
             <Wordmark />
+            {identity?.organization && (
+              <span className="hidden min-w-0 truncate border-l border-line pl-3 text-xs text-fg-muted md:block" title="Organization">
+                {identity.organization}
+              </span>
+            )}
           </Link>
           {identity && (
             <span className="md:hidden">
@@ -23,12 +29,9 @@ export default async function ConsoleLayout({ children }: { children: ReactNode 
             </span>
           )}
         </div>
-        {identity?.organization && (
-          <div className="mx-3 mb-4 hidden rounded-md border border-line bg-canvas px-2.5 py-2 md:block">
-            <p className="text-2xs font-medium uppercase tracking-wider text-fg-subtle">Organization</p>
-            <p className="mt-0.5 truncate text-sm font-medium text-fg">{identity.organization}</p>
-          </div>
-        )}
+        <div className="hidden px-3 pb-4 md:block">
+          <CommandBar />
+        </div>
         <div className="px-3 pb-3 md:flex-1 md:overflow-y-auto">
           <SidebarNav />
         </div>

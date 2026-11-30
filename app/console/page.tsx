@@ -3,6 +3,7 @@ import Link from "next/link";
 import { prisma } from "@/lib/prisma";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { loadOverview, type Overview } from "@/lib/console/overview";
+import { queueHref } from "@/lib/cases/queue";
 import { FLEET_STATUS_LABEL, FLEET_STATUS_ORDER, FLEET_STATUS_TONE } from "@/lib/fleet/view";
 import { ROLLOUT_LABEL, ROLLOUT_TONE } from "@/lib/content/ring-view";
 import { SEVERITY_ORDER, severityTone } from "@/lib/ui/tone";
@@ -12,25 +13,33 @@ import { CaseStatusBadge, HostStatusBadge, SeverityBadge } from "@/components/St
 import { Badge, Dot } from "@/components/ui/Badge";
 import { EmptyState, PageHeader, Panel, Section } from "@/components/ui/Page";
 import { Stat } from "@/components/ui/Stat";
+import { loadDetectionFeed, type FeedRow } from "@/lib/detections/feed";
 import { HostLink } from "@/components/EntityLinks";
 
 export const dynamic = "force-dynamic";
-export const metadata: Metadata = { title: "Overview" };
+export const metadata: Metadata = { title: "Home" };
 
-export default async function OverviewPage() {
+/** How many detections the home page lists; the feed has the rest. */
+const LATEST_DETECTIONS = 8;
+
+export default async function HomePage() {
   const caller = await requireConsoleTenant();
   if ("noOrganization" in caller) return <NoOrganization />;
   const now = new Date();
-  const overview = await loadOverview(prisma, caller.tenantId, now);
+  const [overview, latest] = await Promise.all([
+    loadOverview(prisma, caller.tenantId, now),
+    loadDetectionFeed(prisma, caller.tenantId, { severity: null, ungrouped: false, after: null }, LATEST_DETECTIONS),
+  ]);
 
   return (
     <div>
-      <PageHeader title="Overview" description="What needs a person now: the cases nobody has closed, and the hosts that stopped reporting well." />
+      <PageHeader title="Home" description="What needs a person now: the cases nobody has closed, the hosts that stopped reporting well, and the latest detections." />
       <Stats overview={overview} />
       <div className="mt-10 grid gap-10 lg:grid-cols-[3fr_2fr] lg:gap-8">
         <TriageList overview={overview} now={now} />
         <AttentionList overview={overview} now={now} />
       </div>
+      <LatestDetections rows={latest.rows} />
       <RingStrip overview={overview} />
     </div>
   );
@@ -81,13 +90,14 @@ function TriageList({ overview, now }: { overview: Overview; now: Date }) {
         <EmptyState title="No open case">A case opens when the agents&apos; detections on a host are grouped.</EmptyState>
       ) : (
         <Panel className="divide-y divide-line">
-          {overview.triage.map((case_) => (
-            <Link key={case_.id} href={`/console/cases/${case_.id}`} className="flex items-center gap-4 px-4 py-3 transition-colors hover:bg-raised/60">
-              <SeverityBadge severity={case_.severity} />
-              <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">{case_.title}</span>
-              <CaseStatusBadge status={case_.status} />
-              <span className="w-20 shrink-0 text-right text-xs text-fg-subtle" title={formatTime(case_.createdAt)}>
-                {formatAge(case_.createdAt, now)}
+          {overview.triage.map((item) => (
+            <Link key={`${item.kind}-${item.id}`} href={queueHref("open", item)} className="flex items-center gap-4 px-4 py-3 transition-colors hover:bg-raised/60">
+              <SeverityBadge severity={item.severity} />
+              <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">{item.title}</span>
+              {item.kind === "fleet_case" && <Badge tone="accent">Fleet</Badge>}
+              <CaseStatusBadge status={item.status} />
+              <span className="w-20 shrink-0 text-right text-xs text-fg-subtle" title={formatTime(item.createdAt)}>
+                {formatAge(item.createdAt, now)}
               </span>
             </Link>
           ))}
@@ -158,6 +168,33 @@ function RingStrip({ overview }: { overview: Overview }) {
           </Panel>
         ))}
       </div>
+    </Section>
+  );
+}
+
+function LatestDetections({ rows }: { rows: FeedRow[] }) {
+  return (
+    <Section
+      title="Latest detections"
+      aside={<Link href="/console/detections" className="text-xs font-medium text-accent hover:underline">All detections →</Link>}
+    >
+      {rows.length === 0 ? (
+        <EmptyState title="No detection yet">Detections appear here as the agents upload them.</EmptyState>
+      ) : (
+        <Panel className="divide-y divide-line">
+          {rows.map((row) => (
+            <div key={row.id} className="flex items-center gap-4 px-4 py-2.5 text-sm">
+              <span className="w-36 shrink-0 text-xs text-fg-subtle">{formatTime(row.timestamp)}</span>
+              <SeverityBadge severity={row.severity} />
+              <span className="min-w-0 flex-1 truncate text-fg">{row.title ?? row.technique}</span>
+              <span className="hidden font-mono text-xs text-fg-subtle sm:block">{row.technique}</span>
+              <span className="w-28 shrink-0 truncate text-right">
+                <HostLink id={row.agentId} hostname={row.hostname} />
+              </span>
+            </div>
+          ))}
+        </Panel>
+      )}
     </Section>
   );
 }

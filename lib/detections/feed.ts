@@ -59,7 +59,12 @@ export type FeedRow = {
 
 export type FeedPage = { rows: FeedRow[]; older: FeedFilter | null };
 
-export async function loadDetectionFeed(db: Pick<PrismaClient, "detection" | "agent">, tenantId: string, filter: FeedFilter): Promise<FeedPage> {
+export async function loadDetectionFeed(
+  db: Pick<PrismaClient, "detection" | "agent">,
+  tenantId: string,
+  filter: FeedFilter,
+  pageSize: number = FEED_PAGE_SIZE
+): Promise<FeedPage> {
   const found = await db.detection.findMany({
     where: {
       tenantId,
@@ -69,10 +74,10 @@ export async function loadDetectionFeed(db: Pick<PrismaClient, "detection" | "ag
     // A cursor on the id, not a timestamp bound: detections of one moment are neither skipped nor repeated.
     ...(filter.after && { cursor: { id: filter.after }, skip: 1 }),
     orderBy: [{ timestamp: "desc" }, { id: "desc" }],
-    take: FEED_PAGE_SIZE + 1,
+    take: pageSize + 1,
     select: { id: true, timestamp: true, technique: true, severity: true, agentId: true, caseId: true, meta: true },
   });
-  const page = found.slice(0, FEED_PAGE_SIZE);
+  const page = found.slice(0, pageSize);
   const agents = await db.agent.findMany({
     where: { tenantId, id: { in: Array.from(new Set(page.map((row) => row.agentId))) } },
     select: { id: true, hostname: true },
@@ -80,5 +85,5 @@ export async function loadDetectionFeed(db: Pick<PrismaClient, "detection" | "ag
   const hostname = new Map(agents.map((agent) => [agent.id, agent.hostname]));
   const rows = page.map(({ meta, ...row }) => ({ ...row, title: detectionTitle(meta), hostname: hostname.get(row.agentId) ?? null }));
   const last = page[page.length - 1];
-  return { rows, older: found.length > FEED_PAGE_SIZE && last ? { ...filter, after: last.id } : null };
+  return { rows, older: found.length > pageSize && last ? { ...filter, after: last.id } : null };
 }

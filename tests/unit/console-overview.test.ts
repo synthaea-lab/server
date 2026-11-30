@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { needingAttention, triageOrder } from "@/lib/console/overview";
+import { needingAttention } from "@/lib/console/overview";
+import { triageOrder } from "@/lib/cases/queue";
 
 const at = (iso: string) => new Date(iso);
 

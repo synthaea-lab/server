@@ -1,7 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 import { describeEntity } from "@/lib/cases/fleet-case-view";
 import { CASE_VIEWS, type CaseView } from "@/lib/cases/case-views";
-import { triageOrder } from "@/lib/console/overview";
+import { SEVERITY_ORDER } from "@/lib/ui/tone";
 
 /**
  * The case queue: a host's cases and the fleet cases in one list, the order an analyst works it.
@@ -115,4 +115,16 @@ async function caseHosts(db: Pick<PrismaClient, "detection" | "agent">, tenantId
     else hosts.set(caseId, { count: 1, first: { id: agentId, hostname: hostname.get(agentId) ?? null } });
   }
   return hosts;
+}
+
+function severityRank(severity: string): number {
+  const rank = (SEVERITY_ORDER as readonly string[]).indexOf(severity);
+  return rank === -1 ? SEVERITY_ORDER.length : rank;
+}
+
+/** Cases in the order to look at them: most severe first, then the newest. */
+export function triageOrder<C extends { severity: string; createdAt: Date }>(cases: C[]): C[] {
+  return [...cases].sort(
+    (a, b) => severityRank(a.severity) - severityRank(b.severity) || b.createdAt.getTime() - a.createdAt.getTime()
+  );
 }
