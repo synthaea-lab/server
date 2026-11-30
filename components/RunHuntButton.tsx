@@ -2,7 +2,9 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { isSignInRedirect, runResponseMessage, runSummary, SESSION_EXPIRED_MESSAGE } from "@/lib/hunt/view";
+import { runResponseMessage, runSummary } from "@/lib/hunt/view";
+import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { Button } from "@/components/ui/Button";
 
 export function RunHuntButton({ huntId }: { huntId: string }) {
   const router = useRouter();
@@ -15,7 +17,7 @@ export function RunHuntButton({ huntId }: { huntId: string }) {
     try {
       const res = await fetch(`/api/hunts/${huntId}/run`, { method: "POST" });
       if (isSignInRedirect(res)) {
-        setMessage({ text: SESSION_EXPIRED_MESSAGE, ok: false });
+        setMessage({ text: SESSION_ENDED_MESSAGE, ok: false });
         return;
       }
       const body = await res.json().catch(() => ({}));
@@ -30,16 +32,14 @@ export function RunHuntButton({ huntId }: { huntId: string }) {
   }
 
   return (
-    <div>
-      <button
-        onClick={handleClick}
-        disabled={pending}
-        className="px-3 py-1.5 text-sm font-medium rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
-      >
+    <div className="flex flex-col items-end gap-1.5">
+      <Button variant="primary" onClick={handleClick} disabled={pending}>
         {pending ? "Running…" : "Run now"}
-      </button>
+      </Button>
       {message && (
-        <p className={`mt-2 text-sm ${message.ok ? "text-green-700" : "text-red-600"}`}>{message.text}</p>
+        <p role={message.ok ? "status" : "alert"} className={`max-w-xs text-right text-xs ${message.ok ? "text-success" : "text-danger"}`}>
+          {message.text}
+        </p>
       )}
     </div>
   );

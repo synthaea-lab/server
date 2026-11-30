@@ -1,11 +1,27 @@
+import type { Metadata } from "next";
+import Link from "next/link";
+import { notFound } from "next/navigation";
 import { prisma } from "@/lib/prisma";
 import { requireConsoleTenant } from "@/lib/access/console-session";
+import { FLEET_CASE_DETECTIONS_LIMIT, loadFleetCase, type FleetCaseDetail } from "@/lib/cases/fleet-case-load";
+import { describeEntity } from "@/lib/cases/fleet-case-view";
+import { formatTime } from "@/lib/ui/time";
 import { NoOrganization } from "@/components/NoOrganization";
-import { FLEET_CASE_DETECTIONS_LIMIT, loadFleetCase } from "@/lib/cases/fleet-case-load";
-import { describeEntity, formatWhen, severityStyle, STATUS_LABEL } from "@/lib/cases/fleet-case-view";
-import { notFound } from "next/navigation";
+import { CaseStatusBadge, SeverityBadge } from "@/components/StateBadges";
+import { DefinitionList } from "@/components/ui/DefinitionList";
+import { Footnote, PageHeader, Section } from "@/components/ui/Page";
+import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
+import { HostLink } from "@/components/EntityLinks";
+import { SpreadMap } from "@/components/story/SpreadMap";
+import { Timeline } from "@/components/story/Timeline";
+import { spreadOrder } from "@/lib/cases/spread";
+import { CaseStatusActions } from "@/components/CaseStatusActions";
+import { LiveUpdates } from "@/components/LiveUpdates";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Fleet case" };
+
+const ENTITY_KIND: Record<string, string> = { sha256: "File hash", identity: "Account" };
 
 export default async function FleetCasePage({ params }: { params: { id: string } }) {
   const caller = await requireConsoleTenant();
@@ -19,78 +35,109 @@ export default async function FleetCasePage({ params }: { params: { id: string }
 
   return (
     <div>
-      <a href="/console/fleet-cases" className="text-sm text-indigo-700 hover:underline">
-        ← Fleet cases
-      </a>
-      <div className="mt-2 mb-6 flex items-center gap-3">
-        <h2 className="text-2xl font-bold text-gray-900">Fleet case {fleetCase.id.slice(0, 8)}</h2>
-        <span className={`rounded border px-2 py-0.5 text-xs ${severityStyle(fleetCase.severity)}`}>{fleetCase.severity}</span>
-        <span className="text-sm text-gray-600">{STATUS_LABEL[fleetCase.status] ?? fleetCase.status}</span>
-      </div>
+      <PageHeader
+        back={{ href: "/console/cases", label: "Cases" }}
+        title={`Fleet case ${fleetCase.id.slice(0, 8)}`}
+        meta={
+          <>
+            <SeverityBadge severity={fleetCase.severity} />
+            <CaseStatusBadge status={fleetCase.status} />
+          </>
+        }
+        description="Detections of several hosts, joined on what they share."
+        actions={
+          <div className="flex flex-col items-end gap-3">
+            <CaseStatusActions kind="fleet_case" id={fleetCase.id} status={fleetCase.status} />
+            <LiveUpdates />
+          </div>
+        }
+      />
 
-      <dl className="mb-6 grid grid-cols-1 gap-4 rounded-lg border border-gray-200 bg-white p-4 text-sm sm:grid-cols-2">
-        <div>
-          <dt className="text-xs uppercase text-gray-500">Joined on</dt>
-          {fleetCase.entities.map((e) => {
-            const d = describeEntity(e);
-            return (
-              <dd key={`${e.kind}:${e.key}`} className="mt-1 text-gray-900">
-                <span className="text-gray-600">{e.kind === "sha256" ? "file hash" : e.kind === "identity" ? "account" : e.kind}</span>{" "}
-                <code className="break-all text-xs" title={d.title}>{e.key}</code>
-              </dd>
-            );
-          })}
-        </div>
-        <div>
-          <dt className="text-xs uppercase text-gray-500">Hosts ({fleetCase.agentCount})</dt>
-          {fleetCase.agents.map((a) => (
-            <dd key={a.id} className="mt-1 text-gray-900">{a.hostname ?? a.id}</dd>
-          ))}
-          <dt className="mt-3 text-xs uppercase text-gray-500">Between</dt>
-          <dd className="mt-1 text-gray-900">
-            {formatWhen(fleetCase.firstAt)} and {formatWhen(fleetCase.lastAt)}
-          </dd>
-        </div>
-      </dl>
+      <DefinitionList
+        items={[
+          ...fleetCase.entities.map((e) => ({
+            term: `Joined on · ${ENTITY_KIND[e.kind] ?? e.kind}`,
+            value: (
+              <code className="break-all font-mono text-xs" title={describeEntity(e).title}>
+                {e.key}
+              </code>
+            ),
+          })),
+          {
+            term: `Hosts (${fleetCase.agentCount})`,
+            value: (
+              <span className="flex flex-col gap-0.5 font-mono text-xs">
+                {fleetCase.agents.map((a) => (
+                  <HostLink key={a.id} id={a.id} hostname={a.hostname} />
+                ))}
+              </span>
+            ),
+          },
+          { term: "Between", value: `${formatTime(fleetCase.firstAt)} and ${formatTime(fleetCase.lastAt)}` },
+        ]}
+      />
 
-      <h3 className="mb-2 text-lg font-semibold text-gray-900">Detections</h3>
-      <div className="overflow-x-auto rounded-lg border border-gray-200 bg-white">
-        <table className="min-w-full text-sm">
-          <thead className="bg-gray-50 text-left text-xs uppercase text-gray-500">
-            <tr>
-              <th className="px-4 py-2">Time</th>
-              <th className="px-4 py-2">Host</th>
-              <th className="px-4 py-2">Technique</th>
-              <th className="px-4 py-2">Severity</th>
-              <th className="px-4 py-2">Host case</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-100">
-            {fleetCase.detections.map((d) => (
-              <tr key={d.id}>
-                <td className="px-4 py-2 text-gray-700">{formatWhen(d.timestamp)}</td>
-                <td className="px-4 py-2 text-gray-900">{hostname.get(d.agentId) ?? d.agentId}</td>
-                <td className="px-4 py-2 text-gray-900">{d.technique}</td>
-                <td className="px-4 py-2">
-                  <span className={`rounded border px-2 py-0.5 text-xs ${severityStyle(d.severity)}`}>{d.severity}</span>
-                </td>
-                <td className="px-4 py-2">
-                  {d.caseId ? (
-                    <a href={`/console/cases/${d.caseId}`} className="text-indigo-700 hover:underline">
-                      open
-                    </a>
-                  ) : (
-                    <span className="text-gray-500">none yet</span>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {fleetCase.detectionsTruncated && (
-        <p className="mt-3 text-sm text-gray-600">Only the first {FLEET_CASE_DETECTIONS_LIMIT} detections are listed.</p>
-      )}
+      <SpreadStory fleetCase={fleetCase} hostname={(id) => hostname.get(id) ?? id.slice(0, 8)} />
+      <SpreadTable fleetCase={fleetCase} hostname={hostname} />
     </div>
+  );
+}
+
+/** How it spread: the shared entity and the hosts it reached, then each host's detections on one time axis. */
+function SpreadStory({ fleetCase, hostname }: { fleetCase: FleetCaseDetail; hostname: (id: string) => string }) {
+  const entities = fleetCase.entities.map((entity) => ({ kind: ENTITY_KIND[entity.kind] ?? entity.kind, label: describeEntity(entity).label, value: entity.key }));
+  return (
+    <>
+      <Section title="Spread">
+        <SpreadMap entities={entities} hosts={spreadOrder(fleetCase.detections)} hostname={hostname} />
+      </Section>
+      <Section title="Timeline" description="A lane per host: the order it reached them in.">
+        <Timeline
+          points={fleetCase.detections.map((d) => ({ id: d.id, at: d.timestamp, label: d.technique, severity: d.severity, lane: d.agentId }))}
+          laneLabel={hostname}
+        />
+      </Section>
+    </>
+  );
+}
+
+/** The fleet case's detections, oldest first: how it spread from host to host. */
+function SpreadTable({ fleetCase, hostname }: { fleetCase: FleetCaseDetail; hostname: Map<string, string | null> }) {
+  return (
+    <Section title="Detections" description="Oldest first: how it spread.">
+      <Table label="Detections">
+        <THead>
+          <Th>Time</Th>
+          <Th>Host</Th>
+          <Th>Technique</Th>
+          <Th>Severity</Th>
+          <Th>Host case</Th>
+        </THead>
+        <TBody>
+          {fleetCase.detections.map((d) => (
+            <Tr key={d.id} id={`detection-${d.id}`}>
+              <Td className="whitespace-nowrap text-xs">{formatTime(d.timestamp)}</Td>
+              <Td>
+                <HostLink id={d.agentId} hostname={hostname.get(d.agentId)} />
+              </Td>
+              <Td mono className="text-fg">{d.technique}</Td>
+              <Td>
+                <SeverityBadge severity={d.severity} />
+              </Td>
+              <Td>
+                {d.caseId ? (
+                  <Link href={`/console/cases/${d.caseId}`} className="text-accent hover:underline">
+                    Open case
+                  </Link>
+                ) : (
+                  <span className="text-fg-subtle">none yet</span>
+                )}
+              </Td>
+            </Tr>
+          ))}
+        </TBody>
+      </Table>
+      {fleetCase.detectionsTruncated && <Footnote>Only the first {FLEET_CASE_DETECTIONS_LIMIT} detections are listed.</Footnote>}
+    </Section>
   );
 }

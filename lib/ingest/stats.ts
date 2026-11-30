@@ -3,7 +3,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 /**
  * Ingest health (issue #899): what the server accepted, refused and skipped per agent, per kind
  * of data and per hour, and how late it was. Written best effort by the ingest routes; read by
- * `/console/ops`. The definition is the one proposed in #899 and awaits the owner's confirmation.
+ * `/console/hosts?view=ingest`. The definition is the one proposed in #899 and awaits the owner's confirmation.
  *
  * Only a request that identified an enrolled agent is counted: a refusal before that (bad proxy
  * secret, no certificate, unknown agent) has no agent to attribute it to.

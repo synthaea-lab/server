@@ -197,8 +197,8 @@ sets `NEXT_MANUAL_SIG_HANDLE` so that a pending alarm is written before the proc
 
 Every administrative change writes an `audit_logs` row with the tenant, user, action, resource and
 details: enrollment, ring assignment, content and binary releases, halt, rollback, auto-halt,
-IOC staging, corpus finalization, notification channel changes, narrative generation and tenant
-creation ([`AuditAction`](../lib/audit.ts)). Changes that go through
+IOC staging, corpus finalization, notification channel changes, narrative generation, a case's
+status (with the status it replaced) and tenant creation ([`AuditAction`](../lib/audit.ts)). Changes that go through
 [`recordAudit`](../lib/audit.ts) write the row in the same transaction as the change.
 
 ### Errors

@@ -2,13 +2,10 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { Button, type ButtonVariant } from "@/components/ui/Button";
 
-interface Props {
-  caseId: string;
-  label: string;
-}
-
-export function GenerateNarrativeButton({ caseId, label }: Props) {
+export function GenerateNarrativeButton({ caseId, label, variant = "secondary" }: { caseId: string; label: string; variant?: ButtonVariant }) {
   const router = useRouter();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -17,31 +14,34 @@ export function GenerateNarrativeButton({ caseId, label }: Props) {
     setPending(true);
     setError(null);
     try {
-      const res = await fetch(`/api/cases/${caseId}/narrative/regenerate`, {
-        method: "POST",
-      });
+      const res = await fetch(`/api/cases/${caseId}/narrative/regenerate`, { method: "POST" });
+      if (isSignInRedirect(res)) {
+        setError(SESSION_ENDED_MESSAGE);
+        return;
+      }
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `Request failed with status ${res.status}`);
+        setError(body.error || `Request failed with status ${res.status}`);
+        return;
       }
       router.refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Narrative generation failed");
+    } catch {
+      setError("The request did not reach the server");
     } finally {
       setPending(false);
     }
   }
 
   return (
-    <div>
-      <button
-        onClick={handleClick}
-        disabled={pending}
-        className="px-3 py-1.5 text-sm font-medium rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
-      >
+    <div className="flex flex-col items-end gap-1">
+      <Button size="sm" variant={variant} onClick={handleClick} disabled={pending}>
         {pending ? "Generating…" : label}
-      </button>
-      {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
+      </Button>
+      {error && (
+        <p role="alert" className="text-xs text-danger">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

@@ -317,7 +317,7 @@ export function describePrevalence(p: Prevalence | null): string {
 
 export type TriageLine = { kind: PrevalenceKind; key: string; label: string; text: string };
 
-const KIND_LABEL: Record<PrevalenceKind, string> = {
+export const KIND_LABEL: Record<PrevalenceKind, string> = {
   sha256: "hash",
   image_path: "image",
   transition: "parent → child",
@@ -325,7 +325,7 @@ const KIND_LABEL: Record<PrevalenceKind, string> = {
 };
 
 /** A long hash or path stays readable; the full value is still in `key`. */
-function shorten(kind: PrevalenceKind, key: string): string {
+export function shorten(kind: PrevalenceKind, key: string): string {
   if (kind === "sha256") return `${key.slice(0, 12)}…`;
   return key.length > 80 ? `${key.slice(0, 77)}…` : key;
 }

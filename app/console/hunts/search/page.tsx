@@ -5,11 +5,16 @@ import { SEVERITIES } from "@/lib/hunt/hunt";
 import { CASE_STATUSES, MAX_CONCURRENT_SEARCHES_PER_TENANT, searchFailure, searchWithinLimit, type SearchPage } from "@/lib/hunt/search";
 import { searchFormFromParams, searchHref, searchRequestFromParams, type SearchParams } from "@/lib/hunt/search-form";
 import { SearchResults } from "@/components/SearchResults";
+import { HuntTabs } from "@/components/HuntTabs";
+import { caseStatusLabel } from "@/lib/ui/tone";
+import { Button, LinkButton } from "@/components/ui/Button";
+import { Callout } from "@/components/ui/Callout";
+import { Check, CheckGroup, Field, INPUT_CLASS } from "@/components/ui/Field";
+import { PageHeader, Panel } from "@/components/ui/Page";
+import type { Metadata } from "next";
 
 export const dynamic = "force-dynamic";
-
-const INPUT = "mt-1 block w-full rounded-md border border-gray-300 px-3 py-1.5 text-sm text-gray-900";
-const LABEL = "block text-sm font-medium text-gray-700";
+export const metadata: Metadata = { title: "Search" };
 
 /**
  * Ad-hoc search over detections and cases (#61): a GET form, so a search is a link that can be
@@ -43,70 +48,75 @@ export default async function HuntSearchPage({ searchParams }: { searchParams: S
 
   return (
     <div>
-      <a href="/console/hunts" className="text-sm text-indigo-700 hover:underline">← Hunts</a>
-      <h2 className="mt-2 text-2xl font-bold text-gray-900">Search</h2>
-      <p className="mt-1 mb-4 text-sm text-gray-600">
-        Look through the detections or the cases of your organization before you save a hunt. The raw event
-        archive is not searchable yet.
-      </p>
+      <PageHeader
+        title="Hunts"
+        description="Look through the detections or the cases of your organization, then save what you found as a hunt. A search is a link: share it, or bookmark it. The event archive is searched by a saved event hunt."
+        actions={
+          <LinkButton href="/console/hunts/new" variant="primary">
+            New hunt
+          </LinkButton>
+        }
+      />
+      <HuntTabs current="/console/hunts/search" />
 
-      <form method="get" className="mb-6 max-w-2xl space-y-4 rounded-lg border border-gray-200 bg-white p-4">
-        <div className="grid grid-cols-2 gap-4">
-          <div>
-            <label className={LABEL} htmlFor="search-source">Search in</label>
-            <select id="search-source" name="source" defaultValue={form.source} className={INPUT}>
-              <option value="detections">Detections</option>
-              <option value="cases">Cases</option>
-            </select>
+      <form method="get" className="mb-8">
+        <Panel className="p-5">
+          <div className="grid gap-5 md:grid-cols-[1fr_1fr_2fr]">
+            <Field label="Search in" htmlFor="search-source">
+              <select id="search-source" name="source" defaultValue={form.source} className={INPUT_CLASS}>
+                <option value="detections">Detections</option>
+                <option value="cases">Cases</option>
+              </select>
+            </Field>
+            <Field label="Look back (hours)" htmlFor="search-hours">
+              <input id="search-hours" name="hours" defaultValue={form.hours} inputMode="numeric" className={INPUT_CLASS} />
+            </Field>
+            <Field label="ATT&CK techniques" htmlFor="search-techniques">
+              <input id="search-techniques" name="techniques" defaultValue={form.techniques} placeholder="T1059, T1003.001" className={`${INPUT_CLASS} font-mono`} />
+            </Field>
           </div>
-          <div>
-            <label className={LABEL} htmlFor="search-hours">Look back (hours)</label>
-            <input id="search-hours" name="hours" defaultValue={form.hours} inputMode="numeric" className={INPUT} />
+          <div className="mt-5 grid gap-5 md:grid-cols-2">
+            <CheckGroup legend="Severity">
+              {SEVERITIES.map((s) => (
+                <Check key={s} name="severity" value={s} defaultChecked={form.severities.includes(s)}>
+                  {s}
+                </Check>
+              ))}
+            </CheckGroup>
+            <CheckGroup legend="Case status (cases only)">
+              {CASE_STATUSES.map((s) => (
+                <Check key={s} name="status" value={s} defaultChecked={form.statuses.includes(s)}>
+                  {caseStatusLabel(s)}
+                </Check>
+              ))}
+            </CheckGroup>
           </div>
-        </div>
-        <div>
-          <label className={LABEL} htmlFor="search-techniques">ATT&amp;CK techniques</label>
-          <input id="search-techniques" name="techniques" defaultValue={form.techniques} placeholder="T1059, T1003.001" className={INPUT} />
-        </div>
-        <fieldset>
-          <legend className={LABEL}>Severity</legend>
-          <div className="mt-1 flex gap-4 text-sm text-gray-800">
-            {SEVERITIES.map((s) => (
-              <label key={s} className="flex items-center gap-1">
-                <input type="checkbox" name="severity" value={s} defaultChecked={form.severities.includes(s)} /> {s}
-              </label>
-            ))}
+          <div className="mt-5 grid gap-5 md:grid-cols-2">
+            <Field
+              label="Text"
+              htmlFor="search-text"
+              hint="A literal, case-insensitive substring: of the stored event for detections, of the title or description for cases. 3 to 256 characters; a wide window with a rare text is the slow case."
+            >
+              <input id="search-text" name="text" defaultValue={form.text} className={INPUT_CLASS} />
+            </Field>
+            <Field label="Host ids (detections only)" htmlFor="search-hosts" hint="One per line or separated by commas.">
+              <textarea id="search-hosts" name="hosts" defaultValue={form.hosts} rows={2} className={`${INPUT_CLASS} font-mono`} />
+            </Field>
           </div>
-        </fieldset>
-        <fieldset>
-          <legend className={LABEL}>Case status (cases only)</legend>
-          <div className="mt-1 flex flex-wrap gap-4 text-sm text-gray-800">
-            {CASE_STATUSES.map((s) => (
-              <label key={s} className="flex items-center gap-1">
-                <input type="checkbox" name="status" value={s} defaultChecked={form.statuses.includes(s)} /> {s}
-              </label>
-            ))}
+          <div className="mt-5 flex justify-end border-t border-line pt-4">
+            <Button type="submit" variant="primary">
+              Search
+            </Button>
           </div>
-        </fieldset>
-        <div>
-          <label className={LABEL} htmlFor="search-hosts">Host ids (detections only)</label>
-          <textarea id="search-hosts" name="hosts" defaultValue={form.hosts} rows={2} className={INPUT} />
-        </div>
-        <div>
-          <label className={LABEL} htmlFor="search-text">Text</label>
-          <input id="search-text" name="text" defaultValue={form.text} className={INPUT} />
-          <p className="mt-1 text-xs text-gray-500">
-            A literal, case-insensitive substring: of the stored event for detections, of the title or description for cases.
-            3 to 256 characters; a wide window with a rare text is the slow case.
-          </p>
-        </div>
-        <button type="submit" className="px-3 py-1.5 text-sm font-medium rounded-md bg-indigo-600 text-white hover:bg-indigo-700">
-          Search
-        </button>
+        </Panel>
       </form>
 
       {problem && (
-        <p className="mb-4 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700" role="alert">{problem}</p>
+        <div className="mb-6">
+          <Callout tone="danger" role="alert">
+            {problem}
+          </Callout>
+        </div>
       )}
       {page && <SearchResults page={page} olderHref={page.nextCursor ? searchHref(searchParams, page.nextCursor) : null} />}
     </div>

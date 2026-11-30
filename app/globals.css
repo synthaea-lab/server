@@ -2,18 +2,67 @@
 @tailwind components;
 @tailwind utilities;
 
-/* The console is light-only: every page paints white or gray-50 surfaces. A dark scheme here made
-   inherited text near-white on them (login heading and inputs, console header). */
+/*
+ * The console's design tokens. Every color a component uses is one of these, through the Tailwind
+ * names in `tailwind.config.ts`, so a theme is one block here and no component knows which theme
+ * it is in. Values are space-separated RGB channels so Tailwind can apply an alpha
+ * (`bg-danger/10`). Dark is the default identity; a light system preference gets the light block.
+ */
 :root {
-  color-scheme: light;
-  --background: #ffffff;
-  --foreground: #171717;
+  color-scheme: dark;
+  --canvas: 9 9 13;
+  --surface: 17 17 23;
+  --raised: 24 24 32;
+  --line: 38 38 48;
+  --line-strong: 54 54 68;
+  --fg: 237 237 243;
+  --fg-muted: 161 161 176;
+  --fg-subtle: 112 112 128;
+
+  --accent: 139 124 255;
+  --accent-strong: 124 108 255;
+  --accent-fg: 255 255 255;
+  --signal: 34 211 238;
+
+  --danger: 248 81 81;
+  --warning: 251 146 60;
+  --caution: 234 179 8;
+  --info: 96 165 250;
+  --success: 52 211 153;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --canvas: 250 250 251;
+    --surface: 255 255 255;
+    --raised: 244 244 247;
+    --line: 230 230 235;
+    --line-strong: 212 212 220;
+    --fg: 17 17 24;
+    --fg-muted: 87 87 101;
+    --fg-subtle: 134 134 148;
+
+    --accent: 106 87 245;
+    --accent-strong: 92 72 235;
+    --signal: 8 145 178;
+
+    --danger: 220 38 38;
+    --warning: 234 88 12;
+    --caution: 161 98 7;
+    --info: 37 99 235;
+    --success: 5 150 105;
+  }
 }
 
 body {
-  color: var(--foreground);
-  background: var(--background);
-  font-family: Arial, Helvetica, sans-serif;
+  background: rgb(var(--canvas));
+  color: rgb(var(--fg));
+  font-feature-settings: "ss01", "cv11";
+}
+
+::selection {
+  background: rgb(var(--accent) / 0.3);
 }
 
 @layer utilities {

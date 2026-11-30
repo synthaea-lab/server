@@ -1,6 +1,7 @@
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { NoOrganization } from "@/components/NoOrganization";
 import { HuntForm } from "@/components/HuntForm";
+import { PageHeader } from "@/components/ui/Page";
 
 export const dynamic = "force-dynamic";
 
@@ -10,10 +11,7 @@ export default async function NewHuntPage() {
 
   return (
     <div>
-      <a href="/console/hunts" className="text-sm text-indigo-700 hover:underline">
-        ← Hunts
-      </a>
-      <h2 className="mt-2 mb-6 text-2xl font-bold text-gray-900">New hunt</h2>
+      <PageHeader back={{ href: "/console/hunts", label: "Hunts" }} title="New hunt" description="A saved search, run by hand or on a schedule." />
       <HuntForm />
     </div>
   );

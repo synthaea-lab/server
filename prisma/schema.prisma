@@ -211,6 +211,8 @@ model Detection {
 
   @@unique([agentId, ingestId])
   @@index([tenantId, timestamp])
+  // The console's live pulse (`lib/console/pulse.ts`): the tenant's newest change, every few seconds.
+  @@index([tenantId, updatedAt])
   @@index([agentId, timestamp])
   @@index([technique])
   @@index([caseId])
@@ -234,6 +236,7 @@ model Case {
   narratives CaseNarrative[]
 
   @@index([tenantId, status, createdAt])
+  @@index([tenantId, updatedAt])
   @@index([severity])
   @@map("cases")
 }
@@ -258,6 +261,7 @@ model FleetCase {
   detections Detection[]
 
   @@index([tenantId, status, createdAt])
+  @@index([tenantId, updatedAt])
   @@map("fleet_cases")
 }
 

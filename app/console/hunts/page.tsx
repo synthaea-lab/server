@@ -1,11 +1,20 @@
-import { DeleteHuntButton } from "@/components/DeleteHuntButton";
+import type { Metadata } from "next";
+import Link from "next/link";
 import { prisma } from "@/lib/prisma";
 import { requireConsoleTenant } from "@/lib/access/console-session";
-import { NoOrganization } from "@/components/NoOrganization";
-import { describeQuery, describeSchedule, formatTime, runState, STATE_LABEL, STATE_STYLE } from "@/lib/hunt/view";
+import { describeQuery, describeSchedule, runState, STATE_LABEL, STATE_TONE } from "@/lib/hunt/view";
 import { newestRunsByHunt } from "@/lib/hunt/runs";
+import { formatAge, formatTime } from "@/lib/ui/time";
+import { DeleteHuntButton } from "@/components/DeleteHuntButton";
+import { HuntTabs } from "@/components/HuntTabs";
+import { NoOrganization } from "@/components/NoOrganization";
+import { Badge } from "@/components/ui/Badge";
+import { LinkButton } from "@/components/ui/Button";
+import { EmptyState, Footnote, PageHeader } from "@/components/ui/Page";
+import { Table, TBody, Td, Th, THead, Tr } from "@/components/ui/Table";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Hunts" };
 
 /** A tenant may have 200 hunts; one more row says the list was cut. */
 const LIST_LIMIT = 200;
@@ -33,98 +42,87 @@ export default async function HuntsPage() {
 
   return (
     <div>
-      <div className="mb-6 flex items-start justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold text-gray-900">Hunts</h2>
-          <p className="mt-1 text-sm text-gray-600">
-            Saved searches over the detection store, run by hand or on a schedule. A run counts the
-            detections that match in its window, and how many of them arrived since the previous run.
-          </p>
-        </div>
-        <div className="flex shrink-0 gap-2">
-          <a
-            href="/console/hunts/search"
-            className="px-3 py-1.5 text-sm font-medium rounded-md border border-gray-300 text-gray-800 hover:bg-gray-50"
-          >
-            Search
-          </a>
-          <a
-            href="/console/hunts/new"
-            className="px-3 py-1.5 text-sm font-medium rounded-md bg-indigo-600 text-white hover:bg-indigo-700"
-          >
+      <PageHeader
+        title="Hunts"
+        description="Saved searches over the detection store and the event archive, run by hand or on a schedule. A run counts what matches in its window, and how much of it arrived since the previous run."
+        actions={
+          <LinkButton href="/console/hunts/new" variant="primary">
             New hunt
-          </a>
-        </div>
-      </div>
+          </LinkButton>
+        }
+      />
+      <HuntTabs current="/console/hunts" />
 
       {hunts.length === 0 ? (
-        <div className="rounded-lg bg-gray-50 p-8 text-center">
-          <p className="text-gray-600">No hunts yet</p>
-          <p className="mt-1 text-sm text-gray-500">Use “New hunt” to save your first search.</p>
-        </div>
+        <EmptyState
+          title="No hunts yet"
+          action={
+            <LinkButton href="/console/hunts/new" variant="primary">
+              New hunt
+            </LinkButton>
+          }
+        >
+          Save a search to run it again by hand or on a schedule, and be told when it finds something new.
+        </EmptyState>
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-gray-200 bg-white">
-          <table className="min-w-full text-sm">
-            <thead className="bg-gray-50 text-left text-xs uppercase text-gray-500">
-              <tr>
-                <th className="px-4 py-2">Hunt</th>
-                <th className="px-4 py-2">Query</th>
-                <th className="px-4 py-2">Schedule</th>
-                <th className="px-4 py-2">Last run</th>
-                <th className="px-4 py-2 text-right">Matches</th>
-                <th className="px-4 py-2 text-right">New</th>
-                <th className="px-4 py-2"></th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100">
-              {hunts.map((hunt) => {
-                const latest = runs.get(hunt.id)?.latest ?? null;
-                const state = latest ? runState(latest, now) : null;
-                const withResult = runs.get(hunt.id)?.result ?? null;
-                // The numbers of an older run than the newest one say where they come from.
-                const stale = withResult && latest && withResult.startedAt.getTime() !== latest.startedAt.getTime();
-                const from = stale && withResult ? (
-                  <span className="block text-xs text-gray-500">from {formatTime(withResult.startedAt)}</span>
-                ) : null;
-                return (
-                  <tr key={hunt.id}>
-                    <td className="px-4 py-2 font-medium text-gray-900">
-                      <a href={`/console/hunts/${hunt.id}`} className="text-indigo-700 hover:underline">
-                        {hunt.name}
-                      </a>
-                    </td>
-                    <td className="px-4 py-2 text-gray-700">{describeQuery(hunt.query)}</td>
-                    <td className="px-4 py-2 text-gray-700">{describeSchedule(hunt.scheduleMinutes, hunt.active)}</td>
-                    <td className="px-4 py-2">
-                      {latest && state ? (
-                        <span className="flex items-center gap-2">
-                          <span className={`rounded border px-2 py-0.5 text-xs ${STATE_STYLE[state]}`}>
-                            {STATE_LABEL[state]}
-                          </span>
-                          <span className="text-gray-600">{formatTime(latest.startedAt)}</span>
+        <Table label="Hunts">
+          <THead>
+            <Th>Hunt</Th>
+            <Th>Schedule</Th>
+            <Th>Last run</Th>
+            <Th align="right">Matches</Th>
+            <Th align="right">New</Th>
+            <Th>
+              <span className="sr-only">Actions</span>
+            </Th>
+          </THead>
+          <TBody>
+            {hunts.map((hunt) => {
+              const latest = runs.get(hunt.id)?.latest ?? null;
+              const state = latest ? runState(latest, now) : null;
+              const withResult = runs.get(hunt.id)?.result ?? null;
+              // The numbers of an older run than the newest one say where they come from.
+              const stale = withResult && latest && withResult.startedAt.getTime() !== latest.startedAt.getTime();
+              return (
+                <Tr key={hunt.id}>
+                  <Td className="max-w-md">
+                    <Link href={`/console/hunts/${hunt.id}`} className="font-medium text-fg hover:text-accent">
+                      {hunt.name}
+                    </Link>
+                    <p className="mt-0.5 truncate font-mono text-2xs text-fg-subtle">{describeQuery(hunt.query)}</p>
+                  </Td>
+                  <Td className="whitespace-nowrap">{describeSchedule(hunt.scheduleMinutes, hunt.active)}</Td>
+                  <Td className="whitespace-nowrap">
+                    {latest && state ? (
+                      <span className="flex items-center gap-2">
+                        <Badge tone={STATE_TONE[state]} dot>
+                          {STATE_LABEL[state]}
+                        </Badge>
+                        <span className="text-xs" title={formatTime(latest.startedAt)}>
+                          {formatAge(latest.startedAt, now)}
                         </span>
-                      ) : (
-                        <span className="text-gray-500">Never run</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-2 text-right text-gray-900">
-                      {withResult ? withResult.matchCount : "–"}
-                      {from}
-                    </td>
-                    <td className="px-4 py-2 text-right text-gray-900">{withResult ? withResult.newMatchCount : "–"}</td>
-                    <td className="px-4 py-2 text-right">
-                      <DeleteHuntButton huntId={hunt.id} name={hunt.name} />
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                      </span>
+                    ) : (
+                      <span className="text-fg-subtle">Never run</span>
+                    )}
+                  </Td>
+                  <Td numeric>
+                    {withResult ? withResult.matchCount : "–"}
+                    {stale && withResult && <span className="block text-2xs text-fg-subtle">from {formatTime(withResult.startedAt)}</span>}
+                  </Td>
+                  <Td numeric className={withResult && withResult.newMatchCount > 0 ? "font-semibold text-accent" : ""}>
+                    {withResult ? withResult.newMatchCount : "–"}
+                  </Td>
+                  <Td className="text-right">
+                    <DeleteHuntButton huntId={hunt.id} name={hunt.name} />
+                  </Td>
+                </Tr>
+              );
+            })}
+          </TBody>
+        </Table>
       )}
-      {truncated && (
-        <p className="mt-3 text-sm text-gray-600">Only the newest {LIST_LIMIT} hunts are listed.</p>
-      )}
+      {truncated && <Footnote>Only the newest {LIST_LIMIT} hunts are listed.</Footnote>}
     </div>
   );
 }

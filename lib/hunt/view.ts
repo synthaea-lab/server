@@ -1,6 +1,7 @@
 import { HUNT_TRANSACTION_TIMEOUT_MS, HuntValidationError } from "@/lib/hunt/hunt";
 import type { EventQuery } from "@/lib/hunt/events";
 import { isEventQuery, parseSavedHuntQuery } from "@/lib/hunt/input";
+import type { Tone } from "@/lib/ui/tone";
 
 /**
  * What the console shows of a saved hunt (#61). Pure functions over what the database
@@ -56,11 +57,11 @@ export function describeSchedule(scheduleMinutes: number | null, active: boolean
 
 export type RunState = "running" | "ok" | "failed" | "interrupted";
 
-export const STATE_STYLE: Record<RunState, string> = {
-  running: "bg-blue-100 text-blue-800 border-blue-200",
-  ok: "bg-green-100 text-green-800 border-green-200",
-  failed: "bg-red-100 text-red-800 border-red-200",
-  interrupted: "bg-orange-100 text-orange-800 border-orange-200",
+export const STATE_TONE: Record<RunState, Tone> = {
+  running: "info",
+  ok: "success",
+  failed: "danger",
+  interrupted: "warning",
 };
 
 export const STATE_LABEL: Record<RunState, string> = {
@@ -77,11 +78,6 @@ export function runState(run: RunLike, now: Date): RunState {
   if (run.error) return "failed";
   if (run.finishedAt) return "ok";
   return now.getTime() - run.startedAt.getTime() < RUNNING_GRACE_MS ? "running" : "interrupted";
-}
-
-/** "2026-10-15 14:03 UTC": a fixed zone, so the page reads the same wherever it is opened. */
-export function formatTime(date: Date): string {
-  return `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
 /** How long a finished run took ("0.4 s", "12 s"), or null while it has not finished. */
@@ -117,22 +113,6 @@ export function runSummary(body: unknown): string {
   }
   return "Done.";
 }
-
-/**
- * Whether a `fetch` answer is the sign-in page and not the API's: an expired session makes the
- * middleware redirect, `fetch` follows it, and the page comes back with status 200, which a
- * caller that only reads `res.ok` takes for success.
- */
-export function isSignInRedirect(res: { redirected: boolean; url: string }): boolean {
-  if (!res.redirected) return false;
-  try {
-    return new URL(res.url, "http://localhost").pathname.startsWith("/login");
-  } catch {
-    return false;
-  }
-}
-
-export const SESSION_EXPIRED_MESSAGE = "Your session has expired. Sign in again, then retry.";
 
 /** "you" for the signed-in user's own hunt, otherwise "another member": the id stays in a tooltip. */
 export function ownerLabel(ownerId: string, userId: string | null | undefined): string {

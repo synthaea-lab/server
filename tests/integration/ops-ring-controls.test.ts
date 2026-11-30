@@ -23,7 +23,7 @@ vi.mock("next/navigation", () => ({
 }));
 
 const renderOps = async () => {
-  const mod = await import("@/app/console/ops/page");
+  const mod = await import("@/app/console/content/page");
   return renderToStaticMarkup(await mod.default());
 };
 
@@ -48,7 +48,7 @@ const post = (url: string, tenantId: string, uid: string, body: unknown) =>
     body: JSON.stringify(body),
   });
 
-describe("ring controls on /console/ops (#898)", () => {
+describe("ring controls on /console/content (#898)", () => {
   beforeEach(cleanDatabase);
   afterAll(async () => {
     await cleanDatabase();

@@ -11,8 +11,13 @@ import { describeQuery } from "@/lib/hunt/view";
 import { searchHref, type SearchParams } from "@/lib/hunt/search-form";
 import { SearchResults } from "@/components/SearchResults";
 import { notFound } from "next/navigation";
+import type { Metadata } from "next";
+import { Callout } from "@/components/ui/Callout";
+import { EmptyState, PageHeader } from "@/components/ui/Page";
+import { Table } from "@/components/ui/Table";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Hunt matches" };
 
 /** What a saved hunt's query matches now, newest first. A saved hunt's runs keep counts and ids; this lists the detections. */
 export default async function HuntMatchesPage({ params, searchParams }: { params: { id: string }; searchParams: SearchParams }) {
@@ -56,32 +61,45 @@ export default async function HuntMatchesPage({ params, searchParams }: { params
 
   return (
     <div>
-      <a href={`/console/hunts/${hunt.id}`} className="text-sm text-indigo-700 hover:underline">← {hunt.name}</a>
-      <h2 className="mt-2 text-2xl font-bold text-gray-900">Matches now</h2>
-      <p className="mt-1 mb-4 text-sm text-gray-600">{describeQuery(hunt.query)}</p>
+      <PageHeader
+        back={{ href: `/console/hunts/${hunt.id}`, label: hunt.name }}
+        title="Matches now"
+        description={<span className="font-mono text-xs">{describeQuery(hunt.query)}</span>}
+      />
       {problem && (
-        <p className="mb-4 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700" role="alert">{problem}</p>
-      )}
-      {events && (
-        <div>
-          <p className="mb-2 text-sm text-gray-600">
-            The newest {events.rows.length} event{events.rows.length === 1 ? "" : "s"} from {events.from} to {events.to}
-            {events.truncated ? "; more matched, narrow the window or add a filter" : ""}
-            {events.incomplete ? "; the archive had more files than one search reads, so the oldest days were not read" : ""}.
-          </p>
-          {events.unknownTypes && (
-            <p className="mb-2 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800" role="status">
-              No archived event has the type {events.unknownTypes.map((t) => `"${t}"`).join(", ")} in these days. Check the spelling: the archive names types such as exec, connect and dns_query.
-            </p>
-          )}
-          {events.rows.length === 0 ? (
-            <div className="rounded-lg bg-gray-50 p-6 text-center text-sm text-gray-600">Nothing matches.</div>
-          ) : (
-            <div className="overflow-x-auto rounded-lg border border-gray-200 bg-white"><EventTable rows={events.rows} /></div>
-          )}
+        <div className="mb-6">
+          <Callout tone="danger" role="alert">
+            {problem}
+          </Callout>
         </div>
       )}
+      {events && <EventMatches events={events} />}
       {page && <SearchResults page={page} olderHref={page.nextCursor ? searchHref(searchParams, page.nextCursor) : null} />}
+    </div>
+  );
+}
+
+/** What an event hunt's query matches in the archive, with what the search could not read. */
+function EventMatches({ events }: { events: EventPage }) {
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-fg-muted">
+        The newest {events.rows.length} event{events.rows.length === 1 ? "" : "s"} from {events.from} to {events.to}
+        {events.truncated ? "; more matched, narrow the window or add a filter" : ""}
+        {events.incomplete ? "; the archive had more files than one search reads, so the oldest days were not read" : ""}.
+      </p>
+      {events.unknownTypes && (
+        <Callout tone="caution" role="status">
+          No archived event has the type {events.unknownTypes.map((t) => `"${t}"`).join(", ")} in these days. Check the spelling: the archive names types such as exec, connect and dns_query.
+        </Callout>
+      )}
+      {events.rows.length === 0 ? (
+        <EmptyState title="Nothing matches">Widen the window, or remove a filter.</EmptyState>
+      ) : (
+        <Table label="Matching events">
+          <EventTable rows={events.rows} />
+        </Table>
+      )}
     </div>
   );
 }
