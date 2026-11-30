@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { prisma } from "@/lib/prisma";
 import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { loadFleet, type FleetAgent } from "@/lib/fleet/fleet";
