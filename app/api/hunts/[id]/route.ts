@@ -1,5 +1,6 @@
 import { dropHuntFromChannels } from "@/lib/notify/outbox";
 import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/lib/db";
 import { prisma } from "@/lib/prisma";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { HUNT_RUN_HISTORY_SELECT, HuntValidationError } from "@/lib/hunt/hunt";
@@ -95,7 +96,7 @@ export async function DELETE(req: NextRequest, { params }: Params) {
     if (count === 0) return NextResponse.json({ error: "Hunt not found" }, { status: 404 });
     // The hunt leaves the lists of the notification channels that held it. The hunt is
     // already gone, so a failure here is logged and does not turn the delete into an error.
-    await dropHuntFromChannels(prisma, tenantId, params.id).catch((e) => console.error("Hunt channel cleanup failed:", e));
+    await dropHuntFromChannels(db, tenantId, params.id).catch((e) => console.error("Hunt channel cleanup failed:", e));
     return new NextResponse(null, { status: 204 });
   } catch (error) {
     console.error("Hunt delete error:", error);

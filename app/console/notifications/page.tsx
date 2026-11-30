@@ -1,4 +1,4 @@
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { NoOrganization } from "@/components/NoOrganization";
 import { CHANNELS_PER_TENANT } from "@/lib/notify/outbox";
@@ -16,7 +16,7 @@ export default async function NotificationsPage() {
   const caller = await requireConsoleTenant({ withRole: true });
   if ("noOrganization" in caller) return <NoOrganization />;
   const { tenantId, isAdmin } = caller;
-  const view = await loadNotificationsView(prisma, tenantId, isAdmin, new Date());
+  const view = await loadNotificationsView(db, tenantId, isAdmin, new Date());
   return <Notifications view={view} isAdmin={isAdmin} />;
 }
 

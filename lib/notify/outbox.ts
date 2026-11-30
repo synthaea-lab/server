@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { Prisma, type NotificationChannel, type PrismaClient } from "@prisma/client";
+import { and, arrayContains, asc, count, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, max, ne, notExists, or, sql, type SQL } from "drizzle-orm";
+import { alias, QueryBuilder, type PgColumn } from "drizzle-orm/pg-core";
+import type { Db, Executor, Tx } from "@/lib/db";
+import { takeTransactionLock } from "@/lib/db/locks";
+import { agents, notificationChannels, notifications, notificationStates } from "@/lib/db/schema";
+import type { ChannelChanges, NotificationChannel } from "./channels";
 import { guardOptionsFromEnv } from "./guard";
 import { PAUSE_AFTER_FAILED_ROWS, RETENTION_DELIVERED_DAYS, RETENTION_FAILED_DAYS } from "./backoff";
 import { classifyOutcome, type DeliveryOutcome } from "./delivery-outcome";
@@ -27,7 +32,17 @@ export const PER_TENANT_PER_TICK = 10;
 export const TENANT_PER_MINUTE = 60;
 export const CHANNELS_PER_TENANT = 5;
 
-type Db = Pick<PrismaClient, "notificationChannel" | "notification" | "$transaction">;
+/** The advisory lock key of one channel and subject's check-and-insert (`enqueueForChannel`). */
+export const NOTIFY_SUBJECT_LOCK_KEY = 86_300_001;
+
+/** A JSON value a message carries. */
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+export type JsonObject = { [key: string]: JsonValue };
+
+type NotificationChanges = Partial<typeof notifications.$inferInsert>;
+
+/** Builds the subqueries a statement embeds; they run as part of that statement, on its client. */
+const subquery = new QueryBuilder();
 
 export interface EnqueueInput {
   tenantId: string;
@@ -35,7 +50,7 @@ export interface EnqueueInput {
   /** The agent id or the hunt id. */
   subject: string;
   /** Subject block and the few fields of the state change: no detection contents (point 5). */
-  data: Prisma.InputJsonObject;
+  data: JsonObject;
   occurredAt?: Date;
 }
 
@@ -52,51 +67,67 @@ export async function enqueueForChannel(
 ): Promise<number> {
   // The check and the insert run under one advisory lock per (channel, subject): two overlapping
   // evaluations cannot both pass the check and write two rows with different ids.
-  return db.$transaction(async (tx) => {
-    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`notify:${channel.id}:${input.subject}`}))`);
-
-    if (input.event !== "host.recovered") {
-      const cooldownMs = Math.max(channel.cooldownSeconds, CRON_PERIOD_SECONDS) * 1000;
-      const blocking = await tx.notification.findFirst({
-        where: {
-          channelId: channel.id,
-          event: input.event,
-          subject: input.subject,
-          failedAt: null,
-          OR: [{ deliveredAt: null }, { deliveredAt: { gt: new Date(now.getTime() - cooldownMs) } }],
-        },
-        select: { id: true },
-      });
-      if (blocking) return 0;
-    }
-
-    const last = await tx.notification.aggregate({
-      where: { channelId: channel.id, subject: input.subject },
-      _max: { seq: true },
-    });
-    const id = randomUUID();
-    const seq = (last._max.seq ?? 0) + 1;
-    const payload: Prisma.InputJsonObject = {
-      id,
-      event: input.event,
-      tenant: input.tenantId,
-      occurred_at: (input.occurredAt ?? now).toISOString(),
-      seq,
-      ...input.data,
-    };
-    await tx.notification.create({
-      data: {
-        id,
-        tenantId: input.tenantId,
-        channelId: channel.id,
-        event: input.event,
-        subject: input.subject,
-        seq,
-        nextAttemptAt: now,
-        payload,
-      },
-    });
+  return db.transaction(async (tx) => {
+    await takeTransactionLock(tx, NOTIFY_SUBJECT_LOCK_KEY, `${channel.id}:${input.subject}`);
+    if (await isHeldBack(tx, channel, input, now)) return 0;
+    await insertNextRow(tx, channel.id, input, now);
     return 1;
+  });
+}
+
+/**
+ * Whether the same `(channel, event, subject)` is already waiting, or was delivered within the
+ * channel's cooldown. `host.recovered` is never held back.
+ */
+async function isHeldBack(
+  tx: Tx,
+  channel: Pick<NotificationChannel, "id" | "cooldownSeconds">,
+  input: EnqueueInput,
+  now: Date
+): Promise<boolean> {
+  if (input.event === "host.recovered") return false;
+  const cooldownMs = Math.max(channel.cooldownSeconds, CRON_PERIOD_SECONDS) * 1000;
+  const blocking = await tx
+    .select({ id: notifications.id })
+    .from(notifications)
+    .where(
+      and(
+        eq(notifications.channelId, channel.id),
+        eq(notifications.event, input.event),
+        eq(notifications.subject, input.subject),
+        isNull(notifications.failedAt),
+        or(isNull(notifications.deliveredAt), gt(notifications.deliveredAt, new Date(now.getTime() - cooldownMs)))
+      )
+    )
+    .limit(1);
+  return blocking.length > 0;
+}
+
+/** Writes the channel and subject's next row, its `seq` one above the highest kept. */
+async function insertNextRow(tx: Tx, channelId: string, input: EnqueueInput, now: Date): Promise<void> {
+  const [last] = await tx
+    .select({ seq: max(notifications.seq) })
+    .from(notifications)
+    .where(and(eq(notifications.channelId, channelId), eq(notifications.subject, input.subject)));
+  const id = randomUUID();
+  const seq = (last?.seq ?? 0) + 1;
+  const payload: JsonObject = {
+    id,
+    event: input.event,
+    tenant: input.tenantId,
+    occurred_at: (input.occurredAt ?? now).toISOString(),
+    seq,
+    ...input.data,
+  };
+  await tx.insert(notifications).values({
+    id,
+    tenantId: input.tenantId,
+    channelId,
+    event: input.event,
+    subject: input.subject,
+    seq,
+    nextAttemptAt: now,
+    payload,
   });
 }
 
@@ -105,15 +136,18 @@ export async function enqueueForChannel(
  * the hunt), `enqueueForChannel`. A paused channel keeps queuing. Returns how many rows were written.
  */
 export async function enqueue(db: Db, input: EnqueueInput, now = new Date()): Promise<number> {
-  const channels = await db.notificationChannel.findMany({
-    where: {
-      tenantId: input.tenantId,
-      kind: "webhook",
-      status: { in: ["active", "paused"] },
-      events: { has: input.event },
-      ...(input.event === "hunt.new_matches" ? { huntIds: { has: input.subject } } : {}),
-    },
-  });
+  const channels = await db
+    .select()
+    .from(notificationChannels)
+    .where(
+      and(
+        eq(notificationChannels.tenantId, input.tenantId),
+        eq(notificationChannels.kind, "webhook"),
+        inArray(notificationChannels.status, ["active", "paused"]),
+        arrayContains(notificationChannels.events, [input.event]),
+        input.event === "hunt.new_matches" ? arrayContains(notificationChannels.huntIds, [input.subject]) : undefined
+      )
+    );
   let written = 0;
   for (const channel of channels) written += await enqueueForChannel(db, channel, input, now);
   return written;
@@ -145,48 +179,102 @@ interface Claimed {
  * for the next tick. A claim is at most once, not as many as could be.
  */
 export async function claimDue(
-  db: Pick<PrismaClient, "$queryRaw">,
+  db: Executor,
   now: Date,
   opts: { perTenant?: number; limit?: number } = {}
 ): Promise<Claimed[]> {
-  const perTenant = opts.perTenant ?? PER_TENANT_PER_TICK;
-  const limit = opts.limit ?? 200;
-  const until = new Date(now.getTime() + LEASE_MS);
+  const pick = dueRowsToClaim(now, opts.perTenant ?? PER_TENANT_PER_TICK, opts.limit ?? 200);
   const leaseId = randomUUID();
-  return db.$queryRaw<Claimed[]>(Prisma.sql`
-    UPDATE notifications n
-       SET locked_until = ${until}, lease_id = ${leaseId}
-      FROM (
-        SELECT r.id, r.rn, r.next_attempt_at
-          FROM (
-            SELECT q.id, q.next_attempt_at,
-                   row_number() OVER (PARTITION BY q.tenant_id ORDER BY q.next_attempt_at, q.created_at) AS rn
-              FROM notifications q
-              JOIN notification_channels c ON c.id = q.channel_id
-             WHERE q.delivered_at IS NULL
-               AND q.failed_at IS NULL
-               AND q.next_attempt_at <= ${now}
-               AND (q.locked_until IS NULL OR q.locked_until < ${now})
-               AND c.status = 'active'
-               AND NOT EXISTS (
-                 SELECT 1 FROM notifications e
-                  WHERE e.channel_id = q.channel_id
-                    AND e.subject = q.subject
-                    AND e.seq < q.seq
-                    AND e.delivered_at IS NULL
-                    AND e.failed_at IS NULL)
-          ) r
-         WHERE r.rn <= ${perTenant}
-         ORDER BY r.rn, r.next_attempt_at
-         LIMIT ${limit}
-      ) pick
-     WHERE n.id = pick.id
-       AND n.delivered_at IS NULL
-       AND n.failed_at IS NULL
-       AND (n.locked_until IS NULL OR n.locked_until < ${now})
-       AND n.id IN (SELECT id FROM notifications WHERE id = pick.id FOR UPDATE SKIP LOCKED)
-    RETURNING n.id, n.tenant_id AS "tenantId", n.channel_id AS "channelId", n.attempts, n.payload,
-              n.lease_id AS "leaseId"`);
+  const locked = alias(notifications, "locked");
+  const claimed = await db
+    .update(notifications)
+    .set({ lockedUntil: new Date(now.getTime() + LEASE_MS), leaseId })
+    .from(pick)
+    .where(
+      and(
+        eq(notifications.id, pick.id),
+        isUnclaimed(notifications, now),
+        inArray(
+          notifications.id,
+          subquery.select({ id: locked.id }).from(locked).where(eq(locked.id, pick.id)).for("update", { skipLocked: true })
+        )
+      )
+    )
+    .returning({
+      id: notifications.id,
+      tenantId: notifications.tenantId,
+      channelId: notifications.channelId,
+      attempts: notifications.attempts,
+      payload: notifications.payload,
+    });
+  return claimed.map((row) => ({ ...row, leaseId }));
+}
+
+/** The columns of a `notifications` row, of the table or of an alias of it. */
+type NotificationRow = Record<keyof typeof notifications.$inferSelect, PgColumn>;
+
+/** Neither delivered nor failed, and no tick's lease is in force on it. */
+function isUnclaimed(row: NotificationRow, now: Date): SQL | undefined {
+  return and(isNull(row.deliveredAt), isNull(row.failedAt), or(isNull(row.lockedUntil), lt(row.lockedUntil, now)));
+}
+
+/**
+ * The first pass of `claimDue`: the ids of the due rows, ranked per tenant, at most `perTenant`
+ * of each and `limit` in all. The ranking is `row_number()`, a window function the query builder
+ * has no call for.
+ */
+function dueRowsToClaim(now: Date, perTenant: number, limit: number) {
+  const due = alias(notifications, "due");
+  const ranked = subquery
+    .select({
+      id: due.id,
+      nextAttemptAt: due.nextAttemptAt,
+      rank: sql<number>`row_number() over (partition by ${due.tenantId} order by ${due.nextAttemptAt}, ${due.createdAt})`.as("rank"),
+    })
+    .from(due)
+    .innerJoin(notificationChannels, eq(notificationChannels.id, due.channelId))
+    .where(
+      and(
+        isUnclaimed(due, now),
+        lte(due.nextAttemptAt, now),
+        eq(notificationChannels.status, "active"),
+        notExists(earlierPendingRow(due))
+      )
+    )
+    .as("ranked");
+  return subquery
+    .select({ id: ranked.id })
+    .from(ranked)
+    .where(lte(ranked.rank, perTenant))
+    .orderBy(asc(ranked.rank), asc(ranked.nextAttemptAt))
+    .limit(limit)
+    .as("pick");
+}
+
+/** A pending row of the same channel and subject with a lower `seq`: `row` waits behind it. */
+function earlierPendingRow(row: NotificationRow) {
+  const earlier = alias(notifications, "earlier");
+  return subquery
+    .select({ id: earlier.id })
+    .from(earlier)
+    .where(
+      and(
+        eq(earlier.channelId, row.channelId),
+        eq(earlier.subject, row.subject),
+        lt(earlier.seq, row.seq),
+        isNull(earlier.deliveredAt),
+        isNull(earlier.failedAt)
+      )
+    );
+}
+
+/** A row of the same channel and subject with a higher `seq`: it supersedes `notifications`' row. */
+function laterRow() {
+  const later = alias(notifications, "later");
+  return subquery
+    .select({ id: later.id })
+    .from(later)
+    .where(and(eq(later.channelId, notifications.channelId), eq(later.subject, notifications.subject), gt(later.seq, notifications.seq)));
 }
 
 export type Sender = (url: string, body: string, headers: Record<string, string>) => Promise<SendResult>;
@@ -212,7 +300,7 @@ const MS_PER_SECOND = 1000;
  * over, this tick's write matches nothing and the outcome is "lost", not an overwrite.
  */
 export async function deliverOne(
-  db: PrismaClient,
+  db: Executor,
   row: Claimed,
   now: Date,
   deps: DeliverDeps = {}
@@ -224,7 +312,7 @@ export async function deliverOne(
     await lease.release({ nextAttemptAt: new Date(now.getTime() + RATE_WINDOW_MS) });
     return "deferred";
   }
-  const channel = await db.notificationChannel.findUnique({ where: { id: row.channelId } });
+  const [channel] = await db.select().from(notificationChannels).where(eq(notificationChannels.id, row.channelId));
   if (!channel || channel.status !== "active") {
     await lease.release();
     return "deferred";
@@ -237,24 +325,30 @@ export async function deliverOne(
 /** Writes to a claimed row that match only while this tick still holds its lease. */
 interface Lease {
   /** Whether the write matched the row: `false` once another tick took it over. */
-  write(data: Prisma.NotificationUncheckedUpdateManyInput): Promise<boolean>;
+  write(data: NotificationChanges): Promise<boolean>;
   /** Gives the row back to the queue, with `data` written alongside. */
-  release(data?: Prisma.NotificationUncheckedUpdateManyInput): Promise<boolean>;
+  release(data?: NotificationChanges): Promise<boolean>;
 }
 
-function leaseOf(db: PrismaClient, row: Claimed): Lease {
-  const write = async (data: Prisma.NotificationUncheckedUpdateManyInput) =>
-    (await db.notification.updateMany({ where: { id: row.id, leaseId: row.leaseId }, data })).count === 1;
+function leaseOf(db: Executor, row: Pick<Claimed, "id" | "leaseId">): Lease {
+  const write = async (data: NotificationChanges) => {
+    const written = await db
+      .update(notifications)
+      .set(data)
+      .where(and(eq(notifications.id, row.id), eq(notifications.leaseId, row.leaseId)));
+    return written.rowCount === 1;
+  };
   return {
     write,
     release: (data = {}) => write({ lockedUntil: null, leaseId: null, ...data }),
   };
 }
 
-async function isOverTenantRate(db: PrismaClient, tenantId: string, now: Date): Promise<boolean> {
-  const sentInWindow = await db.notification.count({
-    where: { tenantId, lastAttemptAt: { gt: new Date(now.getTime() - RATE_WINDOW_MS) } },
-  });
+async function isOverTenantRate(db: Executor, tenantId: string, now: Date): Promise<boolean> {
+  const sentInWindow = await db.$count(
+    notifications,
+    and(eq(notifications.tenantId, tenantId), gt(notifications.lastAttemptAt, new Date(now.getTime() - RATE_WINDOW_MS)))
+  );
   return sentInWindow >= TENANT_PER_MINUTE;
 }
 
@@ -321,19 +415,19 @@ interface Attempt {
  * the lease ran out and the row is no longer this tick's to write.
  */
 async function applyOutcome(
-  db: PrismaClient,
+  db: Executor,
   lease: Lease,
   channel: NotificationChannel,
   attempt: Attempt,
   outcome: DeliveryOutcome
 ): Promise<Outcome> {
   if (!(await lease.write(rowUpdateFor(attempt, outcome)))) return "lost";
-  await db.notificationChannel.update({ where: { id: channel.id }, data: channelUpdateFor(attempt, outcome) });
+  await db.update(notificationChannels).set(channelUpdateFor(attempt, outcome)).where(eq(notificationChannels.id, channel.id));
   if (outcome.kind === "failed") await pauseAfterRepeatedFailures(db, channel);
   return outcome.kind;
 }
 
-function rowUpdateFor(attempt: Attempt, outcome: DeliveryOutcome): Prisma.NotificationUncheckedUpdateManyInput {
+function rowUpdateFor(attempt: Attempt, outcome: DeliveryOutcome): NotificationChanges {
   const base = {
     attempts: attempt.attempts,
     lastAttemptAt: attempt.at,
@@ -355,7 +449,7 @@ function rowUpdateFor(attempt: Attempt, outcome: DeliveryOutcome): Prisma.Notifi
   }
 }
 
-function channelUpdateFor(attempt: Attempt, outcome: DeliveryOutcome): Prisma.NotificationChannelUpdateInput {
+function channelUpdateFor(attempt: Attempt, outcome: DeliveryOutcome): ChannelChanges {
   const last = { lastStatusCode: attempt.result.statusCode ?? null, lastError: errorOf(attempt.result) };
   switch (outcome.kind) {
     case "delivered":
@@ -377,15 +471,20 @@ function errorOf(result: SendResult): string | null {
  * delivery, or from the last re-enable if that is later (otherwise one new failure after a
  * re-enable would pause it again); its rows stay queued.
  */
-async function pauseAfterRepeatedFailures(db: PrismaClient, channel: NotificationChannel): Promise<void> {
+async function pauseAfterRepeatedFailures(db: Executor, channel: NotificationChannel): Promise<void> {
   const since = [channel.lastDeliveredAt, channel.pauseCountFrom]
     .filter((d): d is Date => d !== null)
     .sort((x, y) => y.getTime() - x.getTime())[0];
-  const failedSince = await db.notification.count({
-    where: { channelId: channel.id, failedAt: { not: null, ...(since ? { gt: since } : {}) } },
-  });
+  const failedSince = await db.$count(
+    notifications,
+    and(
+      eq(notifications.channelId, channel.id),
+      isNotNull(notifications.failedAt),
+      since ? gt(notifications.failedAt, since) : undefined
+    )
+  );
   if (failedSince >= PAUSE_AFTER_FAILED_ROWS) {
-    await db.notificationChannel.update({ where: { id: channel.id }, data: { status: "paused" } });
+    await db.update(notificationChannels).set({ status: "paused" }).where(eq(notificationChannels.id, channel.id));
   }
 }
 
@@ -395,34 +494,37 @@ async function pauseAfterRepeatedFailures(db: PrismaClient, channel: Notificatio
  * sealed under an older server key are sealed again under the current one (a few channels a
  * tick), so an old key can be retired.
  */
-export async function purge(db: PrismaClient, now: Date, env: Env = process.env) {
+export async function purge(db: Executor, now: Date, env: Env = process.env) {
   const day = 86_400_000;
-  const deliveredBefore = new Date(now.getTime() - RETENTION_DELIVERED_DAYS * day);
-  const failedBefore = new Date(now.getTime() - RETENTION_FAILED_DAYS * day);
   // The newest row of each (channel, subject) is never deleted, whatever its age: `seq` is
   // allocated as max(seq) + 1 over the rows that remain, and a receiver applies an event only if
   // its `seq` is above the last it applied, so a subject whose rows were all purged would start
   // again at 1 and its next event would be discarded as stale. One row per (channel, subject) is
   // the bound; the console and the history are unaffected.
-  const superseded = Prisma.sql`EXISTS (
-    SELECT 1 FROM notifications l
-     WHERE l.channel_id = n.channel_id AND l.subject = n.subject AND l.seq > n.seq)`;
-  const delivered = await db.$executeRaw(
-    Prisma.sql`DELETE FROM notifications n WHERE n.delivered_at < ${deliveredBefore} AND ${superseded}`
-  );
-  const failed = await db.$executeRaw(
-    Prisma.sql`DELETE FROM notifications n WHERE n.failed_at < ${failedBefore} AND ${superseded}`
-  );
+  const delivered = await deleteSupersededRows(db, lt(notifications.deliveredAt, new Date(now.getTime() - RETENTION_DELIVERED_DAYS * day)));
+  const failed = await deleteSupersededRows(db, lt(notifications.failedAt, new Date(now.getTime() - RETENTION_FAILED_DAYS * day)));
   // What a channel was told about a host that no longer exists is not needed any more.
-  const states = await db.$executeRaw(
-    Prisma.sql`DELETE FROM notification_states s WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = s.subject)`
-  );
-  const rotations = await db.notificationChannel.updateMany({
-    where: { prevSecretUntil: { lt: now } },
-    data: { prevSecretKeyId: null, prevSecretSealed: null, prevSecretUntil: null },
-  });
+  const states = await db
+    .delete(notificationStates)
+    .where(notExists(subquery.select({ id: agents.id }).from(agents).where(eq(agents.id, notificationStates.subject))));
+  const rotations = await db
+    .update(notificationChannels)
+    .set({ prevSecretKeyId: null, prevSecretSealed: null, prevSecretUntil: null })
+    .where(lt(notificationChannels.prevSecretUntil, now));
   const rewrapped = await rewrapChannels(db, env);
-  return { deliveredDeleted: delivered, failedDeleted: failed, statesDeleted: states, rotationsClosed: rotations.count, rewrapped };
+  return {
+    deliveredDeleted: delivered,
+    failedDeleted: failed,
+    statesDeleted: states.rowCount ?? 0,
+    rotationsClosed: rotations.rowCount ?? 0,
+    rewrapped,
+  };
+}
+
+/** Deletes the rows `aged` matches that a later row of their channel and subject supersedes. */
+async function deleteSupersededRows(db: Executor, aged: SQL): Promise<number> {
+  const deleted = await db.delete(notifications).where(and(aged, exists(laterRow())));
+  return deleted.rowCount ?? 0;
 }
 
 /**
@@ -433,7 +535,7 @@ export async function purge(db: PrismaClient, now: Date, env: Env = process.env)
  * others: the scan goes past it, up to `scan` channels.
  */
 export async function rewrapChannels(
-  db: PrismaClient,
+  db: Executor,
   env: Env = process.env,
   limit = 20,
   scan = 500,
@@ -459,24 +561,27 @@ export async function rewrapChannels(
 }
 
 /** One page, in id order after `cursor`, of the channels something not sealed under `keyId` holds. */
-function findStaleChannels(db: PrismaClient, keyId: string, cursor: string | undefined): Promise<NotificationChannel[]> {
-  return db.notificationChannel.findMany({
-    where: {
-      OR: [
-        { secretKeyId: { not: keyId } },
-        { urlKeyId: { not: keyId } },
-        { prevSecretKeyId: { not: null, notIn: [keyId] } },
-      ],
-    },
-    orderBy: { id: "asc" },
-    take: 50,
-    ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-  });
+function findStaleChannels(db: Executor, keyId: string, cursor: string | undefined): Promise<NotificationChannel[]> {
+  return db
+    .select()
+    .from(notificationChannels)
+    .where(
+      and(
+        or(
+          ne(notificationChannels.secretKeyId, keyId),
+          ne(notificationChannels.urlKeyId, keyId),
+          and(isNotNull(notificationChannels.prevSecretKeyId), ne(notificationChannels.prevSecretKeyId, keyId))
+        ),
+        cursor ? gt(notificationChannels.id, cursor) : undefined
+      )
+    )
+    .orderBy(asc(notificationChannels.id))
+    .limit(50);
 }
 
 /** Re-seals one channel, compare-and-set on what was read. True when the channel was written. */
 async function rewrapChannel(
-  db: PrismaClient,
+  db: Executor,
   channel: NotificationChannel,
   env: Env,
   afterRead: ((channelId: string) => Promise<void>) | undefined
@@ -484,16 +589,23 @@ async function rewrapChannel(
   const data = resealedUnderCurrentKey(channel, env);
   if (!data) return false;
   if (afterRead) await afterRead(channel.id);
-  const { count } = await db.notificationChannel.updateMany({
-    where: {
-      id: channel.id,
-      secretSealed: channel.secretSealed,
-      urlSealed: channel.urlSealed,
-      prevSecretSealed: channel.prevSecretSealed,
-    },
-    data,
-  });
-  return count === 1;
+  const written = await db
+    .update(notificationChannels)
+    .set(data)
+    .where(
+      and(
+        eq(notificationChannels.id, channel.id),
+        eq(notificationChannels.secretSealed, channel.secretSealed),
+        eq(notificationChannels.urlSealed, channel.urlSealed),
+        equalsOrIsNull(notificationChannels.prevSecretSealed, channel.prevSecretSealed)
+      )
+    );
+  return written.rowCount === 1;
+}
+
+/** `column = value`, or `column IS NULL` for a null `value` (where `=` would match nothing). */
+function equalsOrIsNull(column: PgColumn, value: string | null): SQL {
+  return value === null ? isNull(column) : eq(column, value);
 }
 
 /**
@@ -501,7 +613,7 @@ async function rewrapChannel(
  * the secret or the URL cannot be opened (an old key that is gone) or sealed. A previous secret
  * that cannot be opened or sealed is left as it is.
  */
-function resealedUnderCurrentKey(channel: NotificationChannel, env: Env): Prisma.NotificationChannelUpdateManyMutationInput | null {
+function resealedUnderCurrentKey(channel: NotificationChannel, env: Env): ChannelChanges | null {
   const secret = openSecret({ keyId: channel.secretKeyId, sealed: channel.secretSealed }, channel.id, env);
   const url = openUrl({ keyId: channel.urlKeyId, sealed: channel.urlSealed }, channel.id, env);
   if (secret === null || url === null) return null;
@@ -527,7 +639,7 @@ export const TENANT_CONCURRENCY = 8;
  * does not end the tick.
  */
 export async function deliverDue(
-  db: PrismaClient,
+  db: Executor,
   now = new Date(),
   deps: DeliverDeps & { budgetMs?: number } = {}
 ) {
@@ -545,7 +657,7 @@ export async function deliverDue(
       if (Date.now() - started > budget) {
         // Out of time: stop sending and give the rest back, so the next tick takes them.
         for (const r of rows.slice(i)) {
-          await db.notification.updateMany({ where: { id: r.id, leaseId: r.leaseId }, data: { lockedUntil: null, leaseId: null } });
+          await leaseOf(db, r).release();
           tally.released++;
         }
         return;
@@ -555,8 +667,8 @@ export async function deliverDue(
       } catch (error) {
         console.error("Notification delivery error:", rows[i].id, error);
         tally.errors++;
-        await db.notification
-          .updateMany({ where: { id: rows[i].id, leaseId: rows[i].leaseId }, data: { lockedUntil: null, leaseId: null } })
+        await leaseOf(db, rows[i])
+          .release()
           .catch(() => undefined);
       }
     }
@@ -573,43 +685,40 @@ export async function deliverDue(
  * subject has superseded: a receiver applies an event only if its `seq` is above the last it
  * applied, so sending an old failed state again after a newer one is noise at best.
  */
-export async function resendFailed(db: Pick<PrismaClient, "$executeRaw">, channelId: string, now: Date): Promise<number> {
-  return db.$executeRaw(Prisma.sql`
-    UPDATE notifications n
-       SET failed_at = NULL, attempts = 0, next_attempt_at = ${now}, locked_until = NULL, last_error = NULL
-     WHERE n.channel_id = ${channelId}
-       AND n.failed_at IS NOT NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM notifications l
-          WHERE l.channel_id = n.channel_id AND l.subject = n.subject AND l.seq > n.seq)`);
+export async function resendFailed(db: Executor, channelId: string, now: Date): Promise<number> {
+  const requeued = await db
+    .update(notifications)
+    .set({ failedAt: null, attempts: 0, nextAttemptAt: now, lockedUntil: null, lastError: null })
+    .where(and(eq(notifications.channelId, channelId), isNotNull(notifications.failedAt), notExists(laterRow())));
+  return requeued.rowCount ?? 0;
 }
+
+export type FailedRowCounts = { resendable: number; superseded: number };
 
 /** Per channel of a tenant: failed rows that can be sent again, and those superseded by a later row. */
-export async function failedCounts(
-  db: Pick<PrismaClient, "$queryRaw">,
-  tenantId: string
-): Promise<Map<string, { resendable: number; superseded: number }>> {
-  const rows = await db.$queryRaw<{ channelId: string; resendable: bigint; superseded: bigint }[]>(Prisma.sql`
-    SELECT n.channel_id AS "channelId",
-           count(*) FILTER (WHERE NOT EXISTS (
-             SELECT 1 FROM notifications l
-              WHERE l.channel_id = n.channel_id AND l.subject = n.subject AND l.seq > n.seq)) AS resendable,
-           count(*) FILTER (WHERE EXISTS (
-             SELECT 1 FROM notifications l
-              WHERE l.channel_id = n.channel_id AND l.subject = n.subject AND l.seq > n.seq)) AS superseded
-      FROM notifications n
-     WHERE n.tenant_id = ${tenantId} AND n.failed_at IS NOT NULL
-     GROUP BY n.channel_id`);
-  return new Map(rows.map((r) => [r.channelId, { resendable: Number(r.resendable), superseded: Number(r.superseded) }]));
+export async function failedCounts(db: Executor, tenantId: string): Promise<Map<string, FailedRowCounts>> {
+  const superseded = exists(laterRow()).mapWith((value: unknown) => value === true);
+  const groups = await db
+    .select({ channelId: notifications.channelId, superseded, rows: count() })
+    .from(notifications)
+    .where(and(eq(notifications.tenantId, tenantId), isNotNull(notifications.failedAt)))
+    .groupBy(notifications.channelId, superseded);
+  const counts = new Map<string, FailedRowCounts>();
+  for (const group of groups) {
+    const channel = counts.get(group.channelId) ?? { resendable: 0, superseded: 0 };
+    channel[group.superseded ? "superseded" : "resendable"] += group.rows;
+    counts.set(group.channelId, channel);
+  }
+  return counts;
 }
 
-/** A deleted hunt drops out of the hunt lists that hold it. */
-export async function dropHuntFromChannels(
-  db: Pick<PrismaClient, "$executeRaw">,
-  tenantId: string,
-  huntId: string
-): Promise<void> {
-  await db.$executeRaw(Prisma.sql`
-    UPDATE notification_channels SET hunt_ids = array_remove(hunt_ids, ${huntId})
-     WHERE tenant_id = ${tenantId} AND ${huntId} = ANY(hunt_ids)`);
+/**
+ * A deleted hunt drops out of the hunt lists that hold it. `array_remove` is an expression the
+ * query builder has no call for.
+ */
+export async function dropHuntFromChannels(db: Executor, tenantId: string, huntId: string): Promise<void> {
+  await db
+    .update(notificationChannels)
+    .set({ huntIds: sql<string[]>`array_remove(${notificationChannels.huntIds}, ${huntId})` })
+    .where(and(eq(notificationChannels.tenantId, tenantId), arrayContains(notificationChannels.huntIds, [huntId])));
 }

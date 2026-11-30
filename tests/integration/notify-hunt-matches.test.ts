@@ -1,5 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
+import { notificationChannels } from "@/lib/db/schema";
 import { runHunt } from "@/lib/hunt/runner";
 import { makeChannel } from "../helpers/notify";
 
@@ -10,6 +12,21 @@ const channel = (tenantId: string, huntIds: string[], events = ["hunt.new_matche
   makeChannel(prisma, tenantId, { events, huntIds });
 const mkHunt = (tenantId: string, name = "Encoded PowerShell") =>
   prisma.hunt.create({ data: { tenantId, ownerId: "u", name, query: { version: 1, lastHours: 24, techniques: ["T1059"] } } });
+
+/** Makes every read of `notification_channels` through `db` fail, as a database that is down would. */
+function failChannelReads() {
+  const select = db.select.bind(db);
+  return vi.spyOn(db, "select").mockImplementation(((...fields: Parameters<typeof db.select>) => {
+    const builder = select(...fields);
+    const from = builder.from.bind(builder);
+    return Object.assign(builder, {
+      from: (table: Parameters<typeof from>[0]) => {
+        if (table === notificationChannels) throw new Error("db down");
+        return from(table);
+      },
+    });
+  }) as typeof db.select);
+}
 
 describe("hunt.new_matches", () => {
   beforeEach(cleanDatabase);
@@ -78,7 +95,7 @@ describe("hunt.new_matches", () => {
     const hunt = await mkHunt(tenant.id);
     await channel(tenant.id, [hunt.id]);
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: new Date(Date.now() - HOUR) });
-    const spy = vi.spyOn(prisma.notificationChannel, "findMany").mockRejectedValueOnce(new Error("db down"));
+    const spy = failChannelReads();
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const run = await runHunt(prisma, hunt, "schedule");
     spy.mockRestore();

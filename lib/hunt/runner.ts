@@ -12,6 +12,7 @@ import { isEventQuery, parseSavedHuntQuery } from "@/lib/hunt/input";
 import { runEventHuntWithinLimit, type EventHuntResult } from "@/lib/hunt/events-search";
 import { eventArchiveFromEnv } from "@/lib/lake/env";
 import type { EventArchive } from "@/lib/lake/store";
+import { db } from "@/lib/db";
 import { notifyHuntNewMatches } from "@/lib/notify/hunt-matches";
 
 /**
@@ -127,7 +128,7 @@ async function startAndExecute(
     const run = await prisma.huntRun.update({ where: { id: started.id }, data: { finishedAt: new Date(), ...data } });
     // After the run is recorded. `notifyHuntNewMatches` does not throw: a notification problem
     // is logged, never a second (failed) run row for the same run (#863).
-    await notifyHuntNewMatches(prisma, hunt, run);
+    await notifyHuntNewMatches(db, hunt, run);
     return run;
   } catch (error) {
     console.error("Hunt run failed:", hunt.id, error);

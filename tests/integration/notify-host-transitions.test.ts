@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { PrismaClient } from "@prisma/client";
 import { cleanDatabase, createTestTenant, createTestAgent } from "../helpers/db";
+import { db } from "@/lib/db";
 import { evaluateHostTransitions } from "@/lib/notify/host-transitions";
 import { deliverDue } from "@/lib/notify/outbox";
 import { GET as silentCron } from "@/app/api/cron/detect-silent-agents/route";
@@ -29,7 +30,7 @@ async function setHealth(agentId: string, tenantId: string, over: { silentSensor
   await prisma.agentHealth.upsert({ where: { agentId }, create: { agentId, ...data }, update: data });
 }
 const rows = () => prisma.notification.findMany({ orderBy: [{ subject: "asc" }, { seq: "asc" }] });
-const evalAt = (s: number) => evaluateHostTransitions(prisma, at(s), env);
+const evalAt = (s: number) => evaluateHostTransitions(db, at(s), env);
 
 describe("host transitions", () => {
   let tenantId: string;
@@ -107,7 +108,7 @@ describe("host transitions", () => {
     expect(cases.map((c) => c.title).sort()).toEqual(["Agent Silent: db-02", "Agent Silent: web-01"]);
     const mine = cases.find((c) => c.title === "Agent Silent: web-01")!;
 
-    await evaluateHostTransitions(prisma, new Date(), env); // both hosts are silent now
+    await evaluateHostTransitions(db, new Date(), env); // both hosts are silent now
     const r = (await rows()).filter((x) => x.subject === agentId);
     expect(r.map((x) => x.event)).toEqual(["host.silent"]);
     expect((r[0].payload as { change: { case_url: string } }).change.case_url).toBe(`https://console.example.com/console/cases/${mine.id}`);
@@ -115,15 +116,15 @@ describe("host transitions", () => {
 
     // And it comes back healthy once it heartbeats again.
     await prisma.agent.update({ where: { id: agentId }, data: { lastSeen: new Date() } });
-    await evaluateHostTransitions(prisma, new Date(), env);
+    await evaluateHostTransitions(db, new Date(), env);
     expect((await rows()).filter((x) => x.subject === agentId).map((x) => x.event)).toEqual(["host.silent", "host.recovered"]);
   });
 
   it("without a configured console URL the links are null, never relative", async () => {
     await channel(tenantId);
-    await evaluateHostTransitions(prisma, at(0), {});
+    await evaluateHostTransitions(db, at(0), {});
     await setHealth(agentId, tenantId, { silentSensor: true });
-    await evaluateHostTransitions(prisma, at(1), {});
+    await evaluateHostTransitions(db, at(1), {});
     const p = (await rows())[0].payload as { subject: { console_url: string | null } };
     expect(p.subject.console_url).toBeNull();
   });
@@ -133,7 +134,7 @@ describe("host transitions", () => {
     await evalAt(0);
     await setHealth(agentId, tenantId, { silentSensor: true });
     await evalAt(1);
-    await deliverDue(prisma, at(2), { send: ok as never, env });
+    await deliverDue(db, at(2), { send: ok as never, env });
     await setHealth(agentId, tenantId, {});
     await evalAt(3); // recovered always goes
     await setHealth(agentId, tenantId, { silentSensor: true });
@@ -150,7 +151,7 @@ describe("host transitions", () => {
     await evalAt(0);
     await setHealth(agentId, tenantId, { silentSensor: true });
     await evalAt(1);
-    await deliverDue(prisma, at(2), { send: ok as never, env });
+    await deliverDue(db, at(2), { send: ok as never, env });
     await setHealth(agentId, tenantId, {});
     await evalAt(3);
     await setHealth(agentId, tenantId, { silentSensor: true });
@@ -165,7 +166,7 @@ describe("host transitions", () => {
     await evalAt(0);
     await setHealth(agentId, tenantId, { silentSensor: true });
     await evalAt(1);
-    await deliverDue(prisma, at(2), { send: ok as never, env });
+    await deliverDue(db, at(2), { send: ok as never, env });
     await setHealth(agentId, tenantId, {});
     await evalAt(3); // recovered goes to the first channel
     // A second channel registered now, then a new degradation within the first one's cooldown.

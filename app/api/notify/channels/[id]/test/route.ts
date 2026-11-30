@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { and, eq, gt } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { auditLogs } from "@/lib/db/schema";
+import { recordAudit } from "@/lib/audit";
+import { findTenantChannel } from "@/lib/notify/channel-store";
 import { requireTenantAdmin } from "@/lib/access/admin-auth";
 import { guardOptionsFromEnv } from "@/lib/notify/guard";
 import { openSecret, openUrl } from "@/lib/notify/secret";
@@ -22,14 +26,15 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     if ("response" in authed) return authed.response;
     const { tenantId, userId } = authed;
 
-    const channel = await prisma.notificationChannel.findFirst({ where: { id: params.id, tenantId } });
+    const channel = await findTenantChannel(db, tenantId, params.id);
     if (!channel) return NextResponse.json({ error: "Channel not found" }, { status: 404 });
 
     // A test send is an outbound call the tenant triggers on demand, outside the outbox's budget:
     // a few a minute, counted from the audit log.
-    const recent = await prisma.auditLog.count({
-      where: { tenantId, action: "notify.channel.test", timestamp: { gt: new Date(Date.now() - 60_000) } },
-    });
+    const recent = await db.$count(
+      auditLogs,
+      and(eq(auditLogs.tenantId, tenantId), eq(auditLogs.action, "notify.channel.test"), gt(auditLogs.timestamp, new Date(Date.now() - 60_000)))
+    );
     if (recent >= TEST_SENDS_PER_MINUTE) {
       return NextResponse.json({ error: "Too many test sends, try again in a minute" }, { status: 429 });
     }
@@ -57,14 +62,12 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
       { ...guardOptionsFromEnv(), tenantId }
     );
 
-    await prisma.auditLog.create({
-      data: {
-        tenantId,
-        userId,
-        action: "notify.channel.test",
-        resource: `notification_channels/${channel.id}`,
-        details: { ok: result.ok, statusCode: result.statusCode ?? null, errorClass: result.errorClass ?? null },
-      },
+    await recordAudit(db, {
+      tenantId,
+      userId,
+      action: "notify.channel.test",
+      resource: `notification_channels/${channel.id}`,
+      details: { ok: result.ok, statusCode: result.statusCode ?? null, errorClass: result.errorClass ?? null },
     });
     return NextResponse.json(result);
   } catch (error) {
