@@ -126,8 +126,8 @@ type RingComparison = { canary: RingMetrics; baseline: RingMetrics };
  * Halts the ring's latest active release, opens a SOC case and audits it, in one transaction:
  * the halt never lands without its case and its audit row. Returns false, doing nothing, when the
  * ring has no active release, or when it stopped being active since it was read: an admin's halt
- * or rollback in between (overlapping runs of this cron are already kept apart by the per-tenant
- * lock). The update is conditional on the release still being active, so no second case opens.
+ * or rollback in between, or an overlapping run of this cron (it takes no lock). The update is
+ * conditional on the release still being active, so only one of them halts it and opens the case.
  */
 async function haltActiveRelease(
   tenant: { id: string; name: string },
