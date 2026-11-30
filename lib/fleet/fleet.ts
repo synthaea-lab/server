@@ -1,4 +1,6 @@
-import type { Agent, AgentHealth, PrismaClient } from "@prisma/client";
+import { and, desc, eq } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { agentHealth, agents } from "@/lib/db/schema";
 import {
   fleetStatus,
   lostRecently,
@@ -58,43 +60,43 @@ export type FleetAgent = {
 /** The most agents one dashboard page lists. */
 export const FLEET_PAGE_SIZE = 500;
 
+type Agent = typeof agents.$inferSelect;
+type AgentHealth = typeof agentHealth.$inferSelect;
+type AgentWithHealth = { agent: Agent; health: AgentHealth | null };
+
+/** Agents with their stored beacon, null for an agent that never sent one. */
+function agentsWithHealth(db: Executor) {
+  return db.select({ agent: agents, health: agentHealth }).from(agents).leftJoin(agentHealth, eq(agentHealth.agentId, agents.id));
+}
+
 /** A tenant's agents with their latest health, worst status first. */
-export async function loadFleet(
-  db: Pick<PrismaClient, "agent">,
-  tenantId: string,
-  now: Date = new Date()
-): Promise<FleetAgent[]> {
-  const rows = await db.agent.findMany({
-    where: { tenantId },
-    include: { health: true },
-    orderBy: { lastSeen: "desc" },
-    take: FLEET_PAGE_SIZE,
-  });
+export async function loadFleet(db: Executor, tenantId: string, now: Date = new Date()): Promise<FleetAgent[]> {
+  const rows = await agentsWithHealth(db)
+    .where(eq(agents.tenantId, tenantId))
+    .orderBy(desc(agents.lastSeen))
+    .limit(FLEET_PAGE_SIZE);
   const order: Record<FleetStatus, number> = { silent: 0, degraded: 1, no_beacon: 2, healthy: 3 };
   return rows.map((row) => fleetAgentOf(row, now)).sort((x, y) => order[x.status] - order[y.status]);
 }
 
 /** One agent of the tenant with its latest health, or null when the tenant has no such agent. */
-export async function loadFleetAgent(
-  db: Pick<PrismaClient, "agent">,
-  tenantId: string,
-  agentId: string,
-  now: Date = new Date()
-): Promise<FleetAgent | null> {
-  const row = await db.agent.findFirst({ where: { id: agentId, tenantId }, include: { health: true } });
-  return row && fleetAgentOf(row, now);
+export async function loadFleetAgent(db: Executor, tenantId: string, agentId: string, now: Date = new Date()): Promise<FleetAgent | null> {
+  const [row] = await agentsWithHealth(db)
+    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+    .limit(1);
+  return row ? fleetAgentOf(row, now) : null;
 }
 
-function fleetAgentOf(a: Agent & { health: AgentHealth | null }, now: Date): FleetAgent {
-  const sensors = a.health ? sensorsOf(a.health.sensors) : [];
+function fleetAgentOf({ agent, health }: AgentWithHealth, now: Date): FleetAgent {
+  const sensors = health ? sensorsOf(health.sensors) : [];
   return {
-    id: a.id,
-    hostname: a.hostname,
-    ring: a.ring,
-    version: a.version,
-    lastSeen: a.lastSeen.toISOString(),
-    status: fleetStatus(a, a.health ? { sensors, lossObservedAt: a.health.lossObservedAt } : null, now),
-    health: a.health && healthView(a.health, sensors, now),
+    id: agent.id,
+    hostname: agent.hostname,
+    ring: agent.ring,
+    version: agent.version,
+    lastSeen: agent.lastSeen.toISOString(),
+    status: fleetStatus(agent, health ? { sensors, lossObservedAt: health.lossObservedAt } : null, now),
+    health: health && healthView(health, sensors, now),
   };
 }
 

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import type { PrismaClient } from "@prisma/client";
-import { db as drizzleDb } from "@/lib/db";
+import { eq } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { commonSetSnapshots } from "@/lib/db/schema";
 import { buildCommonSetSnapshot, SnapshotTooLargeError } from "@/lib/content/common-set-snapshot";
 import { positiveNumberFromEnv, type Environment } from "@/lib/env";
 import { countReportingHosts, getCommonHashes } from "@/lib/prevalence/prevalence";
@@ -87,7 +88,7 @@ export function guardFailure(
  * signing failure propagates, and the caller isolates it per tenant.
  */
 export async function publishCommonSetSnapshot(
-  db: Pick<PrismaClient, "commonSetSnapshot">,
+  db: Executor,
   tenantId: string,
   signer: SnapshotSigner,
   now: Date,
@@ -95,18 +96,14 @@ export async function publishCommonSetSnapshot(
 ): Promise<PublishOutcome> {
   const params = { ...DEFAULT_SNAPSHOT_PARAMS, ...overrides };
   const builtAt = Math.floor(now.getTime() / 1000);
-  const previous = await db.commonSetSnapshot.findUnique({
-    where: { tenantId },
-    select: { builtAt: true, hostsCovered: true, entryCount: true },
-  });
+  const previous = await snapshotInForce(db, tenantId);
 
-  // Prevalence has moved to Drizzle; the snapshot rows have not yet.
-  const hostsCovered = await countReportingHosts(drizzleDb, tenantId);
+  const hostsCovered = await countReportingHosts(db, tenantId);
   // Cheap refusal first: nothing is read or built for a tenant that cannot pass.
   const early = guardFailure(params, { hostsCovered, entryCount: Number.MAX_SAFE_INTEGER, builtAt }, previous);
   if (early) return { status: "skipped", reason: early };
 
-  const { hashes, truncated } = await getCommonHashes(drizzleDb, tenantId, params.minHosts, params.maxEntries);
+  const { hashes, truncated } = await getCommonHashes(db, tenantId, params.minHosts, params.maxEntries);
   // A filter missing common hashes reads them as rare: refuse, never drop.
   if (truncated) {
     return { status: "skipped", reason: `more than ${params.maxEntries} common hashes: raise K or the entry cap` };
@@ -128,8 +125,24 @@ export async function publishCommonSetSnapshot(
     manifest,
     artifact: Buffer.from(artifact),
   };
-  await db.commonSetSnapshot.upsert({ where: { tenantId }, create: { tenantId, ...data }, update: data });
+  await db
+    .insert(commonSetSnapshots)
+    .values({ tenantId, ...data })
+    .onConflictDoUpdate({ target: commonSetSnapshots.tenantId, set: data });
   return { status: "published", builtAt, hostsCovered, entryCount: hashes.length, size: manifest.size };
+}
+
+/** What the guards compare a build with: the tenant's stored snapshot, or null before its first. */
+async function snapshotInForce(db: Executor, tenantId: string): Promise<Previous> {
+  const [previous] = await db
+    .select({
+      builtAt: commonSetSnapshots.builtAt,
+      hostsCovered: commonSetSnapshots.hostsCovered,
+      entryCount: commonSetSnapshots.entryCount,
+    })
+    .from(commonSetSnapshots)
+    .where(eq(commonSetSnapshots.tenantId, tenantId));
+  return previous ?? null;
 }
 
 /** The snapshot bytes, or the refusal of a build over the size cap; any other failure throws. */

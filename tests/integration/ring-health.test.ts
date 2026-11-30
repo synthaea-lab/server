@@ -361,3 +361,75 @@ describe("GET /api/cron/check-ring-health", () => {
     ]);
   });
 });
+
+describe("the ring-health canary gate judges false positives by analyst verdict (#78)", () => {
+  beforeEach(cleanDatabase);
+
+  /** A tenant with one fresh canary_0 agent serving release 1 and one fresh prod agent. */
+  async function canaryAndProd() {
+    const tenant = await createTestTenant();
+    const [canaryAgent] = await agents(tenant.id, "canary_0", 1, fresh);
+    const [prodAgent] = await agents(tenant.id, "prod", 1, fresh);
+    await release(tenant.id, "canary_0", 1, "active");
+    return { tenant, canaryAgent, prodAgent };
+  }
+
+  /** `count` detections of `agentId` grouped into a fresh case of `status`. */
+  async function inCase(tenantId: string, agentId: string, count: number, severity: string, status: string) {
+    const grouped = await createTestCase(tenantId, { status });
+    await detections(tenantId, agentId, count, severity, { caseId: grouped.id });
+  }
+
+  it("does not halt a canary whose correct low-severity detections outnumber the FP spike threshold", async () => {
+    const { tenant, canaryAgent } = await canaryAndProd();
+    await inCase(tenant.id, canaryAgent, 8, "low", "open");
+    await inCase(tenant.id, canaryAgent, 4, "low", "resolved");
+    await detections(tenant.id, canaryAgent, 3, "low");
+
+    const body = await (await runCron()).json();
+
+    expect(body.halted).toEqual([]);
+    expect(await prisma.contentRelease.findFirstOrThrow({ where: { tenantId: tenant.id } })).toMatchObject({ status: "active" });
+  });
+
+  it("halts a canary whose analyst-marked false positives spike, whatever their severity", async () => {
+    const { tenant, canaryAgent } = await canaryAndProd();
+    await analystMarkedFalsePositives(tenant.id, canaryAgent, 6, "high");
+    await detections(tenant.id, canaryAgent, 5, "critical", { fleetCaseId: await falsePositiveFleetCase(tenant.id) });
+
+    const body = await (await runCron()).json();
+
+    expect(body.halted).toEqual([{ tenantId: tenant.id, ring: "canary_0", reason: "FP rate spike: 11 FPs (baseline: 0)" }]);
+    const audit = await prisma.auditLog.findFirstOrThrow({ where: { action: "content.release.auto_halt" } });
+    const { metrics } = audit.details as { metrics: { canary: { falsePositiveCount: number }; baseline: { falsePositiveCount: number } } };
+    expect(metrics.canary.falsePositiveCount).toBe(11);
+    expect(metrics.baseline.falsePositiveCount).toBe(0);
+  });
+
+  it("compares the canary's analyst-marked false positives with prod's, not its low-severity ones", async () => {
+    const { tenant, canaryAgent, prodAgent } = await canaryAndProd();
+    await analystMarkedFalsePositives(tenant.id, prodAgent, 2, "medium");
+    await inCase(tenant.id, prodAgent, 20, "low", "resolved");
+    await analystMarkedFalsePositives(tenant.id, canaryAgent, 6, "high");
+    await inCase(tenant.id, canaryAgent, 18, "low", "resolved");
+
+    const body = await (await runCron()).json();
+
+    expect(body.halted).toEqual([
+      { tenantId: tenant.id, ring: "canary_0", reason: "FP rate increased 3.00× (6.00/agent vs baseline 2.00/agent)" },
+    ]);
+  });
+
+  it("counts on the ring's health a detection in a case or fleet case marked false_positive, and no correct low-severity one", async () => {
+    const { tenant, canaryAgent } = await canaryAndProd();
+    await inCase(tenant.id, canaryAgent, 3, "low", "open");
+    await detections(tenant.id, canaryAgent, 1, "low");
+    await analystMarkedFalsePositives(tenant.id, canaryAgent, 1, "high");
+    await detections(tenant.id, canaryAgent, 1, "critical", { fleetCaseId: await falsePositiveFleetCase(tenant.id) });
+
+    const body = await (await getHealth("canary_0", createTenantHeaders(tenant.id))).json();
+
+    expect(body.recentDetections).toBe(6);
+    expect(body.falsePositives).toBe(2);
+  });
+});

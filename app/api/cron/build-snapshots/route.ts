@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { tenants } from "@/lib/db/schema";
 import { publishCommonSetSnapshot, snapshotParamsFromEnv } from "@/lib/content/snapshot-publish";
 import { loadSnapshotSigner } from "@/lib/content/snapshot-manifest";
 
@@ -25,11 +26,11 @@ export async function GET(req: NextRequest) {
     const params = snapshotParamsFromEnv(process.env);
     const now = new Date();
 
-    const tenants = await prisma.tenant.findMany({ select: { id: true } });
+    const tenantIds = await db.select({ id: tenants.id }).from(tenants);
     const results: { tenantId: string; status: string; reason?: string }[] = [];
-    for (const { id } of tenants) {
+    for (const { id } of tenantIds) {
       try {
-        const outcome = await publishCommonSetSnapshot(prisma, id, signer, now, params);
+        const outcome = await publishCommonSetSnapshot(db, id, signer, now, params);
         results.push(
           outcome.status === "published"
             ? { tenantId: id, status: "published" }

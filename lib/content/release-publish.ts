@@ -1,7 +1,10 @@
-import { BinaryRelease, ContentRelease, Prisma, PrismaClient } from "@prisma/client";
+import type { Db } from "@/lib/db";
+import { binaryReleases, contentReleases } from "@/lib/db/schema";
+import { isUniqueViolation } from "@/lib/db/errors";
 import { AuditEntry, recordAudit } from "@/lib/audit";
 import { validateBinaryPublishable } from "@/lib/content/binary-publish";
 import { validatePublishable } from "@/lib/content/publish";
+import { insertRelease, newestRelease, type NewRelease, type Release, type ReleaseTable } from "@/lib/content/release-store";
 
 /**
  * Publishing a release to a ring, binary or content. Both follow the same
@@ -9,7 +12,6 @@ import { validatePublishable } from "@/lib/content/publish";
  * not install or apply, then create the row and its audit entry in one transaction, so a
  * release never goes out unaudited. The callers only map the outcome to HTTP.
  */
-export type ReleaseDb = Pick<PrismaClient, "$transaction" | "binaryRelease" | "contentRelease">;
 
 interface PublishCommon {
   tenantId: string;
@@ -32,24 +34,18 @@ export type PublishRequest =
   | (PublishCommon & { kind: "content"; restoresVersion?: number });
 
 export type PublishOutcome =
-  | { outcome: "created"; release: BinaryRelease | ContentRelease }
+  | { outcome: "created"; release: Release }
   /** `latest` is set when the requested number is not above the ring's latest release. */
   | { outcome: "conflict"; error: string; latest?: number }
   | { outcome: "unpublishable"; error: string };
 
-export function publishRelease(db: ReleaseDb, request: PublishRequest): Promise<PublishOutcome> {
+export function publishRelease(db: Db, request: PublishRequest): Promise<PublishOutcome> {
   return request.kind === "binary" ? publishBinary(db, request) : publishContent(db, request);
 }
 
-async function publishBinary(
-  db: ReleaseDb,
-  request: Extract<PublishRequest, { kind: "binary" }>
-): Promise<PublishOutcome> {
+async function publishBinary(db: Db, request: Extract<PublishRequest, { kind: "binary" }>): Promise<PublishOutcome> {
   const { tenantId, userId, ring, releaseVersion, manifestUrl, manifestSha256 } = request;
-  const latest = await db.binaryRelease.findFirst({
-    where: { tenantId, ring },
-    orderBy: { releaseVersion: "desc" },
-  });
+  const latest = await newestRelease(db, binaryReleases, { tenantId, ring });
   if (latest && releaseVersion <= latest.releaseVersion) {
     return {
       outcome: "conflict",
@@ -62,7 +58,8 @@ async function publishBinary(
   if (!publishable.ok) return { outcome: "unpublishable", error: publishable.error };
 
   return createAudited(db, {
-    create: (tx) => tx.binaryRelease.create({ data: releaseRow(request, releaseVersion) }),
+    table: binaryReleases,
+    release: releaseRow(request, releaseVersion),
     audit: (created) => ({
       tenantId,
       userId,
@@ -79,22 +76,17 @@ async function publishBinary(
   });
 }
 
-async function publishContent(
-  db: ReleaseDb,
-  request: Extract<PublishRequest, { kind: "content" }>
-): Promise<PublishOutcome> {
+async function publishContent(db: Db, request: Extract<PublishRequest, { kind: "content" }>): Promise<PublishOutcome> {
   const { tenantId, userId, ring, manifestUrl, manifestSha256, restoresVersion } = request;
-  const latest = await db.contentRelease.findFirst({
-    where: { tenantId, ring },
-    orderBy: { releaseVersion: "desc" },
-  });
+  const latest = await newestRelease(db, contentReleases, { tenantId, ring });
   const releaseVersion = (latest?.releaseVersion || 0) + 1;
 
   const publishable = await validatePublishable({ ring, releaseVersion, manifestUrl, manifestSha256 });
   if (!publishable.ok) return { outcome: "unpublishable", error: publishable.error };
 
   return createAudited(db, {
-    create: (tx) => tx.contentRelease.create({ data: releaseRow(request, releaseVersion) }),
+    table: contentReleases,
+    release: releaseRow(request, releaseVersion),
     audit: (created) => ({
       tenantId,
       userId,
@@ -115,8 +107,8 @@ async function publishContent(
   });
 }
 
-/** The columns both release tables share, for a new active release. */
-function releaseRow(request: PublishCommon, releaseVersion: number) {
+/** The row of a new active release. */
+function releaseRow(request: PublishCommon, releaseVersion: number): NewRelease {
   return {
     tenantId: request.tenantId,
     ring: request.ring,
@@ -133,17 +125,18 @@ function releaseRow(request: PublishCommon, releaseVersion: number) {
  * (tenant, ring, version) means a concurrent publish took the number first: a conflict, not a
  * failure.
  */
-async function createAudited<R extends BinaryRelease | ContentRelease>(
-  db: Pick<PrismaClient, "$transaction">,
+async function createAudited(
+  db: Db,
   steps: {
-    create: (tx: Prisma.TransactionClient) => Promise<R>;
-    audit: (created: R) => AuditEntry;
+    table: ReleaseTable;
+    release: NewRelease;
+    audit: (created: Release) => AuditEntry;
     conflictError: string;
   }
 ): Promise<PublishOutcome> {
   try {
-    const release = await db.$transaction(async (tx) => {
-      const created = await steps.create(tx);
+    const release = await db.transaction(async (tx) => {
+      const created = await insertRelease(tx, steps.table, steps.release);
       await recordAudit(tx, steps.audit(created));
       return created;
     });
@@ -152,8 +145,4 @@ async function createAudited<R extends BinaryRelease | ContentRelease>(
     if (isUniqueViolation(error)) return { outcome: "conflict", error: steps.conflictError };
     throw error;
   }
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "P2002";
 }

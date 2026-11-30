@@ -1,6 +1,10 @@
-import type { Agent, Prisma, PrismaClient } from "@prisma/client";
+import { and, eq } from "drizzle-orm";
+import type { Db, Tx } from "@/lib/db";
+import { agents } from "@/lib/db/schema";
 import { recordAudit } from "@/lib/audit";
 import type { Ring } from "@/lib/content/rings";
+
+type Agent = typeof agents.$inferSelect;
 
 export type RingAssignment = { tenantId: string; userId: string; agentId: string; ring: Ring };
 
@@ -12,16 +16,21 @@ export type RingAssignmentOutcome =
  * Moves one of the tenant's agents to `ring` and audits the move, in one transaction: the move
  * never lands without its audit row. Another tenant's agent is `notFound`, as an unknown id is.
  */
-export function assignAgentRing(db: PrismaClient, assignment: RingAssignment): Promise<RingAssignmentOutcome> {
-  return db.$transaction((tx) => moveAgent(tx, assignment));
+export function assignAgentRing(db: Db, assignment: RingAssignment): Promise<RingAssignmentOutcome> {
+  return db.transaction((tx) => moveAgent(tx, assignment));
 }
 
-async function moveAgent(tx: Prisma.TransactionClient, assignment: RingAssignment): Promise<RingAssignmentOutcome> {
+async function moveAgent(tx: Tx, assignment: RingAssignment): Promise<RingAssignmentOutcome> {
   const { tenantId, userId, agentId, ring } = assignment;
-  const agent = await tx.agent.findFirst({ where: { id: agentId, tenantId } });
+  const [agent] = await tx
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+    .limit(1);
   if (!agent) return { outcome: "notFound" };
 
-  const updated = await tx.agent.update({ where: { id: agentId }, data: { ring } });
+  const [updated] = await tx.update(agents).set({ ring }).where(eq(agents.id, agentId)).returning();
+  if (!updated) throw new Error(`agent ${agentId} was deleted while its ring was being changed`);
   await recordAudit(tx, {
     tenantId,
     userId,

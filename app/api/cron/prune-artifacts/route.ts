@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { pruneUnreferencedArtifacts } from "@/lib/content/retention";
 
 /**
@@ -16,7 +16,7 @@ export async function GET(req: NextRequest) {
     const denied = await verifyCronRequest(req);
     if (denied) return denied;
 
-    const result = await pruneUnreferencedArtifacts(prisma);
+    const result = await pruneUnreferencedArtifacts(db);
     return NextResponse.json(result);
   } catch (error) {
     console.error("Artifact prune error:", error);

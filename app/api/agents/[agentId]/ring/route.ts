@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { and, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { agents } from "@/lib/db/schema";
 import { requireTenantAdmin, requireTenantMember } from "@/lib/access/admin-auth";
 import { z } from "zod";
 import { RingSchema } from "@/lib/content/rings";
@@ -33,7 +35,7 @@ export async function POST(
     const validation = RingAssignmentSchema.safeParse(read.body);
     if (!validation.success) return invalidRequest(validation.error);
 
-    const assigned = await assignAgentRing(prisma, {
+    const assigned = await assignAgentRing(db, {
       tenantId,
       userId,
       agentId: params.agentId,
@@ -68,16 +70,11 @@ export async function GET(
     const { tenantId } = authed;
     const { agentId } = params;
 
-    const agent = await prisma.agent.findFirst({
-      where: {
-        id: agentId,
-        tenantId,
-      },
-      select: {
-        ring: true,
-        createdAt: true,
-      },
-    });
+    const [agent] = await db
+      .select({ ring: agents.ring, createdAt: agents.createdAt })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+      .limit(1);
 
     if (!agent) {
       return NextResponse.json(

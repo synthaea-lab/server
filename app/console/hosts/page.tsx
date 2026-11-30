@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { prisma } from "@/lib/prisma";
 import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { loadFleet, type FleetAgent } from "@/lib/fleet/fleet";
@@ -30,7 +29,7 @@ export default async function HostsPage({ searchParams }: { searchParams: { view
   if ("noOrganization" in caller) return <NoOrganization />;
   const view = fleetView(searchParams.view);
   const now = new Date();
-  const agents = await loadFleet(prisma, caller.tenantId, now);
+  const agents = await loadFleet(db, caller.tenantId, now);
   const data = agents.length === 0 ? null : await loadViewData(view, caller.tenantId, now);
 
   return (
@@ -63,7 +62,7 @@ async function loadViewData(view: FleetView, tenantId: string, now: Date): Promi
       lakeBacklog: lakeEnabled() ? await loadLakeBacklog(db, tenantId, now) : null,
     };
   }
-  return { view: "hosts", counts: await loadHostCounts(prisma, tenantId, now) };
+  return { view: "hosts", counts: await loadHostCounts(db, tenantId, now) };
 }
 
 function StatusStats({ agents }: { agents: FleetAgent[] }) {

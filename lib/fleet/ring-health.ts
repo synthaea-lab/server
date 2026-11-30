@@ -1,6 +1,10 @@
-import type { PrismaClient } from "@prisma/client";
+import { and, eq, gte, inArray } from "drizzle-orm";
+import { QueryBuilder } from "drizzle-orm/pg-core";
+import type { Executor } from "@/lib/db";
+import { agents, contentReleases, detections } from "@/lib/db/schema";
 import { analystMarkedFalsePositive } from "@/lib/cases/detection-verdict";
 import { MAX_SILENT_RATE } from "@/lib/content/ring-regression";
+import { newestRelease, type Release } from "@/lib/content/release-store";
 import type { Ring } from "@/lib/content/rings";
 import { SILENCE_THRESHOLD_MS } from "@/lib/fleet/health";
 
@@ -41,35 +45,37 @@ function ringHealthStatus(silentRate: number): RingHealthStatus {
   return "healthy";
 }
 
+/** Builds the subqueries a statement embeds; they run as part of that statement, on its client. */
+const subquery = new QueryBuilder();
+
 /**
  * Counts a tenant's ring: its agents, those that heartbeat within `SILENCE_THRESHOLD_MS` of
  * `now`, and their detections over `DETECTION_WINDOW_MS`, analyst-marked false positives apart.
  */
-export async function loadRingActivity(db: PrismaClient, tenantId: string, ring: Ring, now: Date): Promise<RingActivity> {
-  const totalAgents = await db.agent.count({ where: { tenantId, ring } });
-  const healthyAgents = await db.agent.count({
-    where: { tenantId, ring, lastSeen: { gte: new Date(now.getTime() - SILENCE_THRESHOLD_MS) } },
-  });
+export async function loadRingActivity(db: Executor, tenantId: string, ring: Ring, now: Date): Promise<RingActivity> {
+  const inRing = and(eq(agents.tenantId, tenantId), eq(agents.ring, ring));
+  const totalAgents = await db.$count(agents, inRing);
+  const healthyAgents = await db.$count(agents, and(inRing, gte(agents.lastSeen, new Date(now.getTime() - SILENCE_THRESHOLD_MS))));
 
-  const agents = await db.agent.findMany({ where: { tenantId, ring }, select: { id: true } });
-  const recentDetectionsOfRing = {
-    tenantId,
-    agentId: { in: agents.map((agent) => agent.id) },
-    timestamp: { gte: new Date(now.getTime() - DETECTION_WINDOW_MS) },
-  };
-  const recentDetections = await db.detection.count({ where: recentDetectionsOfRing });
-  const falsePositives = await db.detection.count({ where: { ...recentDetectionsOfRing, ...analystMarkedFalsePositive } });
+  const recentDetectionsOfRing = and(
+    eq(detections.tenantId, tenantId),
+    inArray(detections.agentId, subquery.select({ id: agents.id }).from(agents).where(inRing)),
+    gte(detections.timestamp, new Date(now.getTime() - DETECTION_WINDOW_MS))
+  );
+  const recentDetections = await db.$count(detections, recentDetectionsOfRing);
+  const falsePositives = await db.$count(detections, and(recentDetectionsOfRing, analystMarkedFalsePositive));
   return { totalAgents, healthyAgents, recentDetections, falsePositives };
 }
 
 /**
  * The ring's latest release, halted and rolled-back ones included, so a halt is not hidden
- * behind the previous active row.
+ * behind the previous active row; null when the ring has none.
  */
-export function latestContentRelease(db: PrismaClient, tenantId: string, ring: Ring) {
-  return db.contentRelease.findFirst({
-    where: { tenantId, ring },
-    orderBy: { releaseVersion: "desc" },
-    select: { releaseVersion: true, status: true, releasedAt: true },
-  });
+export async function latestContentRelease(
+  db: Executor,
+  tenantId: string,
+  ring: Ring
+): Promise<Pick<Release, "releaseVersion" | "status" | "releasedAt"> | null> {
+  const latest = await newestRelease(db, contentReleases, { tenantId, ring });
+  return latest ? { releaseVersion: latest.releaseVersion, status: latest.status, releasedAt: latest.releasedAt } : null;
 }

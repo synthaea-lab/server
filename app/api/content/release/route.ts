@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { contentReleases } from "@/lib/db/schema";
 import { requireTenantAdmin, requireTenantMember } from "@/lib/access/admin-auth";
 import { z } from "zod";
 import { RingSchema } from "@/lib/content/rings";
 import { publishRelease } from "@/lib/content/release-publish";
+import { listReleases } from "@/lib/content/release-store";
 import { publishResponse } from "@/lib/http/publish-response";
 import { parseLimit } from "@/lib/http/query";
 import { readJsonBody } from "@/lib/http/json-body";
@@ -51,7 +53,7 @@ export async function POST(req: NextRequest) {
     }
 
     return publishResponse(
-      await publishRelease(prisma, { kind: "content", tenantId, userId, ...validation.data })
+      await publishRelease(db, { kind: "content", tenantId, userId, ...validation.data })
     );
   } catch (error) {
     console.error("Content release creation error:", error);
@@ -81,17 +83,10 @@ export async function GET(req: NextRequest) {
     const { tenantId } = authed;
     const { searchParams } = new URL(req.url);
 
-    const ring = searchParams.get("ring");
-    const status = searchParams.get("status");
-
-    const releases = await prisma.contentRelease.findMany({
-      where: {
-        tenantId,
-        ...(ring && { ring }),
-        ...(status && { status }),
-      },
-      orderBy: [{ ring: "asc" }, { releaseVersion: "desc" }],
-      take: parseLimit(searchParams, { fallback: 50, max: 1000 }),
+    const releases = await listReleases(db, contentReleases, tenantId, {
+      ring: searchParams.get("ring"),
+      status: searchParams.get("status"),
+      limit: parseLimit(searchParams, { fallback: 50, max: 1000 }),
     });
 
     return NextResponse.json({ releases });

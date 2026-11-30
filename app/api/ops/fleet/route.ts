@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { loadFleet } from "@/lib/fleet/fleet";
 
@@ -15,7 +15,7 @@ export async function GET(req: NextRequest) {
     const authed = requireTenantMember(req);
     if ("response" in authed) return authed.response;
     const { tenantId } = authed;
-    return NextResponse.json({ agents: await loadFleet(prisma, tenantId) });
+    return NextResponse.json({ agents: await loadFleet(db, tenantId) });
   } catch (error) {
     console.error("Fleet health query error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

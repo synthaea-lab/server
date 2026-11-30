@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { loadFleetAgent, type FleetAgent } from "@/lib/fleet/fleet";
 import { loadHostActivity, HOST_DETECTIONS_LISTED, type HostActivity } from "@/lib/fleet/host-activity";
@@ -24,9 +24,9 @@ export default async function HostPage({ params }: { params: { id: string } }) {
   const now = new Date();
 
   // Scoped to the session's tenant: another tenant's host is a 404, never its contents.
-  const agent = await loadFleetAgent(prisma, caller.tenantId, params.id, now);
+  const agent = await loadFleetAgent(db, caller.tenantId, params.id, now);
   if (!agent) notFound();
-  const activity = await loadHostActivity(prisma, caller.tenantId, agent.id, now);
+  const activity = await loadHostActivity(db, caller.tenantId, agent.id, now);
 
   return (
     <div>

@@ -4,7 +4,8 @@ import { randomUUID } from "crypto";
 import path from "path";
 import { artifactsDir } from "@/lib/content/storage-paths";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { recordAudit } from "@/lib/audit";
 import { requireTenantAdmin } from "@/lib/access/admin-auth";
 import { buildIocStage, MAX_STAGE_BODY_BYTES, type StagedArtifact } from "@/lib/ioc/stage";
 
@@ -110,19 +111,17 @@ export async function POST(req: NextRequest) {
     await mkdir(storeDir, { recursive: true });
     for (const item of staged.artifacts) await stage(storeDir, item);
 
-    await prisma.auditLog.create({
-      data: {
-        tenantId,
-        userId,
-        action: "content.ioc_feed.stage",
-        resource: `content_artifacts/${staged.artifacts[0].entry.sha256}`,
-        details: {
-          feed: validation.data.feed,
-          version: validation.data.version ?? null,
-          entries: staged.artifacts.map((a) => ({ path: a.entry.path, sha256: a.entry.sha256, size: a.entry.size })),
-          counts: staged.report.counts,
-          rejected: staged.report.rejectedTotal,
-        },
+    await recordAudit(db, {
+      tenantId,
+      userId,
+      action: "content.ioc_feed.stage",
+      resource: `content_artifacts/${staged.artifacts[0].entry.sha256}`,
+      details: {
+        feed: validation.data.feed,
+        version: validation.data.version ?? null,
+        entries: staged.artifacts.map((a) => ({ path: a.entry.path, sha256: a.entry.sha256, size: a.entry.size })),
+        counts: staged.report.counts,
+        rejected: staged.report.rejectedTotal,
       },
     });
 

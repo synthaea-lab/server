@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { and, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { agents } from "@/lib/db/schema";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 
 /**
@@ -18,19 +20,9 @@ export async function GET(
     const { tenantId } = authed;
     const { agentId } = params;
 
-    const agent = await prisma.agent.findFirst({
-      where: {
-        id: agentId,
-        tenantId,
-      },
-      include: {
-        tenant: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-      },
+    const agent = await db.query.agents.findFirst({
+      where: and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)),
+      with: { tenant: { columns: { id: true, name: true } } },
     });
 
     if (!agent) {

@@ -1,9 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { DEFAULT_MIN_AGE_MS, pruneUnreferencedArtifacts } from "@/lib/content/retention";
+
+// The releases' manifests come from the release store, stood in for here: a unit test has no database.
+const store = vi.hoisted(() => ({ listContentReleaseManifests: vi.fn() }));
+vi.mock("@/lib/content/release-store", () => store);
 
 const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
 
@@ -37,11 +41,12 @@ function manifest(version: number, ...artifacts: Buffer[]) {
   );
 }
 
-/** A Prisma stand-in with the releases given as [id, manifest bytes]; the manifest URL is the id. */
+/** The releases given as [id, manifest bytes], in the stood-in store; the manifest URL is the id. */
 function world(releases: Array<[string, Buffer | Error]>) {
   const bytes = new Map(releases);
+  store.listContentReleaseManifests.mockResolvedValue(releases.map(([id]) => ({ id, manifestUrl: id })));
   return {
-    prisma: { contentRelease: { findMany: async () => releases.map(([id]) => ({ id, manifestUrl: id })) } } as never,
+    db: {} as never,
     loadBytes: async (url: string) => {
       const b = bytes.get(url);
       if (b instanceof Error) throw b;
@@ -62,9 +67,9 @@ describe("pruneUnreferencedArtifacts (#834)", () => {
   it("deletes an old artifact no release lists, and keeps one a release lists", async () => {
     const kept = put(RULE_V2, OLD);
     const gone = put(ORPHAN, OLD);
-    const { prisma, loadBytes } = world([["r1", manifest(1, RULE_V2)]]);
+    const { db, loadBytes } = world([["r1", manifest(1, RULE_V2)]]);
 
-    const result = await pruneUnreferencedArtifacts(prisma, { now: NOW, artifactsDir: dir, loadBytes });
+    const result = await pruneUnreferencedArtifacts(db, { now: NOW, artifactsDir: dir, loadBytes });
 
     expect(existsSync(kept)).toBe(true);
     expect(existsSync(gone)).toBe(false);
@@ -76,12 +81,12 @@ describe("pruneUnreferencedArtifacts (#834)", () => {
     // original. The release rows carry no status here: the job reads every row, not the active one.
     const original = put(RULE_V2, OLD);
     const modified = put(RULE_V4, OLD);
-    const { prisma, loadBytes } = world([
+    const { db, loadBytes } = world([
       ["r1", manifest(1, RULE_V2)],
       ["r2", manifest(2, RULE_V4)],
     ]);
 
-    const result = await pruneUnreferencedArtifacts(prisma, { now: NOW, artifactsDir: dir, loadBytes });
+    const result = await pruneUnreferencedArtifacts(db, { now: NOW, artifactsDir: dir, loadBytes });
 
     expect(existsSync(original)).toBe(true);
     expect(existsSync(modified)).toBe(true);
@@ -90,9 +95,9 @@ describe("pruneUnreferencedArtifacts (#834)", () => {
 
   it("keeps an unreferenced artifact younger than the grace period (a publish in flight)", async () => {
     const fresh = put(ORPHAN, FRESH);
-    const { prisma, loadBytes } = world([["r1", manifest(1, RULE_V2)]]);
+    const { db, loadBytes } = world([["r1", manifest(1, RULE_V2)]]);
 
-    const result = await pruneUnreferencedArtifacts(prisma, { now: NOW, artifactsDir: dir, loadBytes });
+    const result = await pruneUnreferencedArtifacts(db, { now: NOW, artifactsDir: dir, loadBytes });
 
     expect(existsSync(fresh)).toBe(true);
     expect(result).toMatchObject({ deleted: 0, keptRecent: 1 });
@@ -101,12 +106,12 @@ describe("pruneUnreferencedArtifacts (#834)", () => {
   it("deletes nothing when a release's manifest cannot be read", async () => {
     const orphan = put(ORPHAN, OLD);
     const listed = put(RULE_V2, OLD);
-    const { prisma, loadBytes } = world([
+    const { db, loadBytes } = world([
       ["r1", manifest(1, RULE_V2)],
       ["r2", new Error("ENOENT")],
     ]);
 
-    await expect(pruneUnreferencedArtifacts(prisma, { now: NOW, artifactsDir: dir, loadBytes })).rejects.toThrow(/release r2/);
+    await expect(pruneUnreferencedArtifacts(db, { now: NOW, artifactsDir: dir, loadBytes })).rejects.toThrow(/release r2/);
 
     expect(existsSync(orphan)).toBe(true);
     expect(existsSync(listed)).toBe(true);
@@ -114,9 +119,9 @@ describe("pruneUnreferencedArtifacts (#834)", () => {
 
   it("deletes nothing when a manifest is not a content manifest", async () => {
     const orphan = put(ORPHAN, OLD);
-    const { prisma, loadBytes } = world([["r1", Buffer.from(JSON.stringify({ entries: [] }))]]);
+    const { db, loadBytes } = world([["r1", Buffer.from(JSON.stringify({ entries: [] }))]]);
 
-    await expect(pruneUnreferencedArtifacts(prisma, { now: NOW, artifactsDir: dir, loadBytes })).rejects.toThrow(/nothing was deleted/);
+    await expect(pruneUnreferencedArtifacts(db, { now: NOW, artifactsDir: dir, loadBytes })).rejects.toThrow(/nothing was deleted/);
 
     expect(existsSync(orphan)).toBe(true);
   });
@@ -126,9 +131,9 @@ describe("pruneUnreferencedArtifacts (#834)", () => {
     writeFileSync(stray, "not ours");
     utimesSync(stray, OLD, OLD);
     mkdirSync(join(dir, sha("a-directory")));
-    const { prisma, loadBytes } = world([["r1", manifest(1, RULE_V2)]]);
+    const { db, loadBytes } = world([["r1", manifest(1, RULE_V2)]]);
 
-    const result = await pruneUnreferencedArtifacts(prisma, { now: NOW, artifactsDir: dir, loadBytes });
+    const result = await pruneUnreferencedArtifacts(db, { now: NOW, artifactsDir: dir, loadBytes });
 
     expect(existsSync(stray)).toBe(true);
     expect(existsSync(join(dir, sha("a-directory")))).toBe(true);
@@ -138,18 +143,18 @@ describe("pruneUnreferencedArtifacts (#834)", () => {
   it("a second run changes nothing", async () => {
     put(ORPHAN, OLD);
     put(RULE_V2, OLD);
-    const { prisma, loadBytes } = world([["r1", manifest(1, RULE_V2)]]);
-    await pruneUnreferencedArtifacts(prisma, { now: NOW, artifactsDir: dir, loadBytes });
+    const { db, loadBytes } = world([["r1", manifest(1, RULE_V2)]]);
+    await pruneUnreferencedArtifacts(db, { now: NOW, artifactsDir: dir, loadBytes });
 
-    const again = await pruneUnreferencedArtifacts(prisma, { now: NOW, artifactsDir: dir, loadBytes });
+    const again = await pruneUnreferencedArtifacts(db, { now: NOW, artifactsDir: dir, loadBytes });
 
     expect(again).toMatchObject({ deleted: 0, keptReferenced: 1 });
   });
 
   it("answers an empty result when the store does not exist yet", async () => {
-    const { prisma, loadBytes } = world([]);
+    const { db, loadBytes } = world([]);
 
-    const result = await pruneUnreferencedArtifacts(prisma, { now: NOW, artifactsDir: join(dir, "missing"), loadBytes });
+    const result = await pruneUnreferencedArtifacts(db, { now: NOW, artifactsDir: join(dir, "missing"), loadBytes });
 
     expect(result).toEqual({ releases: 0, referenced: 0, deleted: 0, keptReferenced: 0, keptRecent: 0 });
   });

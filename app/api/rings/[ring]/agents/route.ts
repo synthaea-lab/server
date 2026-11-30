@@ -1,9 +1,11 @@
-import type { Prisma } from "@prisma/client";
+import { and, desc, eq, gte, lt } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { agents } from "@/lib/db/schema";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { parseLimit } from "@/lib/http/query";
 import { RINGS, isRing } from "@/lib/content/rings";
+import { SILENCE_THRESHOLD_MS } from "@/lib/fleet/health";
 
 /**
  * GET /api/rings/{ring}/agents
@@ -34,44 +36,25 @@ export async function GET(
     }
 
     const { searchParams } = new URL(req.url);
-    const status = searchParams.get("status");
-
-    // Build where clause
-    const where: Prisma.AgentWhereInput = {
-      tenantId,
-      ring,
-    };
-
-    // Filter by heartbeat status
-    if (status === "healthy") {
-      // Healthy: heartbeat within last 5 minutes
-      const healthyThreshold = new Date(Date.now() - 5 * 60 * 1000);
-      where.lastSeen = { gte: healthyThreshold };
-    } else if (status === "silent") {
-      // Silent: no heartbeat for >5 minutes
-      const silentThreshold = new Date(Date.now() - 5 * 60 * 1000);
-      where.lastSeen = { lt: silentThreshold };
-    }
-
-    const agents = await prisma.agent.findMany({
-      where,
-      orderBy: { lastSeen: "desc" },
-      take: parseLimit(searchParams, { fallback: 100, max: 1000 }),
-      select: {
-        id: true,
-        enrollmentId: true,
-        hostname: true,
-        version: true,
-        ring: true,
-        lastSeen: true,
-        createdAt: true,
-      },
-    });
+    const listed = await db
+      .select({
+        id: agents.id,
+        enrollmentId: agents.enrollmentId,
+        hostname: agents.hostname,
+        version: agents.version,
+        ring: agents.ring,
+        lastSeen: agents.lastSeen,
+        createdAt: agents.createdAt,
+      })
+      .from(agents)
+      .where(and(eq(agents.tenantId, tenantId), eq(agents.ring, ring), heartbeatFilter(searchParams.get("status"))))
+      .orderBy(desc(agents.lastSeen))
+      .limit(parseLimit(searchParams, { fallback: 100, max: 1000 }));
 
     return NextResponse.json({
       ring,
-      agents,
-      count: agents.length,
+      agents: listed,
+      count: listed.length,
     });
   } catch (error) {
     console.error("Ring agents query error:", error);
@@ -80,4 +63,15 @@ export async function GET(
       { status: 500 }
     );
   }
+}
+
+/**
+ * The `status` filter: `healthy` heartbeat within `SILENCE_THRESHOLD_MS`, `silent` did not; any
+ * other value filters nothing.
+ */
+function heartbeatFilter(status: string | null) {
+  const threshold = new Date(Date.now() - SILENCE_THRESHOLD_MS);
+  if (status === "healthy") return gte(agents.lastSeen, threshold);
+  if (status === "silent") return lt(agents.lastSeen, threshold);
+  return undefined;
 }

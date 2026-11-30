@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { db, type Tx } from "@/lib/db";
+import { contentReleases } from "@/lib/db/schema";
 import { requireTenantAdmin } from "@/lib/access/admin-auth";
 import { z } from "zod";
 import { RingSchema } from "@/lib/content/rings";
 import { recordAudit } from "@/lib/audit";
 import { lockContentRing } from "@/lib/content/rollback";
+import { newestRelease, setReleaseStatus, type Release } from "@/lib/content/release-store";
 import { invalidRequest } from "@/lib/http/handler";
 import { readJsonBody } from "@/lib/http/json-body";
 
@@ -39,38 +41,7 @@ export async function POST(req: NextRequest) {
 
     // One transaction under the ring's lock: a halt never lands without its audit row, and it
     // never races a rollback of the same ring.
-    const haltedRelease = await prisma.$transaction(async (tx) => {
-      await lockContentRing(tx, tenantId, ring);
-
-      // Find latest active release for this tenant + ring
-      const release = await tx.contentRelease.findFirst({
-        where: {
-          tenantId,
-          ring,
-          status: "active",
-        },
-        orderBy: { releaseVersion: "desc" },
-      });
-      if (!release) return null;
-
-      const halted = await tx.contentRelease.update({
-        where: { id: release.id },
-        data: { status: "halted" },
-      });
-
-      await recordAudit(tx, {
-        tenantId,
-        userId,
-        action: "content.release.halt",
-        resource: `content_releases/${release.id}`,
-        details: {
-          ring,
-          releaseVersion: release.releaseVersion,
-          reason: reason || "Manual halt",
-        },
-      });
-      return halted;
-    });
+    const haltedRelease = await db.transaction((tx) => haltRing(tx, { tenantId, userId, ring, reason }));
 
     if (!haltedRelease) {
       return NextResponse.json(
@@ -90,4 +61,29 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
+}
+
+/** Halts the ring's latest active release and audits it, in `tx`; null when the ring has none. */
+async function haltRing(
+  tx: Tx,
+  { tenantId, userId, ring, reason }: { tenantId: string; userId: string; ring: string; reason?: string }
+): Promise<Release | null> {
+  await lockContentRing(tx, tenantId, ring);
+
+  const release = await newestRelease(tx, contentReleases, { tenantId, ring, statuses: ["active"] });
+  if (!release) return null;
+
+  const halted = await setReleaseStatus(tx, contentReleases, release.id, "halted");
+  await recordAudit(tx, {
+    tenantId,
+    userId,
+    action: "content.release.halt",
+    resource: `content_releases/${release.id}`,
+    details: {
+      ring,
+      releaseVersion: release.releaseVersion,
+      reason: reason || "Manual halt",
+    },
+  });
+  return halted;
 }

@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { prisma } from "@/lib/prisma";
 import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { loadFleet } from "@/lib/fleet/fleet";
@@ -30,9 +29,9 @@ export default async function HomePage() {
   const caller = await requireConsoleTenant();
   if ("noOrganization" in caller) return <NoOrganization />;
   const now = new Date();
-  const agents = await loadFleet(prisma, caller.tenantId, now);
+  const agents = await loadFleet(db, caller.tenantId, now);
   const [posture, latest] = await Promise.all([
-    loadFleetPosture(prisma, caller.tenantId, agents),
+    loadFleetPosture(db, caller.tenantId, agents),
     loadDetectionFeed(db, caller.tenantId, { severity: null, ungrouped: false, after: null }, LATEST_DETECTIONS),
   ]);
 

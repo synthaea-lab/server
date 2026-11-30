@@ -1,5 +1,7 @@
 import crypto from "crypto";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { contentReleases } from "@/lib/db/schema";
+import { newestRelease } from "@/lib/content/release-store";
 import type { AuthenticatedAgent } from "@/lib/access/agent-auth";
 import { ContentManifest, loadManifestBytes } from "@/lib/content/manifest";
 
@@ -30,11 +32,7 @@ async function findOfferedRelease(
   agent: AuthenticatedAgent
 ): Promise<{ ok: true; release: OfferedRelease } | { ok: false; status: number; error: string }> {
   const { ring } = agent;
-  const latest = await prisma.contentRelease.findFirst({
-    where: { tenantId: agent.tenantId, ring },
-    orderBy: { releaseVersion: "desc" },
-    select: { releaseVersion: true, status: true },
-  });
+  const latest = await newestRelease(db, contentReleases, { tenantId: agent.tenantId, ring });
   if (latest?.status === "halted") {
     return {
       ok: false,
@@ -43,10 +41,7 @@ async function findOfferedRelease(
     };
   }
 
-  const release = await prisma.contentRelease.findFirst({
-    where: { tenantId: agent.tenantId, ring, status: "active" },
-    orderBy: { releaseVersion: "desc" },
-  });
+  const release = await newestRelease(db, contentReleases, { tenantId: agent.tenantId, ring, statuses: ["active"] });
   if (!release) {
     return { ok: false, status: 404, error: "No content release available for ring" };
   }

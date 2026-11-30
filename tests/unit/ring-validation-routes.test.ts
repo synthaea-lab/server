@@ -1,20 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
 
-// Route logic runs against a mocked Prisma client, so these need no database.
-const db = vi.hoisted(() => {
-  const client = {
-    agent: { findFirst: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(), count: vi.fn(), update: vi.fn() },
-    contentRelease: { findFirst: vi.fn(), findMany: vi.fn(), create: vi.fn(), update: vi.fn() },
-    binaryRelease: { findFirst: vi.fn(), create: vi.fn() },
-    detection: { count: vi.fn() },
-    auditLog: { create: vi.fn() },
-    member: { findFirst: vi.fn() },
-  };
-  const tx = { ...client, $executeRaw: async () => 0 };
-  return { ...tx, $transaction: async <T>(fn: (t: typeof tx) => Promise<T>) => fn(tx) };
-});
+// The caller's membership and the agent's enrollment are read through a mocked Prisma client; the
+// routes' own data is behind a Drizzle stand-in that records anything reached for. No database.
+const db = vi.hoisted(() => ({ agent: { findUnique: vi.fn() }, member: { findFirst: vi.fn() } }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const touched = vi.hoisted(() => [] as string[]);
+vi.mock("@/lib/db", async () => ({ db: (await import("../helpers/untouchable")).untouchableClient(touched) }));
 
 import { POST as assignRing } from "@/app/api/agents/[agentId]/ring/route";
 import { POST as haltContent } from "@/app/api/content/halt/route";
@@ -51,6 +43,7 @@ function get(path: string, headers: Record<string, string>): NextRequest {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  touched.length = 0;
   process.env.NGINX_PROXY_SECRET = SECRET;
   db.member.findFirst.mockResolvedValue({ role: "owner" });
   db.agent.findUnique.mockResolvedValue({ id: "a1", tenantId: "t1", ring: UNKNOWN_RING });
@@ -81,11 +74,7 @@ describe("every route that takes a ring in its body refuses one outside the ring
     const res = await call(UNKNOWN_RING);
     expect(res.status).toBe(400);
     expect((await res.json()).error).toBe("Invalid request");
-    expect(db.agent.update).not.toHaveBeenCalled();
-    expect(db.contentRelease.create).not.toHaveBeenCalled();
-    expect(db.contentRelease.update).not.toHaveBeenCalled();
-    expect(db.binaryRelease.create).not.toHaveBeenCalled();
-    expect(db.auditLog.create).not.toHaveBeenCalled();
+    expect(touched).toEqual([]);
   });
 });
 
@@ -103,9 +92,7 @@ describe("every route that takes a ring in its path refuses one outside the ring
     const res = await call(UNKNOWN_RING);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "Invalid ring", validRings: [...RINGS] });
-    expect(db.agent.count).not.toHaveBeenCalled();
-    expect(db.agent.findMany).not.toHaveBeenCalled();
-    expect(db.contentRelease.findFirst).not.toHaveBeenCalled();
+    expect(touched).toEqual([]);
   });
 });
 

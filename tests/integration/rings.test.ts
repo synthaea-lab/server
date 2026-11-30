@@ -73,6 +73,18 @@ describe("Canary rings (real database)", () => {
       });
     });
 
+    it("moves an agent for an admin, not only an owner, and audits it under the admin's id (#837)", async () => {
+      const admin = await createTestMember("admin");
+      const agent = await createTestAgent(admin.tenantId, "agent-1");
+
+      const res = await assign(admin, agent.id, "prod");
+
+      expect(res.status).toBe(200);
+      expect(await prisma.agent.findUniqueOrThrow({ where: { id: agent.id } })).toMatchObject({ ring: "prod" });
+      const audit = await prisma.auditLog.findFirstOrThrow({ where: { action: "agent.ring.assignment" } });
+      expect(audit).toMatchObject({ tenantId: admin.tenantId, userId: admin.userId });
+    });
+
     it("refuses a ring outside the domain with 400 and moves nothing", async () => {
       const admin = await createTestMember();
       const agent = await createTestAgent(admin.tenantId, "agent-1");
