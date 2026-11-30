@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { requireTenantAdmin } from "@/lib/access/admin-auth";
 import { z } from "zod";
 import { readJsonBody } from "@/lib/http/json-body";
+import { recordAudit } from "@/lib/audit";
 
 const EnrollmentSchema = z.object({
   enrollmentId: z.string(),
@@ -55,24 +56,19 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    const agent = await prisma.agent.create({
-      data: {
-        tenantId,
-        enrollmentId,
-        hostname,
-        version,
-        lastSeen: new Date(),
-      },
-    });
-
-    await prisma.auditLog.create({
-      data: {
+    // The agent and its audit row commit together: an enrollment never lands without its entry.
+    const agent = await prisma.$transaction(async (tx) => {
+      const created = await tx.agent.create({
+        data: { tenantId, enrollmentId, hostname, version, lastSeen: new Date() },
+      });
+      await recordAudit(tx, {
         tenantId,
         userId,
         action: "enrollment.create",
-        resource: `agents/${agent.id}`,
+        resource: `agents/${created.id}`,
         details: { enrollmentId, hostname, version },
-      },
+      });
+      return created;
     });
 
     return NextResponse.json({

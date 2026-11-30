@@ -189,6 +189,19 @@ describe("GET /api/cron/check-ring-health", () => {
     expect(await res.json()).toEqual({ error: "Unauthorized" });
   });
 
+  it("two overlapping runs halt a regressed ring once (the per-tenant lock): one case, one audit row", async () => {
+    const tenant = await createTestTenant();
+    await agents(tenant.id, "prod", 1, fresh);
+    await agents(tenant.id, "canary_0", 1, fresh);
+    await agents(tenant.id, "canary_0", 1, silent);
+    await release(tenant.id, "canary_0", 1, "active");
+
+    await Promise.all([runCron(), runCron()]);
+
+    expect(await prisma.case.count({ where: { tenantId: tenant.id } })).toBe(1);
+    expect(await prisma.auditLog.count({ where: { tenantId: tenant.id, action: "content.release.auto_halt" } })).toBe(1);
+  });
+
   it("checks the three canary rings of every tenant", async () => {
     await createTestTenant();
     await createTestTenant();

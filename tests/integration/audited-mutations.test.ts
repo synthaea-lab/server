@@ -46,6 +46,7 @@ import { POST as publishContent } from "@/app/api/content/release/route";
 import { POST as publishBinary } from "@/app/api/release/route";
 import { POST as finalizeCorpus } from "@/app/api/corpus/finalize/route";
 import { POST as assignRing } from "@/app/api/agents/[agentId]/ring/route";
+import { POST as enroll } from "@/app/api/enrollment/route";
 import { POST as createChannel } from "@/app/api/notify/channels/route";
 import { PATCH as changeChannel, DELETE as deleteChannel } from "@/app/api/notify/channels/[id]/route";
 import { makeChannel, NOTIFY_KEY } from "../helpers/notify";
@@ -197,6 +198,17 @@ describe("audited control-plane mutations commit with their audit row or not at 
     expect((await publishBinary(post("/api/release", a, body))).status).toBe(200);
     expect(await prisma.binaryRelease.count()).toBe(1);
     expect(await prisma.auditLog.count({ where: { action: "release.create" } })).toBe(1);
+  });
+
+  it("an enrollment whose audit insert fails enrolls no agent, and a retry enrolls it", async () => {
+    const a = await admin();
+    const body = { enrollmentId: "lab-audit-1", hostname: "h1", version: "0.1.0" };
+    const res = await withFailingAudit(() => enroll(post("/api/enrollment", a, body)));
+    expect(res.status).toBe(500);
+    expect(await prisma.agent.count({ where: { enrollmentId: "lab-audit-1" } })).toBe(0);
+    expect(await prisma.auditLog.count()).toBe(0);
+    expect(await (await enroll(post("/api/enrollment", a, body))).json()).toMatchObject({ status: "enrolled" });
+    expect(await prisma.auditLog.count({ where: { action: "enrollment.create" } })).toBe(1);
   });
 
   it("a ring assignment whose audit insert fails leaves the agent in its ring", async () => {

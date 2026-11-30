@@ -57,9 +57,10 @@ const db = vi.hoisted(() => ({
   tenant: { findMany: vi.fn() },
   agent: { count: vi.fn(), findMany: vi.fn() },
   detection: { count: vi.fn() },
-  contentRelease: { findFirst: vi.fn(), update: vi.fn() },
+  contentRelease: { findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   case: { create: vi.fn() },
   auditLog: { create: vi.fn() },
+  $transaction: vi.fn(),
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: db }));
 
@@ -118,6 +119,9 @@ beforeEach(() => {
     where.ring === "canary_0" ? { id: "r1", releaseVersion: 1, status: "active", releasedAt: new Date() } : null
   );
   db.contentRelease.update.mockResolvedValue({});
+  db.contentRelease.updateMany.mockResolvedValue({ count: 1 });
+  // The halt runs in a transaction; the stand-in runs its callback on itself, as on a transaction client.
+  db.$transaction.mockImplementation((work: (tx: typeof db) => unknown) => work(db));
   db.case.create.mockResolvedValue({});
   db.auditLog.create.mockResolvedValue({});
 });
@@ -133,7 +137,7 @@ describe("the ring-health canary gate judges false positives by analyst verdict 
     const body = await (await runCron()).json();
 
     expect(body.halted).toEqual([]);
-    expect(db.contentRelease.update).not.toHaveBeenCalled();
+    expect(db.contentRelease.updateMany).not.toHaveBeenCalled();
   });
 
   it("halts a canary whose analyst-marked false positives spike, whatever their severity", async () => {
