@@ -35,14 +35,11 @@ export function searchErrorProblem(error: unknown): SearchProblem {
 }
 
 /**
- * What a thrown error tells the analyst on a saved hunt's matches: a validation error means the stored
- * query was saved under rules that have since changed, which only editing the hunt repairs.
+ * A saved hunt whose stored query no longer parses: it was saved under rules that have since changed,
+ * which only editing the hunt repairs.
  */
-export function savedHuntSearchErrorProblem(error: unknown): SearchProblem {
-  if (error instanceof HuntValidationError) {
-    return { kind: "problem", message: `This hunt's stored query no longer parses (${error.message}). Edit the hunt to repair it.` };
-  }
-  return searchErrorProblem(error);
+export function storedQueryProblem(error: HuntValidationError): SearchProblem {
+  return { kind: "problem", message: `This hunt's stored query no longer parses (${error.message}). Edit the hunt to repair it.` };
 }
 
 export function huntMatchesFromOutcome(outcome: SearchOutcome | EventSearchOutcome): HuntMatches {

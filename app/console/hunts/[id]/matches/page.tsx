@@ -1,12 +1,13 @@
 import { prisma } from "@/lib/prisma";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { NoOrganization } from "@/components/NoOrganization";
+import { HuntValidationError } from "@/lib/hunt/hunt";
 import { isEventQuery, parseSavedHuntQuery } from "@/lib/hunt/input";
 import { searchEventsWithinLimit, type EventPage } from "@/lib/hunt/events-search";
 import { eventArchiveFromEnv } from "@/lib/lake/env";
 import { EventTable } from "@/components/EventTable";
 import { searchWithinLimit } from "@/lib/hunt/search";
-import { huntMatchesFromOutcome, isUnexpectedSearchError, savedHuntSearchErrorProblem, type HuntMatches } from "@/lib/hunt/search-outcome";
+import { huntMatchesFromOutcome, isUnexpectedSearchError, searchErrorProblem, storedQueryProblem, type HuntMatches } from "@/lib/hunt/search-outcome";
 import { describeQuery } from "@/lib/hunt/view";
 import type { SearchParams } from "@/lib/hunt/search-form";
 import { PagedSearchResults } from "@/components/hunts/PagedSearchResults";
@@ -49,16 +50,26 @@ function requestedCursor(searchParams: SearchParams): string | undefined {
 }
 
 /** Runs the stored query against the source it names: the event archive or the detection store. */
+/**
+ * The stored query is parsed apart from the search: only its failure means the hunt needs editing.
+ * A refused cursor (an old or hand-edited link) is a search error, said as the search says it.
+ */
 async function loadHuntMatches(tenantId: string, storedQuery: unknown, cursor: string | undefined): Promise<HuntMatches> {
+  let query;
   try {
-    const query = parseSavedHuntQuery(storedQuery);
+    query = parseSavedHuntQuery(storedQuery);
+  } catch (error) {
+    if (error instanceof HuntValidationError) return storedQueryProblem(error);
+    throw error;
+  }
+  try {
     const outcome = isEventQuery(query)
       ? await searchEventsWithinLimit(prisma, eventArchiveFromEnv(), tenantId, query)
       : await searchWithinLimit(prisma, tenantId, { source: "detections", query, cursor });
     return huntMatchesFromOutcome(outcome);
   } catch (error) {
     if (isUnexpectedSearchError(error)) console.error("Hunt matches page error:", error);
-    return savedHuntSearchErrorProblem(error);
+    return searchErrorProblem(error);
   }
 }
 

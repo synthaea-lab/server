@@ -5,7 +5,7 @@ import { MAX_CONCURRENT_SEARCHES_PER_TENANT, type SearchPage } from "@/lib/hunt/
 import {
   huntMatchesFromOutcome,
   isUnexpectedSearchError,
-  savedHuntSearchErrorProblem,
+  storedQueryProblem,
   searchErrorProblem,
   unavailableSearchProblem,
 } from "@/lib/hunt/search-outcome";
@@ -47,15 +47,20 @@ describe("isUnexpectedSearchError", () => {
   });
 });
 
-describe("savedHuntSearchErrorProblem", () => {
+describe("storedQueryProblem", () => {
   it("tells the analyst to edit a hunt whose stored query no longer validates", () => {
-    expect(savedHuntSearchErrorProblem(new HuntValidationError("query.version must be 1")).message).toBe(
+    expect(storedQueryProblem(new HuntValidationError("query.version must be 1")).message).toBe(
       "This hunt's stored query no longer parses (query.version must be 1). Edit the hunt to repair it."
     );
   });
+});
 
-  it("reads any other error as a search error", () => {
-    expect(savedHuntSearchErrorProblem(timeout).message).toBe("the search exceeded its time limit and was cancelled");
+describe("searchErrorProblem", () => {
+  // The matches page once said a hunt's stored query no longer parsed when only the link's cursor was bad.
+  it("says what was refused, never that the hunt needs editing", () => {
+    const problem = searchErrorProblem(new HuntValidationError("cursor is not valid"));
+    expect(problem.message).toContain("cursor is not valid");
+    expect(problem.message).not.toContain("Edit the hunt");
   });
 });
 
