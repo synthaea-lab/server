@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 import { cleanDatabase, createTestAgent, createTestTenant, prisma } from "../helpers/db";
 import { GET } from "@/app/api/cron/detect-lake-backlog/route";
 import { enqueueLakeBatch } from "@/lib/lake/writer";
+import { db } from "@/lib/db";
 
 function cronRequest() {
   return new NextRequest("http://localhost/api/cron/detect-lake-backlog", {
@@ -39,7 +40,7 @@ describe("GET /api/cron/detect-lake-backlog", () => {
   async function queue(tenantId: string, ageMinutes: number, count = 1) {
     const agent = await createTestAgent(tenantId);
     for (let i = 0; i < count; i++) {
-      await enqueueLakeBatch(prisma, { tenantId, agentId: agent.id, events: [ev(i)], receivedAt: MINUTES_AGO(ageMinutes) });
+      await enqueueLakeBatch(db, { tenantId, agentId: agent.id, events: [ev(i)], receivedAt: MINUTES_AGO(ageMinutes) });
     }
   }
 

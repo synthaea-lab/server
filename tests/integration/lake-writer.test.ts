@@ -10,6 +10,7 @@ import { FsLakeStore } from "@/lib/lake/store";
 import { drainLakeQueue, enqueueLakeBatch } from "@/lib/lake/writer";
 import { POST as ingest } from "@/app/api/v1/ingest/events/route";
 import { GET as writeLake } from "@/app/api/cron/write-lake/route";
+import { db } from "@/lib/db";
 
 const SECRET = "test-proxy-secret";
 const AT = new Date(Date.UTC(2026, 9, 29, 10, 0, 0));
@@ -88,9 +89,9 @@ describe("telemetry lake writer against Postgres", () => {
   it("keeps each tenant's events in its own prefix", async () => {
     const [t1, t2] = [await createTestTenant(), await createTestTenant()];
     const [a1, a2] = [await createTestAgent(t1.id), await createTestAgent(t2.id)];
-    await enqueueLakeBatch(prisma, { tenantId: t1.id, agentId: a1.id, events: [exec({ image_path: "/only/t1" })], receivedAt: AT });
-    await enqueueLakeBatch(prisma, { tenantId: t2.id, agentId: a2.id, events: [exec({ image_path: "/only/t2" })], receivedAt: AT });
-    await drainLakeQueue(prisma, new FsLakeStore(dir), { now: AT });
+    await enqueueLakeBatch(db, { tenantId: t1.id, agentId: a1.id, events: [exec({ image_path: "/only/t1" })], receivedAt: AT });
+    await enqueueLakeBatch(db, { tenantId: t2.id, agentId: a2.id, events: [exec({ image_path: "/only/t2" })], receivedAt: AT });
+    await drainLakeQueue(db, new FsLakeStore(dir), { now: AT });
     for (const file of await filesUnder(dir)) {
       const owner = file.startsWith(`tenant=${t1.id}/`) ? "/only/t1" : "/only/t2";
       expect((await rowsOf(file)).map((r) => r.image_path)).toEqual([owner]);
@@ -101,8 +102,8 @@ describe("telemetry lake writer against Postgres", () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
     await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 0 } });
-    await enqueueLakeBatch(prisma, { tenantId: tenant.id, agentId: agent.id, events: [exec()], receivedAt: AT });
-    expect(await drainLakeQueue(prisma, new FsLakeStore(dir), { now: AT })).toMatchObject({ events: 0, files: 0, droppedNoRetention: 1, remaining: 0 });
+    await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [exec()], receivedAt: AT });
+    expect(await drainLakeQueue(db, new FsLakeStore(dir), { now: AT })).toMatchObject({ events: 0, files: 0, droppedNoRetention: 1, remaining: 0 });
     expect(await filesUnder(dir)).toEqual([]);
     expect(await prisma.lakeBatch.count()).toBe(0);
   });
@@ -110,10 +111,10 @@ describe("telemetry lake writer against Postgres", () => {
   it("leaves the queue intact when the store fails, and a later drain writes it", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
-    await enqueueLakeBatch(prisma, { tenantId: tenant.id, agentId: agent.id, events: [exec()], receivedAt: AT });
-    await expect(drainLakeQueue(prisma, { put: async () => { throw new Error("disk full"); } }, { now: AT })).rejects.toThrow("disk full");
+    await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [exec()], receivedAt: AT });
+    await expect(drainLakeQueue(db, { put: async () => { throw new Error("disk full"); } }, { now: AT })).rejects.toThrow("disk full");
     expect(await prisma.lakeBatch.count()).toBe(1);
-    expect(await drainLakeQueue(prisma, new FsLakeStore(dir), { now: AT })).toMatchObject({ batches: 1, files: 1, remaining: 0 });
+    expect(await drainLakeQueue(db, new FsLakeStore(dir), { now: AT })).toMatchObject({ batches: 1, files: 1, remaining: 0 });
   });
 
   it("writes each event once when a drain fails after some files are written and a new batch arrives before the retry (#1093)", async () => {
@@ -121,7 +122,7 @@ describe("telemetry lake writer against Postgres", () => {
     const agent = await createTestAgent(tenant.id);
     const at = (i: number) => new Date(AT.getTime() + i * 1000);
     const queue = (i: number, type: string) =>
-      enqueueLakeBatch(prisma, { tenantId: tenant.id, agentId: agent.id, events: [exec({ type, image_path: `/e/${i}` })], receivedAt: at(i) });
+      enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [exec({ type, image_path: `/e/${i}` })], receivedAt: at(i) });
     await queue(1, "exec");
     await queue(2, "connect");
 
@@ -129,13 +130,13 @@ describe("telemetry lake writer against Postgres", () => {
     const real = new FsLakeStore(dir);
     let puts = 0;
     const crashing = { put: async (key: string, body: Uint8Array) => (puts++ === 1 ? Promise.reject(new Error("crash")) : real.put(key, body)) };
-    await expect(drainLakeQueue(prisma, crashing, { now: AT })).rejects.toThrow("crash");
+    await expect(drainLakeQueue(db, crashing, { now: AT })).rejects.toThrow("crash");
     expect(await prisma.lakeBatch.count()).toBe(2);
     expect(await filesUnder(dir)).toHaveLength(1);
 
     // A batch of the same type and day arrives before the retry, so the retry groups differently.
     await queue(3, "exec");
-    await drainLakeQueue(prisma, real, { now: AT });
+    await drainLakeQueue(db, real, { now: AT });
 
     const seen: string[] = [];
     for (const file of await filesUnder(dir)) seen.push(...(await rowsOf(file)).map((r) => r.image_path as string));
@@ -147,9 +148,9 @@ describe("telemetry lake writer against Postgres", () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
     for (let i = 0; i < 3; i++) {
-      await enqueueLakeBatch(prisma, { tenantId: tenant.id, agentId: agent.id, events: [exec({ image_path: `/b/${i}` })], receivedAt: new Date(AT.getTime() + i * 1000) });
+      await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [exec({ image_path: `/b/${i}` })], receivedAt: new Date(AT.getTime() + i * 1000) });
     }
-    expect(await drainLakeQueue(prisma, new FsLakeStore(dir), { maxBatches: 2, now: AT })).toMatchObject({ batches: 2, events: 2, remaining: 1 });
+    expect(await drainLakeQueue(db, new FsLakeStore(dir), { maxBatches: 2, now: AT })).toMatchObject({ batches: 2, events: 2, remaining: 1 });
     const left = await prisma.lakeBatch.findMany();
     expect(left).toHaveLength(1);
     expect((left[0].events as { image_path: string }[])[0].image_path).toBe("/b/2");
@@ -159,10 +160,10 @@ describe("telemetry lake writer against Postgres", () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
     for (let i = 0; i < 6; i++) {
-      await enqueueLakeBatch(prisma, { tenantId: tenant.id, agentId: agent.id, events: [exec({ image_path: `/p/${i}` })], receivedAt: new Date(AT.getTime() + i * 1000) });
+      await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [exec({ image_path: `/p/${i}` })], receivedAt: new Date(AT.getTime() + i * 1000) });
     }
     const store = new FsLakeStore(dir);
-    const [a, b] = await Promise.all([drainLakeQueue(prisma, store, { maxBatches: 3, now: AT }), drainLakeQueue(prisma, store, { maxBatches: 3, now: AT })]);
+    const [a, b] = await Promise.all([drainLakeQueue(db, store, { maxBatches: 3, now: AT }), drainLakeQueue(db, store, { maxBatches: 3, now: AT })]);
     expect(a.batches + b.batches).toBe(6);
     const seen: string[] = [];
     for (const file of await filesUnder(dir)) seen.push(...(await rowsOf(file)).map((r) => r.image_path as string));
@@ -173,7 +174,7 @@ describe("telemetry lake writer against Postgres", () => {
   it("deletes a tenant's queue with the tenant", async () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
-    await enqueueLakeBatch(prisma, { tenantId: tenant.id, agentId: agent.id, events: [exec()], receivedAt: AT });
+    await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [exec()], receivedAt: AT });
     await prisma.tenant.delete({ where: { id: tenant.id } }).catch(async () => {
       await prisma.agent.deleteMany({ where: { tenantId: tenant.id } });
       await prisma.tenant.delete({ where: { id: tenant.id } });

@@ -8,6 +8,7 @@ import { FsLakeStore } from "@/lib/lake/store";
 import { drainLakeQueue, enqueueLakeBatch } from "@/lib/lake/writer";
 import { manifestHash, pruneLake } from "@/lib/lake/retention";
 import { GET as pruneRoute } from "@/app/api/cron/prune-lake/route";
+import { db } from "@/lib/db";
 
 const DAY = 86_400_000;
 const NOW = new Date(Date.UTC(2026, 9, 29, 12, 0, 0));
@@ -47,8 +48,8 @@ afterAll(async () => {
  */
 async function write(tenantId: string, agentId: string, daysAgo: number, count = 2) {
   const at = new Date(NOW.getTime() - daysAgo * DAY);
-  await enqueueLakeBatch(prisma, { tenantId, agentId, events: Array.from({ length: count }, (_, i) => event(at, { image_path: `/p/${daysAgo}/${i}` })), receivedAt: at });
-  await drainLakeQueue(prisma, store, { now: at });
+  await enqueueLakeBatch(db, { tenantId, agentId, events: Array.from({ length: count }, (_, i) => event(at, { image_path: `/p/${daysAgo}/${i}` })), receivedAt: at });
+  await drainLakeQueue(db, store, { now: at });
 }
 
 describe("lake retention against Postgres", () => {
@@ -63,7 +64,7 @@ describe("lake retention against Postgres", () => {
 
     const before = await store.list(`tenant=${tenant.id}/`);
     expect(before).toHaveLength(4);
-    const result = await pruneLake(prisma, store, NOW);
+    const result = await pruneLake(db, store, NOW);
     expect(result).toMatchObject({ partitionsDeleted: 2, filesDeleted: 2, notEmpty: 0, orphanTenantPrefixes: 0 });
 
     const left = (await store.list(`tenant=${tenant.id}/`)).map((f) => f.key.split("/")[1]);
@@ -83,8 +84,8 @@ describe("lake retention against Postgres", () => {
     const agent = await createTestAgent(tenant.id);
     await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 1 } });
     await write(tenant.id, agent.id, 10);
-    expect((await pruneLake(prisma, store, NOW)).partitionsDeleted).toBe(1);
-    expect((await pruneLake(prisma, store, NOW)).partitionsDeleted).toBe(0);
+    expect((await pruneLake(db, store, NOW)).partitionsDeleted).toBe(1);
+    expect((await pruneLake(db, store, NOW)).partitionsDeleted).toBe(0);
     expect(await prisma.lakeDeletion.count()).toBe(1);
   });
 
@@ -92,9 +93,9 @@ describe("lake retention against Postgres", () => {
     const tenant = await createTestTenant();
     const agent = await createTestAgent(tenant.id);
     await write(tenant.id, agent.id, 60);
-    expect((await pruneLake(prisma, store, NOW)).partitionsDeleted).toBe(0); // 90 days by default
+    expect((await pruneLake(db, store, NOW)).partitionsDeleted).toBe(0); // 90 days by default
     await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 30 } });
-    expect((await pruneLake(prisma, store, NOW)).partitionsDeleted).toBe(1);
+    expect((await pruneLake(db, store, NOW)).partitionsDeleted).toBe(1);
     await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 365 } });
     expect(await store.list(`tenant=${tenant.id}/`)).toEqual([]);
   });
@@ -105,7 +106,7 @@ describe("lake retention against Postgres", () => {
     await prisma.tenant.update({ where: { id: t1.id }, data: { lakeRetentionDays: 7 } });
     await write(t1.id, a1.id, 20);
     await write(t2.id, a2.id, 20);
-    await pruneLake(prisma, store, NOW);
+    await pruneLake(db, store, NOW);
     expect(await store.list(`tenant=${t1.id}/`)).toEqual([]);
     expect(await store.list(`tenant=${t2.id}/`)).toHaveLength(1);
   });
@@ -115,14 +116,14 @@ describe("lake retention against Postgres", () => {
     const agent = await createTestAgent(tenant.id);
     await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 1 } });
     await write(tenant.id, agent.id, 10);
-    await pruneLake(prisma, store, NOW);
+    await pruneLake(db, store, NOW);
     await prisma.agent.deleteMany({ where: { tenantId: tenant.id } });
     await prisma.tenant.delete({ where: { id: tenant.id } });
     expect(await prisma.lakeDeletion.count({ where: { tenantId: tenant.id } })).toBe(1);
 
     // A file for a tenant that is gone is reported, not deleted.
     await store.put(`tenant=${tenant.id}/date=2020-01-01/type=exec/orphan.parquet`, new Uint8Array(1));
-    expect(await pruneLake(prisma, store, NOW)).toMatchObject({ orphanTenantPrefixes: 1, partitionsDeleted: 0 });
+    expect(await pruneLake(db, store, NOW)).toMatchObject({ orphanTenantPrefixes: 1, partitionsDeleted: 0 });
     expect(await store.list(`tenant=${tenant.id}/`)).toHaveLength(1);
   });
 
@@ -140,7 +141,7 @@ describe("lake retention against Postgres", () => {
     const { chmod } = await import("node:fs/promises");
     await chmod(lockedDir, 0o555);
     try {
-      const result = await pruneLake(prisma, store, NOW);
+      const result = await pruneLake(db, store, NOW);
       expect(result).toMatchObject({ partitionsDeleted: 1, notEmpty: 1, failedPartitions: 1 });
       expect(result.errors[0]).toMatch(/not fully deleted/);
       expect(await store.list(`tenant=${t2.id}/`)).toEqual([]);
@@ -160,8 +161,8 @@ describe("lake retention against Postgres", () => {
     await prisma.tenant.update({ where: { id: tenant.id }, data: { lakeRetentionDays: 1 } });
     // The route uses the real clock: write a partition far enough in the past for any date today.
     const old = new Date(Date.UTC(2020, 0, 1, 12));
-    await enqueueLakeBatch(prisma, { tenantId: tenant.id, agentId: agent.id, events: [event(old)], receivedAt: old });
-    await drainLakeQueue(prisma, store, { now: old });
+    await enqueueLakeBatch(db, { tenantId: tenant.id, agentId: agent.id, events: [event(old)], receivedAt: old });
+    await drainLakeQueue(db, store, { now: old });
     process.env.LAKE_DIR = dir;
     const res = await pruneRoute(new NextRequest("http://localhost/api/cron/prune-lake", { headers: { Authorization: "Bearer test_cron_secret" } }));
     expect(res.status).toBe(200);

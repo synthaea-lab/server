@@ -1,4 +1,6 @@
-import type { PrismaClient } from "@prisma/client";
+import { count, eq, min, sum } from "drizzle-orm";
+import type { Executor } from "@/lib/db";
+import { lakeBatches } from "@/lib/db/schema";
 
 /**
  * The telemetry archive's write queue for one tenant (issue #4): batches the ingest
@@ -25,26 +27,21 @@ function toBacklog({ batches, events, oldest }: Aggregate, now: Date): LakeBackl
   };
 }
 
-export async function loadLakeBacklog(prisma: PrismaClient, tenantId: string, now: Date): Promise<LakeBacklog> {
-  const agg = await prisma.lakeBatch.aggregate({
-    where: { tenantId },
-    _count: { _all: true },
-    _sum: { eventCount: true },
-    _min: { receivedAt: true },
-  });
-  return toBacklog({ batches: agg._count._all, events: agg._sum.eventCount, oldest: agg._min.receivedAt }, now);
+/** What a queue adds up to: the columns of an {@link Aggregate}. */
+function queueAggregates() {
+  return { batches: count(), events: sum(lakeBatches.eventCount).mapWith(Number), oldest: min(lakeBatches.receivedAt) };
+}
+
+export async function loadLakeBacklog(db: Executor, tenantId: string, now: Date): Promise<LakeBacklog> {
+  const [aggregate] = await db.select(queueAggregates()).from(lakeBatches).where(eq(lakeBatches.tenantId, tenantId));
+  return toBacklog(aggregate ?? { batches: 0, events: null, oldest: null }, now);
 }
 
 /** The queue of every tenant that has something queued, in one scan of `lake_batches` (no `tenantId` index to lean on). */
-export async function loadLakeBacklogs(prisma: PrismaClient, now: Date): Promise<Array<{ tenantId: string } & LakeBacklog>> {
-  const rows = await prisma.lakeBatch.groupBy({
-    by: ["tenantId"],
-    _count: { _all: true },
-    _sum: { eventCount: true },
-    _min: { receivedAt: true },
-  });
-  return rows.map((row) => ({
-    tenantId: row.tenantId,
-    ...toBacklog({ batches: row._count._all, events: row._sum.eventCount, oldest: row._min.receivedAt }, now),
-  }));
+export async function loadLakeBacklogs(db: Executor, now: Date): Promise<Array<{ tenantId: string } & LakeBacklog>> {
+  const rows = await db
+    .select({ tenantId: lakeBatches.tenantId, ...queueAggregates() })
+    .from(lakeBatches)
+    .groupBy(lakeBatches.tenantId);
+  return rows.map(({ tenantId, ...aggregate }) => ({ tenantId, ...toBacklog(aggregate, now) }));
 }

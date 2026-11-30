@@ -7,6 +7,7 @@ import { FsLakeStore } from "@/lib/lake/store";
 import { drainLakeQueue, enqueueLakeBatch } from "@/lib/lake/writer";
 import { queryLake } from "@/lib/lake/query";
 import { pruneLake } from "@/lib/lake/retention";
+import { db } from "@/lib/db";
 
 const DAY = 86_400_000;
 const NOW = new Date(Date.UTC(2026, 9, 30, 12, 0, 0));
@@ -33,8 +34,8 @@ afterAll(async () => {
 async function upload(tenantId: string, agentId: string, daysAgo: number, events: object[]) {
   const at = new Date(NOW.getTime() - daysAgo * DAY);
   const stamped = events.map((e, i) => ({ meta: { comm: "bash", timestamp_ns: at.getTime() * 1_000_000 + i * 1_000_000 }, ...e }));
-  await enqueueLakeBatch(prisma, { tenantId, agentId, events: stamped, receivedAt: at });
-  await drainLakeQueue(prisma, store, { now: at });
+  await enqueueLakeBatch(db, { tenantId, agentId, events: stamped, receivedAt: at });
+  await drainLakeQueue(db, store, { now: at });
 }
 const day = (daysAgo: number) => new Date(NOW.getTime() - daysAgo * DAY).toISOString().slice(0, 10);
 
@@ -71,7 +72,7 @@ describe("uploads land partitioned and are queryable", () => {
     await upload(tenant.id, agent.id, 1, [{ type: "exec", image_path: "/b" }]);
     expect((await queryLake(store, { tenantId: tenant.id, from: day(6), to: day(0) })).rows).toHaveLength(2);
     // Seeded through the writer one day at a time (retention is judged at drain time, #1047), so the old day exists to be deleted.
-    await pruneLake(prisma, store, NOW);
+    await pruneLake(db, store, NOW);
     expect((await queryLake(store, { tenantId: tenant.id, from: day(6), to: day(0) })).rows.map((r) => r.imagePath)).toEqual(["/b"]);
   });
 });

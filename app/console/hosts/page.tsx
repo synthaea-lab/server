@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { loadFleet, type FleetAgent } from "@/lib/fleet/fleet";
 import { loadIngestHealth, type AgentIngestHealth } from "@/lib/ingest/stats";
@@ -59,7 +60,7 @@ async function loadViewData(view: FleetView, tenantId: string, now: Date): Promi
       view,
       ingest: await loadIngestHealth(prisma, tenantId, now),
       // Only when the archive is on: otherwise nothing is queued and the panel would say nothing true.
-      lakeBacklog: lakeEnabled() ? await loadLakeBacklog(prisma, tenantId, now) : null,
+      lakeBacklog: lakeEnabled() ? await loadLakeBacklog(db, tenantId, now) : null,
     };
   }
   return { view: "hosts", counts: await loadHostCounts(prisma, tenantId, now) };

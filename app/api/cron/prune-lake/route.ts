@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { lakeStoreFromEnv } from "@/lib/lake/env";
 import { pruneLake } from "@/lib/lake/retention";
 import { LakeNotDeletableError } from "@/lib/lake/store";
@@ -28,7 +28,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "The telemetry lake is off (LAKE_DIR is not set)" }, { status: 503 });
     }
 
-    const result = await pruneLake(prisma, store, new Date());
+    const result = await pruneLake(db, store, new Date());
     return NextResponse.json(result, { status: result.notEmpty > 0 || result.failedPartitions > 0 ? 500 : 200 });
   } catch (error) {
     if (error instanceof LakeNotDeletableError) {

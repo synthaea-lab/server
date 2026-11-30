@@ -44,7 +44,8 @@ substrate planned for [cloud-side detection](../cloud-detection/README.md).
   retried writes the same names again and would duplicate the rows). Between the write and the deletes
   a search that lists the partition sees those rows twice, and a search that lists a partition just
   before the deletes lists it again and reads the merged file instead of failing. The merge holds a
-  per-partition lock for at most 240 s and stops writing past that, and re-reads the tenant's retention
+  per-partition lock for at most 240 s and stops writing past that (the lock lasts until the merge
+  returns: no transaction time limit can release it under a running write), and re-reads the tenant's retention
   under the lock. The job reads with the writer's credentials. Run it after `write-lake`, daily or less often.
 - **Reading.** `queryLake` (`lib/lake/query.ts`) reads one tenant's events over a range of days
   (at most 366) with optional type and exact-match filters, listing one day at a time so history

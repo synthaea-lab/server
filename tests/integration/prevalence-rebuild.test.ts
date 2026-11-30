@@ -9,6 +9,7 @@ import { FsLakeStore } from "@/lib/lake/store";
 import { dayOf, drainLakeQueue } from "@/lib/lake/writer";
 import { compareSightings, isIdentical, rebuildSightings, type AgentSighting } from "@/lib/prevalence/rebuild";
 import { POST } from "@/app/api/v1/ingest/events/route";
+import { db } from "@/lib/db";
 
 const SECRET = "test-proxy-secret";
 const DAY = 86_400_000;
@@ -68,7 +69,7 @@ async function seed() {
   await upload(a.enrollmentId, [{ type: "dns_query", meta: stamp(3), query: "Example.COM." }, exec(2)]);
   await upload(b.enrollmentId, [exec(4), { type: "exec", image_path: "/usr/bin/untimed", parent_comm: "bash" }, exec(-30, { image_path: "/usr/bin/future" })]);
   await upload(b.enrollmentId, [{ type: "file_open", meta: stamp(1), path: "/etc/passwd" }, { type: "exec", meta: stamp(1) }]);
-  await drainLakeQueue(prisma, store);
+  await drainLakeQueue(db, store);
   return { tenant, a, b };
 }
 
@@ -92,7 +93,7 @@ describe("prevalence rebuilt from the lake (real database, real ingest route)", 
     await prisma.tenant.update({ where: { id: other.id }, data: { lakeRetentionDays: 365 } });
     const o = await createTestAgent(other.id);
     await upload(o.enrollmentId, [exec(1, { image_path: "/tmp/other" })]);
-    await drainLakeQueue(prisma, store);
+    await drainLakeQueue(db, store);
 
     const rebuilt = await rebuildSightings(store, { tenantId: tenant.id, ...range() });
     expect(rebuilt.sightings.map((s) => s.key)).not.toContain("/tmp/other");

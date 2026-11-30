@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { lakeEnabled } from "@/lib/lake/store";
 import { loadLakeBacklogs } from "@/lib/lake/backlog";
 import {
-  LAKE_BACKLOG_CASE_TITLE,
   hasActiveLakeBacklogCase,
   lakeBacklogBreach,
   lakeBacklogCaseDescription,
   lakeBacklogLimitsFromEnv,
+  openLakeBacklogCase,
 } from "@/lib/lake/backlog-case";
 
 /**
@@ -33,7 +33,7 @@ export async function GET(req: NextRequest) {
     const limits = lakeBacklogLimitsFromEnv();
     const now = new Date();
     // Only tenants with something queued can be over a limit.
-    const queued = await loadLakeBacklogs(prisma, now);
+    const queued = await loadLakeBacklogs(db, now);
 
     let casesCreated = 0;
     const breached: string[] = [];
@@ -43,16 +43,8 @@ export async function GET(req: NextRequest) {
       breached.push(tenantId);
       // Check then create is not atomic: two overlapping runs could open two cases. At a 5-minute
       // schedule that is rare and costs one duplicate case, so no lock is taken.
-      if (await hasActiveLakeBacklogCase(prisma, tenantId)) continue;
-      await prisma.case.create({
-        data: {
-          tenantId,
-          title: LAKE_BACKLOG_CASE_TITLE,
-          description: lakeBacklogCaseDescription(backlog, breach, limits),
-          severity: "high",
-          status: "open",
-        },
-      });
+      if (await hasActiveLakeBacklogCase(db, tenantId)) continue;
+      await openLakeBacklogCase(db, tenantId, lakeBacklogCaseDescription(backlog, breach, limits));
       casesCreated++;
     }
 
