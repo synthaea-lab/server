@@ -110,8 +110,11 @@ describe("fleet cases in the console and the API (#62)", () => {
 
     it("lists the newest case first within a severity", async () => {
       const tenant = await createTestTenant();
-      const [older] = await db.insert(fleetCases).values({ tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-600), lastAt: at(-590) }).returning();
-      const [newer] = await db.insert(fleetCases).values({ tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-10), lastAt: at(-1) }).returning();
+      // createdAt is set explicitly: the queue orders by it (desc), and two default now() inserts
+      // can land in the same millisecond (precision 3) and tie, which flipped this test on a fast
+      // runner. Pre-existing; not the SV refactor, which does not touch the queue ordering.
+      const [older] = await db.insert(fleetCases).values({ tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-600), lastAt: at(-590), createdAt: at(-600) }).returning();
+      const [newer] = await db.insert(fleetCases).values({ tenantId: tenant.id, severity: "low", agentCount: 2, firstAt: at(-10), lastAt: at(-1), createdAt: at(-10) }).returning();
       activeOrganizationId = tenant.id;
       const html = await render("cases/page");
       expect(html.indexOf(newer.id)).toBeGreaterThan(-1);
