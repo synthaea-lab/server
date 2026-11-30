@@ -368,43 +368,51 @@ function sourceIdentity(source: z.infer<typeof SourceSchema>): Record<string, st
 
 /** Validate both wire formats and project the structured one into current storage. */
 export function parseDetectionPayload(body: unknown): StoredDetectionPayload {
-  if (deeperThan(body, MAX_BODY_DEPTH)) {
-    throw new z.ZodError([{
-      code: z.ZodIssueCode.custom,
-      path: [],
-      message: `body nested deeper than ${MAX_BODY_DEPTH}`,
-    }]);
-  }
-  if (typeof body === "object" && body !== null && "source" in body) {
-    const detection = StructuredDetectionSchema.parse(body);
-    const { source, attributions, techniques } = detection;
-    const { events, cut } = detection.events;
-    const shortenedFrom = agentShortenedFrom(detection.title);
-    if (shortenedFrom !== undefined) cut.agentShortenedFromBytes = shortenedFrom;
-    const eventsCut = cutSummary(cut);
-    return {
-      timestamp: new Date(detection.timestamp_ns / 1_000_000),
-      technique: techniques[0] ?? source.engine.toUpperCase(),
-      severity: detection.severity,
-      event: events[0] ?? {},
-      meta: {
-        title: detection.title,
-        source,
-        // The evidence graph reads these allowlisted fields directly from meta.
-        ...sourceIdentity(source),
-        score: detection.score ?? null,
-        attributions,
-        techniques,
-        // Preserve further triggering events until Detection has a dedicated
-        // relation for them. The first event stays in the existing event column.
-        additional_events: events.slice(1),
-        // Present only when something was cut, here or by the agent before upload, so an
-        // analyst knows the evidence is partial.
-        ...(eventsCut ? { events_cut: eventsCut } : {}),
-      },
-    };
-  }
+  refuseDeepBody(body);
+  if (typeof body === "object" && body !== null && "source" in body) return parseStructuredDetection(body);
+  return parseLegacyDetection(body);
+}
 
+function refuseDeepBody(body: unknown): void {
+  if (!deeperThan(body, MAX_BODY_DEPTH)) return;
+  throw new z.ZodError([{
+    code: z.ZodIssueCode.custom,
+    path: [],
+    message: `body nested deeper than ${MAX_BODY_DEPTH}`,
+  }]);
+}
+
+function parseStructuredDetection(body: object): StoredDetectionPayload {
+  const detection = StructuredDetectionSchema.parse(body);
+  const { source, attributions, techniques } = detection;
+  const { events, cut } = detection.events;
+  const shortenedFrom = agentShortenedFrom(detection.title);
+  if (shortenedFrom !== undefined) cut.agentShortenedFromBytes = shortenedFrom;
+  const eventsCut = cutSummary(cut);
+  return {
+    timestamp: new Date(detection.timestamp_ns / 1_000_000),
+    technique: techniques[0] ?? source.engine.toUpperCase(),
+    severity: detection.severity,
+    event: events[0] ?? {},
+    meta: {
+      title: detection.title,
+      source,
+      // The evidence graph reads these allowlisted fields directly from meta.
+      ...sourceIdentity(source),
+      score: detection.score ?? null,
+      attributions,
+      techniques,
+      // Preserve further triggering events until Detection has a dedicated
+      // relation for them. The first event stays in the existing event column.
+      additional_events: events.slice(1),
+      // Present only when something was cut, here or by the agent before upload, so an
+      // analyst knows the evidence is partial.
+      ...(eventsCut ? { events_cut: eventsCut } : {}),
+    },
+  };
+}
+
+function parseLegacyDetection(body: unknown): StoredDetectionPayload {
   const detection = LegacyDetectionSchema.parse(body);
   const { event, cut } = detection.event;
   const { meta, cut: metaCut } = detection.meta;
