@@ -1,14 +1,13 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { NextRequest } from "next/server";
 import { eq } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { cases, detections } from "@/lib/db/schema";
 import { cleanDatabase, createTestAgent, createTestDetection, createTestTenant } from "../helpers/db";
-import { createTenantHeaders } from "../helpers/http";
+import { sessionRequest } from "../helpers/requests";
 import { GET } from "@/app/api/console/pulse/route";
 
 const pulse = async (tenantId: string) => {
-  const res = await GET(new NextRequest("http://localhost/api/console/pulse", { headers: createTenantHeaders(tenantId) }));
+  const res = await GET(sessionRequest("/api/console/pulse", tenantId));
   return ((await res.json()) as { pulse: string }).pulse;
 };
 

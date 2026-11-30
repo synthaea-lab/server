@@ -1,23 +1,18 @@
 import { describe, it, expect, beforeEach, afterAll, afterEach } from "vitest";
-import { NextRequest } from "next/server";
 import { generateKeyPairSync, sign as ed25519Sign, createHash } from "crypto";
 import { mkdirSync, writeFileSync, rmSync } from "fs";
 import { join } from "path";
 import { db } from "@/lib/db";
 import { contentReleases } from "@/lib/db/schema";
 import { cleanDatabase, createTestTenant, createTestAgent } from "../helpers/db";
-import { createMtlsHeaders } from "../helpers/http";
+import { agentRequest } from "../helpers/requests";
 import { canonicalJSON, type ContentManifest } from "@/lib/content/manifest";
 import { GET } from "@/app/api/content/manifest/[ring]/route";
 
 const { privateKey } = generateKeyPairSync("ed25519");
 const SECRET = "test-proxy-secret";
 
-function request(enrollmentId: string) {
-  return new NextRequest("http://localhost/api/content/manifest/canary_0", {
-    headers: { ...createMtlsHeaders(enrollmentId), "X-Proxy-Secret": SECRET },
-  });
-}
+const request = (enrollmentId: string) => agentRequest("/api/content/manifest/canary_0", enrollmentId);
 
 /** Signs with a throwaway Ed25519 key — this test never calls
  * `verifySignature`, only the manifest route's own integrity/shape checks

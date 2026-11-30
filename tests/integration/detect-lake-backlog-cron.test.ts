@@ -1,17 +1,13 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { NextRequest } from "next/server";
 import { eq } from "drizzle-orm";
 import { cleanDatabase, createTestAgent, createTestTenant } from "../helpers/db";
+import { cronRequest } from "../helpers/requests";
 import { GET } from "@/app/api/cron/detect-lake-backlog/route";
 import { enqueueLakeBatch } from "@/lib/lake/writer";
 import { db } from "@/lib/db";
 import { cases as casesTable } from "@/lib/db/schema";
 
-function cronRequest() {
-  return new NextRequest("http://localhost/api/cron/detect-lake-backlog", {
-    headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` },
-  });
-}
+const lakeBacklogCron = () => cronRequest("/api/cron/detect-lake-backlog");
 
 const ev = (n: number) => ({ type: "exec", meta: { timestamp_ns: (Date.now() + n) * 1_000_000 }, image_path: `/bin/${n}` });
 const MINUTES_AGO = (m: number) => new Date(Date.now() - m * 60_000);
@@ -47,7 +43,7 @@ describe("GET /api/cron/detect-lake-backlog", () => {
 
   it("answers 503 while the lake is off", async () => {
     delete process.env.LAKE_DIR;
-    expect((await GET(cronRequest())).status).toBe(503);
+    expect((await GET(lakeBacklogCron())).status).toBe(503);
   });
 
   it("opens one case for a tenant whose oldest batch is too old, however many times it runs", async () => {
@@ -56,7 +52,7 @@ describe("GET /api/cron/detect-lake-backlog", () => {
 
     const created: number[] = [];
     for (let run = 0; run < 3; run++) {
-      const res = await GET(cronRequest());
+      const res = await GET(lakeBacklogCron());
       expect(res.status).toBe(200);
       created.push((await res.json()).casesCreated);
     }
@@ -75,7 +71,7 @@ describe("GET /api/cron/detect-lake-backlog", () => {
     await queue(long.id, 1, 3);
     await queue(healthy.id, 1, 2);
 
-    const body = await (await GET(cronRequest())).json();
+    const body = await (await GET(lakeBacklogCron())).json();
 
     expect(body).toMatchObject({ tenantsQueued: 2, breached: 1, casesCreated: 1 });
     expect(await db.$count(casesTable, eq(casesTable.tenantId, long.id))).toBe(1);
@@ -85,25 +81,25 @@ describe("GET /api/cron/detect-lake-backlog", () => {
   it("opens a new case once the previous one is resolved and the queue is still stuck", async () => {
     const stuck = await createTestTenant();
     await queue(stuck.id, 30);
-    await GET(cronRequest());
+    await GET(lakeBacklogCron());
     await db.update(casesTable).set({ status: "resolved" }).where(eq(casesTable.tenantId, stuck.id));
 
-    expect((await (await GET(cronRequest())).json()).casesCreated).toBe(1);
+    expect((await (await GET(lakeBacklogCron())).json()).casesCreated).toBe(1);
     expect(await db.$count(casesTable, eq(casesTable.tenantId, stuck.id))).toBe(2);
   });
 
   it("opens no second case while the first is being investigated", async () => {
     const stuck = await createTestTenant();
     await queue(stuck.id, 30);
-    await GET(cronRequest());
+    await GET(lakeBacklogCron());
     await db.update(casesTable).set({ status: "investigating" }).where(eq(casesTable.tenantId, stuck.id));
 
-    expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
+    expect((await (await GET(lakeBacklogCron())).json()).casesCreated).toBe(0);
     expect(await db.$count(casesTable, eq(casesTable.tenantId, stuck.id))).toBe(1);
   });
 
   it("opens nothing for an empty queue", async () => {
     await createTestTenant();
-    expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
+    expect((await (await GET(lakeBacklogCron())).json()).casesCreated).toBe(0);
   });
 });

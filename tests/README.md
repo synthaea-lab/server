@@ -4,11 +4,21 @@ The server's test suites, run with [Vitest](https://vitest.dev).
 
 | Directory | What it holds | Needs |
 | --- | --- | --- |
-| `unit/` | Pure logic, payload parsing, file formats and the console's client bundle rules | Nothing |
+| `unit/` | Pure logic, payload parsing, file formats, route logic with its dependencies mocked, and the console's client bundle rules | Nothing |
 | `integration/` | Route handlers called directly against a real database: ingest, cases, hunts, rings, notifications, the telemetry archive, tenant isolation | PostgreSQL |
 | `fixtures/` | Golden files and sample inputs the unit tests compare against | |
-| `helpers/` | Database fixtures (`db.ts`), agent request builders (`http.ts`), sibling repository lookup (`siblings.ts`) | |
+| `helpers/` | Database fixtures (`db.ts`), header builders (`http.ts`), request builders (`requests.ts`), sibling repository lookup (`siblings.ts`) | |
 | `setup.ts` | Loads `.env.test` and the test defaults | |
+
+## Which suite, and what to name it
+
+- **Unit** when a test needs no database: a pure function, or a route handler with its store
+  functions and `db` mocked (as `tests/unit/prevalence.test.ts` does). It runs anywhere.
+- **Integration** when a test calls a route handler against a real database, through
+  `tests/helpers/db.ts`. Name a route's integration test after the route it drives,
+  `<route>-route.test.ts` (for example `ioc-stage-route.test.ts`); a cron route's is
+  `<job>-cron.test.ts`. Older files predate this convention and are not renamed in bulk; a new
+  route test follows it.
 
 ## Run
 
@@ -50,9 +60,11 @@ with a notice; with `SYNTHAEA_REQUIRE_SIBLINGS=1`, it fails instead.
 
 ## Write a test
 
-- Integration tests import the route handler and call it with a `NextRequest`; `helpers/db.ts`
-  creates tenants and agents, and `helpers/http.ts` builds the headers the proxy would pass for an
-  agent.
+- Integration tests import the route handler and call it with a `NextRequest`. `helpers/db.ts`
+  creates tenants and agents; `helpers/requests.ts` builds the request each caller makes —
+  `agentRequest` (mTLS headers plus the proxy secret), `sessionRequest` (the middleware's tenant
+  and user headers) and `cronRequest` (the `CRON_SECRET` bearer) — over `helpers/http.ts`'s raw
+  header builders.
 - Clear the database in `beforeEach` with `cleanDatabase()`.
 - Cover the other tenant: a route that returns data has a case showing that another tenant's rows
   stay out of reach.

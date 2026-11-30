@@ -1,16 +1,12 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
-import { NextRequest } from "next/server";
 import { eq } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { agents, cases } from "@/lib/db/schema";
 import { cleanDatabase, createTestTenant, createTestAgent } from "../helpers/db";
+import { cronRequest } from "../helpers/requests";
 import { GET } from "@/app/api/cron/detect-silent-agents/route";
 
-function cronRequest() {
-  return new NextRequest("http://localhost/api/cron/detect-silent-agents", {
-    headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` },
-  });
-}
+const silentAgentsCron = () => cronRequest("/api/cron/detect-silent-agents");
 
 const HOUR_AGO = () => new Date(Date.now() - 60 * 60 * 1000);
 
@@ -31,7 +27,7 @@ describe("GET /api/cron/detect-silent-agents", () => {
 
     const created: number[] = [];
     for (let run = 0; run < 3; run++) {
-      const res = await GET(cronRequest());
+      const res = await GET(silentAgentsCron());
       expect(res.status).toBe(200);
       created.push((await res.json()).casesCreated);
     }
@@ -49,7 +45,7 @@ describe("GET /api/cron/detect-silent-agents", () => {
     await createTestAgent(tenant.id, "enroll-silent", { lastSeen: new Date(Date.now() - 6 * 60 * 1000) });
     await createTestAgent(tenant.id, "enroll-active", { lastSeen: new Date(Date.now() - 1 * 60 * 1000) });
 
-    const res = await GET(cronRequest());
+    const res = await GET(silentAgentsCron());
 
     expect(await res.json()).toMatchObject({ silentAgents: 1, casesCreated: 1 });
     expect(await db.$count(cases, eq(cases.tenantId, tenant.id))).toBe(1);
@@ -59,9 +55,9 @@ describe("GET /api/cron/detect-silent-agents", () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "enroll-named", { hostname: "web-01", lastSeen: HOUR_AGO() });
 
-    await GET(cronRequest());
+    await GET(silentAgentsCron());
     await db.update(cases).set({ status: "resolved" }).where(eq(cases.tenantId, tenant.id));
-    const res = await GET(cronRequest());
+    const res = await GET(silentAgentsCron());
 
     expect((await res.json()).casesCreated).toBe(1);
     expect(await db.$count(cases, eq(cases.tenantId, tenant.id))).toBe(2);
@@ -71,10 +67,10 @@ describe("GET /api/cron/detect-silent-agents", () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "enroll-named", { hostname: "web-01", lastSeen: HOUR_AGO() });
 
-    await GET(cronRequest());
+    await GET(silentAgentsCron());
     await db.update(cases).set({ status: "investigating" }).where(eq(cases.tenantId, tenant.id));
     for (let run = 0; run < 2; run++) {
-      expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
+      expect((await (await GET(silentAgentsCron())).json()).casesCreated).toBe(0);
     }
     expect(await db.$count(cases, eq(cases.tenantId, tenant.id))).toBe(1);
   });
@@ -83,10 +79,10 @@ describe("GET /api/cron/detect-silent-agents", () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "enroll-named", { hostname: "web-01", lastSeen: HOUR_AGO() });
 
-    await GET(cronRequest());
+    await GET(silentAgentsCron());
     await db.update(cases).set({ status: "false_positive" }).where(eq(cases.tenantId, tenant.id));
 
-    expect((await (await GET(cronRequest())).json()).casesCreated).toBe(1);
+    expect((await (await GET(silentAgentsCron())).json()).casesCreated).toBe(1);
   });
 
   it("keeps each tenant's cases apart", async () => {
@@ -95,8 +91,8 @@ describe("GET /api/cron/detect-silent-agents", () => {
     await createTestAgent(a.id, "enroll-a", { hostname: "web-01", lastSeen: HOUR_AGO() });
     await createTestAgent(b.id, "enroll-b", { hostname: "web-01", lastSeen: HOUR_AGO() });
 
-    expect((await (await GET(cronRequest())).json()).casesCreated).toBe(2);
-    expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
+    expect((await (await GET(silentAgentsCron())).json()).casesCreated).toBe(2);
+    expect((await (await GET(silentAgentsCron())).json()).casesCreated).toBe(0);
     expect(await db.$count(cases, eq(cases.tenantId, a.id))).toBe(1);
     expect(await db.$count(cases, eq(cases.tenantId, b.id))).toBe(1);
   });
@@ -108,16 +104,16 @@ describe("GET /api/cron/detect-silent-agents", () => {
       .insert(cases)
       .values({ tenantId: tenant.id, title: `Lateral movement from ${agent.id}`, severity: "low", status: "open" });
 
-    expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
+    expect((await (await GET(silentAgentsCron())).json()).casesCreated).toBe(0);
   });
 
   it("counts the open case of enr-10 as the case of enr-1 (current behavior: substring match)", async () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "enr-10", { hostname: "web-10", lastSeen: HOUR_AGO() });
     const enr1 = await createTestAgent(tenant.id, "enr-1", { hostname: "web-01", lastSeen: new Date() });
-    expect((await (await GET(cronRequest())).json()).casesCreated).toBe(1); // enr-10's
+    expect((await (await GET(silentAgentsCron())).json()).casesCreated).toBe(1); // enr-10's
 
     await db.update(agents).set({ lastSeen: HOUR_AGO() }).where(eq(agents.id, enr1.id));
-    expect((await (await GET(cronRequest())).json()).casesCreated).toBe(0);
+    expect((await (await GET(silentAgentsCron())).json()).casesCreated).toBe(0);
   });
 });

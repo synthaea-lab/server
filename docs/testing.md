@@ -114,12 +114,16 @@ E2E_EMAIL=admin@example.test E2E_PASSWORD=... npm run test:e2e
 
 ## Writing a test
 
-- Put logic in a pure function in `lib/` and unit-test it there; keep the route thin.
+- Put logic in a pure function in `lib/` and unit-test it there; keep the route thin. A test that
+  needs no database is a unit test, even for a route handler whose store functions and `db` are
+  mocked; a test that drives a route against a real database is an integration test, named
+  `<route>-route.test.ts` (a cron route's, `<job>-cron.test.ts`).
 - An integration test imports the route's handler and calls it with a `NextRequest`.
   [`tests/helpers/db.ts`](../tests/helpers/db.ts) creates tenants, agents, members, detections
-  and cases; [`tests/helpers/http.ts`](../tests/helpers/http.ts) builds the certificate headers
-  the proxy would set and the `x-tenant-id`/`x-user-id` headers the middleware would set. Set
-  `NGINX_PROXY_SECRET` in the test and send it as `X-Proxy-Secret` for agent routes.
+  and cases; [`tests/helpers/requests.ts`](../tests/helpers/requests.ts) builds the request each
+  caller makes — `agentRequest`, `sessionRequest` and `cronRequest` — over the header builders in
+  [`tests/helpers/http.ts`](../tests/helpers/http.ts). For an agent route, set `NGINX_PROXY_SECRET`
+  in the test; `agentRequest` reads it and sends it as `X-Proxy-Secret`.
 - Clear the database in `beforeEach` with `cleanDatabase()`.
 - Cover the other tenant: a route that returns or changes data has a case showing another tenant's
   rows stay out of reach, and [`tests/integration/tenancy.test.ts`](../tests/integration/tenancy.test.ts)
