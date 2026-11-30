@@ -1,6 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { cleanDatabase, prisma } from "../helpers/db";
+import { db } from "@/lib/db";
 import { defaultOrganizationId } from "@/lib/access/default-organization";
 
 async function user() {
@@ -31,11 +32,11 @@ describe("defaultOrganizationId (the organization a new session starts in)", () 
     await member(ada.id, second.id, new Date("2026-11-02T00:00:00Z"));
     await member(ada.id, first.id, new Date("2026-11-01T00:00:00Z"));
 
-    expect(await defaultOrganizationId(prisma, ada.id)).toBe(first.id);
+    expect(await defaultOrganizationId(db, ada.id)).toBe(first.id);
   });
 
   it("is null for a user who belongs to no organization", async () => {
     const ada = await user();
-    expect(await defaultOrganizationId(prisma, ada.id)).toBeNull();
+    expect(await defaultOrganizationId(db, ada.id)).toBeNull();
   });
 });
