@@ -1,11 +1,20 @@
-import { and, desc, eq, gte, lt } from "drizzle-orm";
+import { and, desc, eq, gte, lt, type SQL } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import { db } from "@/lib/db";
 import { agents } from "@/lib/db/schema";
 import { requireTenantMember } from "@/lib/access/admin-auth";
-import { parseLimit } from "@/lib/http/query";
+import { parseLimit, parseQuery } from "@/lib/http/query";
 import { RINGS, isRing } from "@/lib/content/rings";
 import { SILENCE_THRESHOLD_MS } from "@/lib/fleet/health";
+
+/** The heartbeat states this route filters on: a recent beacon, or none for `SILENCE_THRESHOLD_MS`. */
+const HEARTBEAT_FILTERS = ["healthy", "silent"] as const;
+type HeartbeatFilter = (typeof HEARTBEAT_FILTERS)[number];
+
+const AgentListQuerySchema = z.object({
+  status: z.enum(HEARTBEAT_FILTERS).optional(),
+});
 
 /**
  * GET /api/rings/{ring}/agents
@@ -36,6 +45,9 @@ export async function GET(
     }
 
     const { searchParams } = new URL(req.url);
+    const parsed = parseQuery(searchParams, AgentListQuerySchema);
+    if ("response" in parsed) return parsed.response;
+
     const listed = await db
       .select({
         id: agents.id,
@@ -47,7 +59,7 @@ export async function GET(
         createdAt: agents.createdAt,
       })
       .from(agents)
-      .where(and(eq(agents.tenantId, tenantId), eq(agents.ring, ring), heartbeatFilter(searchParams.get("status"))))
+      .where(and(eq(agents.tenantId, tenantId), eq(agents.ring, ring), heartbeatFilter(parsed.query.status)))
       .orderBy(desc(agents.lastSeen))
       .limit(parseLimit(searchParams, { fallback: 100, max: 1000 }));
 
@@ -66,10 +78,10 @@ export async function GET(
 }
 
 /**
- * The `status` filter: `healthy` heartbeat within `SILENCE_THRESHOLD_MS`, `silent` did not; any
- * other value filters nothing.
+ * The `status` filter: `healthy` heartbeat within `SILENCE_THRESHOLD_MS`, `silent` did not; no
+ * filter when `status` is absent (an unknown value is already refused by the query schema).
  */
-function heartbeatFilter(status: string | null) {
+function heartbeatFilter(status: HeartbeatFilter | undefined): SQL | undefined {
   const threshold = new Date(Date.now() - SILENCE_THRESHOLD_MS);
   if (status === "healthy") return gte(agents.lastSeen, threshold);
   if (status === "silent") return lt(agents.lastSeen, threshold);

@@ -1,4 +1,4 @@
-/** Matches the silent-agent cron: no heartbeat for this long means silent. */
+/** No heartbeat for this long means silent: read by the dashboard, the ring views and the silent-agent cron. */
 export const SILENCE_THRESHOLD_MS = 5 * 60 * 1000;
 
 /** How long after a loss counter last rose a host still counts as degraded for it (#83). */

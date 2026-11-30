@@ -14,6 +14,7 @@ import { createHash } from "crypto";
 import { readFile } from "fs/promises";
 import { storagePath } from "@/lib/content/storage-paths";
 import { z } from "zod";
+import { isFileNotFound } from "@/lib/errors";
 import { loadManifestBytes } from "@/lib/content/manifest";
 
 /** Windows device names, reserved regardless of extension (same list as the
@@ -154,7 +155,7 @@ export async function loadReleaseArtifact(
   try {
     bytes = await readFile(releaseArtifactFile(version, entryPath));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+    if (isFileNotFound(error)) {
       return { ok: false, status: 404, error: "Artifact not found" };
     }
     console.error("Release artifact read error:", error);

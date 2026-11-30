@@ -1,11 +1,11 @@
 import { describe, it, expect, beforeEach, afterAll, afterEach, vi } from "vitest";
-import { NextRequest } from "next/server";
 import {
   cleanDatabase,
   createTestTenant,
   createTestAgent,
   createTestDetection,
 } from "../helpers/db";
+import { cronRequest } from "../helpers/requests";
 import { GROUPING_BATCH_SIZE } from "@/lib/cases/grouping";
 import { GET } from "@/app/api/cron/group-detections/route";
 // The mocks below spy on `db`, the client the route runs on (review, Jihair54: spying on the
@@ -14,11 +14,7 @@ import { db } from "@/lib/db";
 import { and, asc, eq, isNotNull, isNull } from "drizzle-orm";
 import * as schema from "@/lib/db/schema";
 
-function cronRequest() {
-  return new NextRequest("http://localhost/api/cron/group-detections", {
-    headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` },
-  });
-}
+const groupDetectionsCron = () => cronRequest("/api/cron/group-detections");
 
 const casesOf = (tenantId: string) => db.select().from(schema.cases).where(eq(schema.cases.tenantId, tenantId));
 
@@ -77,7 +73,7 @@ describe("GET /api/cron/group-detections", () => {
       timestamp: new Date(t0.getTime() + 5 * 60 * 1000),
     });
 
-    const res = await GET(cronRequest());
+    const res = await GET(groupDetectionsCron());
     const body = await res.json();
 
     expect(body.casesCreated).toBe(1);
@@ -96,7 +92,7 @@ describe("GET /api/cron/group-detections", () => {
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: t0 });
     await createTestDetection(tenant.id, agent.id, { technique: "T1105", timestamp: t0 });
 
-    const res = await GET(cronRequest());
+    const res = await GET(groupDetectionsCron());
     const body = await res.json();
 
     expect(body.casesCreated).toBe(2);
@@ -123,9 +119,9 @@ describe("GET /api/cron/group-detections", () => {
           : createTestDetection(tenant.id, agent.id, { technique: "T1204.002", timestamp });
 
       await create(first, t0);
-      await GET(cronRequest());
+      await GET(groupDetectionsCron());
       await create(second, new Date(t0.getTime() + 60_000));
-      const body = await (await GET(cronRequest())).json();
+      const body = await (await GET(groupDetectionsCron())).json();
 
       expect(body.casesCreated).toBe(0);
       const cases = await casesOf(tenant.id);
@@ -143,7 +139,7 @@ describe("GET /api/cron/group-detections", () => {
     await createTestDetection(tenant.id, agentA.id, { technique: "T1059.001", timestamp: t0 });
     await createTestDetection(tenant.id, agentB.id, { technique: "T1059.001", timestamp: t0 });
 
-    const res = await GET(cronRequest());
+    const res = await GET(groupDetectionsCron());
     const body = await res.json();
 
     expect(body.casesCreated).toBe(2);
@@ -164,7 +160,7 @@ describe("GET /api/cron/group-detections", () => {
       timestamp: new Date(t0.getTime() + 60_000),
     });
 
-    await GET(cronRequest());
+    await GET(groupDetectionsCron());
 
     const cases = await casesOf(tenant.id);
     expect(cases[0].severity).toBe("critical");
@@ -175,7 +171,7 @@ describe("GET /api/cron/group-detections", () => {
     const agent = await createTestAgent(tenant.id);
     const t0 = new Date();
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", severity: "medium", timestamp: t0 });
-    await GET(cronRequest());
+    await GET(groupDetectionsCron());
 
     await createTestDetection(tenant.id, agent.id, {
       technique: "T1059.003",
@@ -187,7 +183,7 @@ describe("GET /api/cron/group-detections", () => {
       severity: "high",
       timestamp: new Date(t0.getTime() + 120_000),
     });
-    const body = await (await GET(cronRequest())).json();
+    const body = await (await GET(groupDetectionsCron())).json();
 
     expect(body.casesCreated).toBe(0);
     expect(body.detectionsGrouped).toBe(2);
@@ -202,7 +198,7 @@ describe("GET /api/cron/group-detections", () => {
     const agent = await createTestAgent(tenant.id);
     const t0 = new Date();
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", severity: "medium", timestamp: t0 });
-    await GET(cronRequest());
+    await GET(groupDetectionsCron());
     await setCaseStatus(tenant.id, "investigating");
 
     await createTestDetection(tenant.id, agent.id, {
@@ -210,7 +206,7 @@ describe("GET /api/cron/group-detections", () => {
       severity: "high",
       timestamp: new Date(t0.getTime() + 60_000),
     });
-    const body = await (await GET(cronRequest())).json();
+    const body = await (await GET(groupDetectionsCron())).json();
 
     expect(body.casesCreated).toBe(0);
     const cases = await casesWithDetections(tenant.id);
@@ -233,14 +229,14 @@ describe("GET /api/cron/group-detections", () => {
       meta: { techniques: ["T1566.001", "T1204.002"] },
       timestamp: t0,
     });
-    await GET(cronRequest());
+    await GET(groupDetectionsCron());
     await setCaseStatus(tenant.id, "investigating");
 
     await createTestDetection(tenant.id, agent.id, {
       technique: "T1204.002",
       timestamp: new Date(t0.getTime() + 60_000),
     });
-    const body = await (await GET(cronRequest())).json();
+    const body = await (await GET(groupDetectionsCron())).json();
 
     expect(body.casesCreated).toBe(0);
     const cases = await casesWithDetections(tenant.id);
@@ -255,14 +251,14 @@ describe("GET /api/cron/group-detections", () => {
       const agent = await createTestAgent(tenant.id);
       const t0 = new Date();
       await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: t0 });
-      await GET(cronRequest());
+      await GET(groupDetectionsCron());
       await setCaseStatus(tenant.id, closed);
 
       await createTestDetection(tenant.id, agent.id, {
         technique: "T1059.003",
         timestamp: new Date(t0.getTime() + 60_000),
       });
-      const body = await (await GET(cronRequest())).json();
+      const body = await (await GET(groupDetectionsCron())).json();
 
       expect(body.casesCreated).toBe(1);
     });
@@ -277,7 +273,7 @@ describe("GET /api/cron/group-detections", () => {
       meta: { techniques: ["T1566.001", "T1204.002"] },
     });
 
-    await GET(cronRequest());
+    await GET(groupDetectionsCron());
 
     const cases = await casesOf(tenant.id);
     expect(cases).toHaveLength(1);
@@ -301,7 +297,7 @@ describe("GET /api/cron/group-detections", () => {
       });
     }
 
-    const res = await GET(cronRequest());
+    const res = await GET(groupDetectionsCron());
     const body = await res.json();
 
     // t0, t0+20m join case 1 (both within 30m of t0). t0+40m is 40m from
@@ -326,7 +322,7 @@ describe("GET /api/cron/group-detections", () => {
       timestamp: new Date(t0.getTime() + 5 * 60 * 1000),
     });
 
-    const [res1, res2] = await Promise.all([GET(cronRequest()), GET(cronRequest())]);
+    const [res1, res2] = await Promise.all([GET(groupDetectionsCron()), GET(groupDetectionsCron())]);
     const [body1, body2] = await Promise.all([res1.json(), res2.json()]);
 
     const cases = await casesOf(tenant.id);
@@ -344,8 +340,8 @@ describe("GET /api/cron/group-detections", () => {
     const agent = await createTestAgent(tenant.id);
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001" });
 
-    await GET(cronRequest());
-    const secondRun = await GET(cronRequest());
+    await GET(groupDetectionsCron());
+    const secondRun = await GET(groupDetectionsCron());
     const body = await secondRun.json();
 
     expect(body.detectionsGrouped).toBe(0);
@@ -364,14 +360,14 @@ describe("GET /api/cron/group-detections", () => {
     const t0 = new Date();
     await insertDetections(tenant.id, agent.id, total, t0);
 
-    const first = await (await GET(cronRequest())).json();
+    const first = await (await GET(groupDetectionsCron())).json();
     expect(first.detectionsGrouped).toBe(GROUPING_BATCH_SIZE);
     expect(first.moreWorkLikely).toBe(true);
 
     const stillUngrouped = await ungroupedCount(tenant.id);
     expect(stillUngrouped).toBe(50);
 
-    const second = await (await GET(cronRequest())).json();
+    const second = await (await GET(groupDetectionsCron())).json();
     expect(second.detectionsGrouped).toBe(50);
     expect(second.moreWorkLikely).toBe(false);
 
@@ -406,7 +402,7 @@ describe("GET /api/cron/group-detections", () => {
       await insertDetections(tenant.id, agent.id, total, t0);
     }
 
-    const first = await (await GET(cronRequest())).json();
+    const first = await (await GET(groupDetectionsCron())).json();
     expect(first.detectionsGrouped).toBe(GROUPING_BATCH_SIZE * 2);
     expect(first.moreWorkLikely).toBe(true);
 
@@ -415,7 +411,7 @@ describe("GET /api/cron/group-detections", () => {
     expect(ungroupedA).toBe(50);
     expect(ungroupedB).toBe(50);
 
-    const second = await (await GET(cronRequest())).json();
+    const second = await (await GET(groupDetectionsCron())).json();
     expect(second.detectionsGrouped).toBe(100);
     expect(second.moreWorkLikely).toBe(false);
   });
@@ -438,7 +434,7 @@ describe("GET /api/cron/group-detections", () => {
     // Only the first transaction fails; every later one goes through untouched.
     vi.spyOn(db, "transaction").mockRejectedValueOnce(new Error("simulated transaction failure (e.g. a real timeout)"));
 
-    const res = await GET(cronRequest());
+    const res = await GET(groupDetectionsCron());
     const body = await res.json();
 
     // One of two tenants failed: a partial failure, not a total outage —
@@ -467,7 +463,7 @@ describe("GET /api/cron/group-detections", () => {
 
     vi.spyOn(db, "transaction").mockRejectedValue(new Error("simulated total outage (e.g. the lock-cast bug)"));
 
-    const res = await GET(cronRequest());
+    const res = await GET(groupDetectionsCron());
     const body = await res.json();
 
     expect(res.status).toBe(502);
@@ -483,7 +479,7 @@ describe("GET /api/cron/group-detections", () => {
     const saved = process.env.CRON_SECRET;
     delete process.env.CRON_SECRET;
     try {
-      const res = await GET(cronRequest());
+      const res = await GET(groupDetectionsCron());
       expect(res.status).toBe(500);
     } finally {
       process.env.CRON_SECRET = saved;

@@ -2,15 +2,16 @@ import { and, count, countDistinct, desc, eq, gte, inArray, lt, max, min, or, sq
 import type { Executor } from "@/lib/db";
 import { prevalenceSightings } from "@/lib/db/schema";
 import { excluded } from "@/lib/db/upsert";
+import { PREVALENCE_KINDS, isPrevalenceKind, type PrevalenceKind } from "@/lib/domain";
 
 /**
  * Fleet prevalence (issue #76, Layer 5): how many hosts of a tenant have
  * shown a hash, image path, parent->child transition or domain, and since
  * when. Counters are per tenant and per agent; cross-tenant statistics are
- * deliberately not derivable from this table.
+ * deliberately not derivable from this table. The kinds are a domain union
+ * ([`lib/domain.ts`](../domain.ts)), re-exported here where prevalence reads them.
  */
-export const PREVALENCE_KINDS = ["sha256", "image_path", "transition", "domain"] as const;
-export type PrevalenceKind = (typeof PREVALENCE_KINDS)[number];
+export { PREVALENCE_KINDS, isPrevalenceKind, type PrevalenceKind } from "@/lib/domain";
 
 export type Observation = { kind: PrevalenceKind; key: string };
 
@@ -303,8 +304,9 @@ export async function getPrevalenceBatch(
     .where(and(eq(prevalenceSightings.tenantId, tenantId), or(...keys.map(isKey))))
     .groupBy(prevalenceSightings.kind, prevalenceSightings.key);
   for (const { kind, key, ...aggregates } of rows) {
+    if (!isPrevalenceKind(kind)) continue;
     const prevalence = toPrevalence(aggregates);
-    if (prevalence) found.set(prevalenceKey(kind as PrevalenceKind, key), prevalence);
+    if (prevalence) found.set(prevalenceKey(kind, key), prevalence);
   }
   return found;
 }

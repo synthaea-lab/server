@@ -9,8 +9,7 @@ import {
   silentCaseDescription,
   silentCaseTitle,
 } from "@/lib/cases/silent-agent-case";
-
-const SILENCE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+import { SILENCE_THRESHOLD_MS } from "@/lib/fleet/health";
 
 export async function GET(req: NextRequest) {
   try {

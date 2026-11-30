@@ -1,15 +1,13 @@
 /**
- * The detection severity scale, the one place its order is written down. Pure and
- * dependency-free: client components import it (through `lib/hunt`).
+ * The detection severity scale: how a severity ranks and compares. The scale itself
+ * (`SEVERITIES`, least severe first) is a domain union in [`lib/domain.ts`](../domain.ts), re-exported
+ * here so the rank helpers and their one home travel together. Pure and dependency-free: client
+ * components import it (through `lib/hunt`).
  */
 
-/** Every severity, least severe first. */
-export const SEVERITIES = ["low", "medium", "high", "critical"] as const;
-export type Severity = (typeof SEVERITIES)[number];
+import { SEVERITIES } from "@/lib/domain";
 
-export function isSeverity(value: string): value is Severity {
-  return SEVERITIES.some((severity) => severity === value);
-}
+export { SEVERITIES, isSeverity, type Severity } from "@/lib/domain";
 
 /** Position on the scale; an unknown severity ranks below every known one (-1). */
 export function severityRank(severity: string): number {

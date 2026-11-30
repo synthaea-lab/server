@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
+import { callApi } from "@/lib/client/api-call";
 import { statusActions, type CaseStatusAction } from "@/lib/cases/status-actions";
 import { Button } from "@/components/ui/Button";
 
@@ -19,23 +19,19 @@ export function CaseStatusActions({ kind, id, status }: { kind: "case" | "fleet_
     setPending(action.status);
     setProblem(null);
     try {
-      const res = await fetch(`/api/${kind === "case" ? "cases" : "fleet-cases"}/${id}`, {
+      const outcome = await callApi<{ error?: string }>(`/api/${kind === "case" ? "cases" : "fleet-cases"}/${id}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: action.status }),
+        body: { status: action.status },
       });
-      if (isSignInRedirect(res)) {
-        setProblem(SESSION_ENDED_MESSAGE);
+      if (outcome.kind === "no-answer") {
+        setProblem(outcome.message);
         return;
       }
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        setProblem(body.error ?? `Request failed with status ${res.status}`);
+      if (!outcome.ok) {
+        setProblem(outcome.body.error ?? `Request failed with status ${outcome.status}`);
         return;
       }
       router.refresh();
-    } catch {
-      setProblem("The request did not reach the server");
     } finally {
       setPending(null);
     }

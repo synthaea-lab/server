@@ -3,6 +3,7 @@ import { QueryBuilder } from "drizzle-orm/pg-core";
 import type { Db, Executor, Tx } from "@/lib/db";
 import { limitTransactionTime, takeTransactionLock } from "@/lib/db/locks";
 import { huntRuns, hunts } from "@/lib/db/schema";
+import type { RunTrigger } from "@/lib/domain";
 import {
   describeRunError,
   HUNT_RUNS_KEPT,
@@ -27,7 +28,7 @@ import { notifyHuntNewMatches } from "@/lib/notify/hunt-matches";
  * browser bundle (#926). `tests/unit/client-bundle-imports.test.ts` fails when one does.
  */
 
-export type RunTrigger = "manual" | "schedule";
+export type { RunTrigger } from "@/lib/domain";
 
 /**
  * `ExecuteOptions` (test seams of a detection hunt) and, for a hunt over the event archive, what can

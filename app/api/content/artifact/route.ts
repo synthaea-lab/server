@@ -3,6 +3,7 @@ import { authenticateAgent, type AuthenticatedAgent } from "@/lib/access/agent-a
 import { loadActiveManifest } from "@/lib/content/active-manifest";
 import { artifactFile } from "@/lib/content/storage-paths";
 import { artifactContentType, artifactResponse, hashMismatchResponse } from "@/lib/http/artifact-response";
+import { isFileNotFound } from "@/lib/errors";
 import fs from "fs/promises";
 import crypto from "crypto";
 
@@ -95,7 +96,7 @@ async function readIfPresent(file: string): Promise<Buffer | undefined> {
   try {
     return await fs.readFile(file);
   } catch (error) {
-    if ((error as { code?: string }).code === "ENOENT") return undefined;
+    if (isFileNotFound(error)) return undefined;
     throw error;
   }
 }

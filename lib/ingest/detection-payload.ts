@@ -1,7 +1,5 @@
 import { z } from "zod";
-import { SEVERITIES } from "@/lib/cases/severity";
-
-const SeveritySchema = z.enum(SEVERITIES);
+import { SeveritySchema } from "@/lib/domain";
 
 // The agent-supplied strings below are bounded two ways (#1060), by who controls them.
 // Rule, model and feed identifiers come from content the team ships, so an oversized one is a

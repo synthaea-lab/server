@@ -1,6 +1,10 @@
 import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
+import { z } from "zod";
 import type { Executor, Tx } from "@/lib/db";
 import { binaryReleases, contentReleases } from "@/lib/db/schema";
+import { ReleaseStatusSchema, RingSchema, type ReleaseStatus } from "@/lib/domain";
+
+export type { ReleaseStatus } from "@/lib/domain";
 
 /**
  * The release rows of a ring, binary (`binary_releases`) or content (`content_releases`). The two
@@ -10,8 +14,6 @@ export type ReleaseTable = typeof contentReleases | typeof binaryReleases;
 
 /** A row of either release table. */
 export type Release = typeof contentReleases.$inferSelect;
-
-export type ReleaseStatus = "active" | "halted" | "rolled_back";
 
 /** Which releases of a tenant's ring a lookup reads. */
 export type ReleaseSelection = {
@@ -47,7 +49,13 @@ export async function newestRelease(db: Executor, table: ReleaseTable, selection
   return release;
 }
 
-export type ReleaseListing = { ring: string | null; status: string | null; limit: number };
+/** The `ring` and `status` query parameters a release list route accepts; both optional. */
+export const ReleaseListQuerySchema = z.object({
+  ring: RingSchema.optional(),
+  status: ReleaseStatusSchema.optional(),
+});
+
+export type ReleaseListing = z.infer<typeof ReleaseListQuerySchema> & { limit: number };
 
 /** A tenant's releases, by ring and newest first within a ring, optionally of one ring or status. */
 export function listReleases(db: Executor, table: ReleaseTable, tenantId: string, listing: ReleaseListing): Promise<Release[]> {

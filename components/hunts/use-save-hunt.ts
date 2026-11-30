@@ -3,24 +3,20 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { huntFormToBody, saveResponseMessage, type HuntFormValues } from "@/lib/hunt/form";
-import { isSignInRedirect, SESSION_ENDED_MESSAGE } from "@/lib/access/session-redirect";
-
-const UNREACHABLE_MESSAGE = "The request did not reach the server";
+import { callApi } from "@/lib/client/api-call";
 
 /** What the server said to a save: the saved hunt's id (when it named one), or why it refused. */
 type SaveOutcome = { ok: true; savedId: string | undefined } | { ok: false; error: string };
 
-/** Sends the hunt to create (`huntId` absent) or change; throws when the request does not reach the server. */
+/** Sends the hunt to create (`huntId` absent) or change. */
 async function sendHunt(huntId: string | undefined, body: unknown): Promise<SaveOutcome> {
-  const response = await fetch(huntId ? `/api/hunts/${huntId}` : "/api/hunts", {
+  const outcome = await callApi<{ hunt?: { id?: string } }>(huntId ? `/api/hunts/${huntId}` : "/api/hunts", {
     method: huntId ? "PATCH" : "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body,
   });
-  if (isSignInRedirect(response)) return { ok: false, error: SESSION_ENDED_MESSAGE };
-  const answer: unknown = await response.json().catch(() => ({}));
-  if (!response.ok) return { ok: false, error: saveResponseMessage(response.status, answer) };
-  return { ok: true, savedId: (answer as { hunt?: { id?: string } }).hunt?.id ?? huntId };
+  if (outcome.kind === "no-answer") return { ok: false, error: outcome.message };
+  if (!outcome.ok) return { ok: false, error: saveResponseMessage(outcome.status, outcome.body) };
+  return { ok: true, savedId: outcome.body.hunt?.id ?? huntId };
 }
 
 /**
@@ -48,8 +44,6 @@ export function useSaveHunt(huntId: string | undefined) {
       }
       router.push(outcome.savedId ? `/console/hunts/${outcome.savedId}` : "/console/hunts");
       router.refresh();
-    } catch {
-      setError(UNREACHABLE_MESSAGE);
     } finally {
       setPending(false);
     }

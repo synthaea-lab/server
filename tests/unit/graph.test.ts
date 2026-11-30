@@ -4,6 +4,7 @@ import {
   extractGraphFacts,
   type GraphNode,
   hashPivot,
+  isPivotKind,
   mergeGraphs,
   nodeId,
   sortGraph,
@@ -245,5 +246,14 @@ describe("caseSubgraph and hashPivot are rebuildable", () => {
     // line exists to prove the exclusion actually compiles away, not to
     // exercise runtime behavior.
     hashPivot("transition", "a -> b", sightings);
+  });
+});
+
+describe("isPivotKind", () => {
+  it("accepts every single-entity kind and rejects transition", () => {
+    expect(isPivotKind("sha256")).toBe(true);
+    expect(isPivotKind("image_path")).toBe(true);
+    expect(isPivotKind("domain")).toBe(true);
+    expect(isPivotKind("transition")).toBe(false);
   });
 });

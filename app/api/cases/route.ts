@@ -1,10 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { and, desc, eq } from "drizzle-orm";
+import { z } from "zod";
 import { db } from "@/lib/db";
 import { cases as casesTable } from "@/lib/db/schema";
+import { CaseStatusSchema, SeveritySchema } from "@/lib/domain";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { route } from "@/lib/http/handler";
-import { parseLimit } from "@/lib/http/query";
+import { parseLimit, parseQuery } from "@/lib/http/query";
+
+const CaseListQuerySchema = z.object({
+  status: CaseStatusSchema.optional(),
+  severity: SeveritySchema.optional(),
+});
 
 export const GET = route("GET /api/cases", async (req: NextRequest) => {
   const authed = requireTenantMember(req);
@@ -12,8 +19,9 @@ export const GET = route("GET /api/cases", async (req: NextRequest) => {
   const { tenantId } = authed;
   const { searchParams } = new URL(req.url);
 
-  const status = searchParams.get("status");
-  const severity = searchParams.get("severity");
+  const parsed = parseQuery(searchParams, CaseListQuerySchema);
+  if ("response" in parsed) return parsed.response;
+  const { status, severity } = parsed.query;
 
   const cases = await db
     .select()
