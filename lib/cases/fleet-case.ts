@@ -167,6 +167,53 @@ export function candidateHashes(detections: FleetDetection[]): string[] {
 /** Joins `detections` into groups spanning at least two agents. The result does not depend on the
  * order of the input. With `prevalence`, a hash most of the fleet runs joins nothing. */
 export function joinDetections(detections: FleetDetection[], prevalence?: FleetPrevalence): FleetGroup[] {
+  const components = createUnionFind();
+  const joinedBy: EntityJoin[] = [];
+  for (const { key, detections: seen } of Array.from(collectSightings(detections).values())) {
+    if (!isJoinableEntity(key, seen, prevalence)) continue;
+    for (const cluster of windowClusters(seen)) {
+      if (distinctAgentCount(cluster) < 2) continue;
+      joinedBy.push({ key, members: cluster.map((d) => d.id) });
+      for (const d of cluster) components.union(cluster[0].id, d.id);
+    }
+  }
+
+  const joined = new Set<string>();
+  for (const { members } of joinedBy) members.forEach((id) => joined.add(id));
+  const joinedDetections = detections.filter((d) => joined.has(d.id));
+  threadEachAgentsDetections(joinedDetections, components);
+
+  const result: FleetGroup[] = [];
+  for (const [root, entities] of Array.from(entitiesByComponent(joinedBy, components).entries())) {
+    const members = joinedDetections.filter((d) => components.find(d.id) === root);
+    result.push(fleetGroup(members, entities));
+  }
+  return result.sort((a, b) => compare(a.agentIds.join(","), b.agentIds.join(",")));
+}
+
+/** One entity and the detections of one time-window cluster it joined. */
+type EntityJoin = { key: JoinKey; members: string[] };
+
+type UnionFind = { find: (x: string) => string; union: (a: string, b: string) => void };
+
+/** Union-find over detection ids; the smaller id is the root, so the result is order-independent. */
+function createUnionFind(): UnionFind {
+  const parent = new Map<string, string>();
+  const find = (x: string): string => {
+    let root = x;
+    for (let up = parent.get(root); up !== undefined && up !== root; up = parent.get(root)) root = up;
+    parent.set(x, root);
+    return root;
+  };
+  const union = (a: string, b: string): void => {
+    const [ra, rb] = [find(a), find(b)];
+    if (ra !== rb) parent.set(compare(ra, rb) < 0 ? rb : ra, compare(ra, rb) < 0 ? ra : rb);
+  };
+  return { find, union };
+}
+
+/** Every join key of every detection, with the detections that carry it. */
+function collectSightings(detections: FleetDetection[]): Map<string, { key: JoinKey; detections: FleetDetection[] }> {
   const sightings = new Map<string, { key: JoinKey; detections: FleetDetection[] }>();
   for (const d of detections) {
     for (const key of joinKeys(d.agentId, d.event, d.timestamp)) {
@@ -176,93 +223,81 @@ export function joinDetections(detections: FleetDetection[], prevalence?: FleetP
       sightings.set(id, entry);
     }
   }
+  return sightings;
+}
 
-  // Union-find over detection ids; `entities` per root collects what joined them.
-  const parent = new Map<string, string>();
-  const find = (x: string): string => {
-    let root = x;
-    while ((parent.get(root) ?? root) !== root) root = parent.get(root) as string;
-    parent.set(x, root);
-    return root;
-  };
-  const union = (a: string, b: string): void => {
-    const [ra, rb] = [find(a), find(b)];
-    if (ra !== rb) parent.set(compare(ra, rb) < 0 ? rb : ra, compare(ra, rb) < 0 ? ra : rb);
-  };
-  const joinedBy: { key: JoinKey; members: string[] }[] = [];
+/** An entity on too many agents, or a hash most of the fleet runs, is not evidence. */
+function isJoinableEntity(key: JoinKey, seen: FleetDetection[], prevalence?: FleetPrevalence): boolean {
+  if (distinctAgentCount(seen) > MAX_AGENTS_PER_ENTITY) return false;
+  return !(
+    prevalence &&
+    key.kind === "sha256" &&
+    isCommonHash(prevalence.hostsWithHash.get(key.key) ?? 0, prevalence.reportingHosts)
+  );
+}
 
-  for (const { key, detections: seen } of Array.from(sightings.values())) {
-    if (new Set(seen.map((d) => d.agentId)).size > MAX_AGENTS_PER_ENTITY) continue;
-    if (
-      prevalence &&
-      key.kind === "sha256" &&
-      isCommonHash(prevalence.hostsWithHash.get(key.key) ?? 0, prevalence.reportingHosts)
-    ) {
-      continue;
-    }
-    const ordered = [...seen].sort(
-      (a, b) => a.timestamp.getTime() - b.timestamp.getTime() || compare(a.id, b.id)
-    );
-    let cluster: FleetDetection[] = [];
-    const flush = (): void => {
-      if (new Set(cluster.map((d) => d.agentId)).size >= 2) {
-        joinedBy.push({ key, members: cluster.map((d) => d.id) });
-        for (const d of cluster) union(cluster[0].id, d.id);
-      }
+/** The sightings in time order, cut wherever two consecutive ones are more than the join window apart. */
+function windowClusters(seen: FleetDetection[]): FleetDetection[][] {
+  const clusters: FleetDetection[][] = [];
+  let cluster: FleetDetection[] = [];
+  for (const d of [...seen].sort(byTimeThenId)) {
+    const last = cluster[cluster.length - 1];
+    if (last && d.timestamp.getTime() - last.timestamp.getTime() > FLEET_JOIN_WINDOW_MS) {
+      clusters.push(cluster);
       cluster = [];
-    };
-    for (const d of ordered) {
-      const last = cluster[cluster.length - 1];
-      if (last && d.timestamp.getTime() - last.timestamp.getTime() > FLEET_JOIN_WINDOW_MS) flush();
-      cluster.push(d);
     }
-    flush();
+    cluster.push(d);
   }
+  clusters.push(cluster);
+  return clusters;
+}
 
-  // One host's detections that both joined something, and lie within the window of each other,
-  // are one thread: what joined the first and what joined the second make one group, as in an
-  // intrusion that moves from host A to B by a hash and from B to C by an identity.
-  const joined = new Set<string>();
-  for (const { members } of joinedBy) members.forEach((id) => joined.add(id));
+/**
+ * One host's detections that both joined something, and lie within the window of each other,
+ * are one thread: what joined the first and what joined the second make one group, as in an
+ * intrusion that moves from host A to B by a hash and from B to C by an identity.
+ */
+function threadEachAgentsDetections(joinedDetections: FleetDetection[], components: UnionFind): void {
   const perAgent = new Map<string, FleetDetection[]>();
-  detections
-    .filter((d) => joined.has(d.id))
-    .forEach((d) => perAgent.set(d.agentId, [...(perAgent.get(d.agentId) ?? []), d]));
+  joinedDetections.forEach((d) => perAgent.set(d.agentId, [...(perAgent.get(d.agentId) ?? []), d]));
   perAgent.forEach((own) => {
-    own.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime() || compare(a.id, b.id));
+    own.sort(byTimeThenId);
     for (let i = 1; i < own.length; i++) {
       if (own[i].timestamp.getTime() - own[i - 1].timestamp.getTime() <= FLEET_JOIN_WINDOW_MS) {
-        union(own[i - 1].id, own[i].id);
+        components.union(own[i - 1].id, own[i].id);
       }
     }
   });
+}
 
-  // Every union is done, so each root is final here.
-  const entitiesByRoot = new Map<string, Map<string, JoinKey>>();
+/** The entities that joined each component. Every union is done, so each root is final here. */
+function entitiesByComponent(joinedBy: EntityJoin[], components: UnionFind): Map<string, Map<string, JoinKey>> {
+  const byRoot = new Map<string, Map<string, JoinKey>>();
   for (const { key, members } of joinedBy) {
-    const root = find(members[0]);
-    const entities = entitiesByRoot.get(root) ?? new Map<string, JoinKey>();
+    const root = components.find(members[0]);
+    const entities = byRoot.get(root) ?? new Map<string, JoinKey>();
     entities.set(entityId(key), key);
-    entitiesByRoot.set(root, entities);
+    byRoot.set(root, entities);
   }
+  return byRoot;
+}
 
-  const result: FleetGroup[] = [];
-  for (const [root, entities] of Array.from(entitiesByRoot.entries())) {
-    const members = detections.filter((d) => joined.has(d.id) && find(d.id) === root);
-    const times = members.map((d) => d.timestamp.getTime());
-    result.push({
-      entities: Array.from(entities.values()).sort(
-        (a, b) => compare(a.kind, b.kind) || compare(a.key, b.key)
-      ),
-      agentIds: Array.from(new Set(members.map((d) => d.agentId))).sort(compare),
-      detectionIds: members.map((d) => d.id).sort(compare),
-      severity: members.reduce(
-        (top, d) => (outranks(d.severity, top) ? d.severity : top),
-        members[0].severity
-      ),
-      firstAt: new Date(Math.min(...times)),
-      lastAt: new Date(Math.max(...times)),
-    });
-  }
-  return result.sort((a, b) => compare(a.agentIds.join(","), b.agentIds.join(",")));
+function fleetGroup(members: FleetDetection[], entities: Map<string, JoinKey>): FleetGroup {
+  const times = members.map((d) => d.timestamp.getTime());
+  return {
+    entities: Array.from(entities.values()).sort((a, b) => compare(a.kind, b.kind) || compare(a.key, b.key)),
+    agentIds: Array.from(new Set(members.map((d) => d.agentId))).sort(compare),
+    detectionIds: members.map((d) => d.id).sort(compare),
+    severity: members.reduce((top, d) => (outranks(d.severity, top) ? d.severity : top), members[0].severity),
+    firstAt: new Date(Math.min(...times)),
+    lastAt: new Date(Math.max(...times)),
+  };
+}
+
+function distinctAgentCount(detections: FleetDetection[]): number {
+  return new Set(detections.map((d) => d.agentId)).size;
+}
+
+function byTimeThenId(a: FleetDetection, b: FleetDetection): number {
+  return a.timestamp.getTime() - b.timestamp.getTime() || compare(a.id, b.id);
 }

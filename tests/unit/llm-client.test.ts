@@ -115,4 +115,50 @@ describe("generateNarrative", () => {
 
     await expect(generateNarrative(graph)).rejects.toThrow(NarrativeGenerationError);
   });
+
+  it("reports the status of a non-2xx response", async () => {
+    vi.stubGlobal("fetch", mockFetchOnce(503, {}));
+
+    await expect(generateNarrative(graph)).rejects.toThrow("LLM endpoint returned 503 status");
+  });
+
+  it("reports a request that could not be made", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("connect ECONNREFUSED")));
+
+    await expect(generateNarrative(graph)).rejects.toThrow(
+      new NarrativeGenerationError("LLM request failed: connect ECONNREFUSED")
+    );
+  });
+
+  it("reports a response without message content", async () => {
+    vi.stubGlobal("fetch", mockFetchOnce(200, { choices: [] }));
+
+    await expect(generateNarrative(graph)).rejects.toThrow(
+      new NarrativeGenerationError("LLM response missing message content")
+    );
+  });
+
+  it("reports message content that is not JSON", async () => {
+    vi.stubGlobal("fetch", mockFetchOnce(200, { choices: [{ message: { content: "not json" } }] }));
+
+    await expect(generateNarrative(graph)).rejects.toThrow(
+      new NarrativeGenerationError("LLM response content is not valid JSON")
+    );
+  });
+
+  it("names the model, provider and prompt version it used, from the environment", async () => {
+    vi.stubEnv("LLM_MODEL", "m1");
+    vi.stubEnv("LLM_PROVIDER_LABEL", "p1");
+    vi.stubEnv("LLM_BASE_URL", "http://llm.test/v1");
+    try {
+      const result = await generateNarrative(graph);
+      const [url, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(url).toBe("http://llm.test/v1/chat/completions");
+      expect(JSON.parse(init.body).model).toBe("m1");
+      expect(result).toMatchObject({ model: "m1", provider: "p1" });
+      expect(typeof result.promptVersion).toBe("number");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

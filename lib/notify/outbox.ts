@@ -446,49 +446,76 @@ export async function rewrapChannels(
   let seen = 0;
   let cursor: string | undefined;
   while (changed < limit && seen < scan) {
-    const stale = await db.notificationChannel.findMany({
-      where: {
-        OR: [
-          { secretKeyId: { not: key.id } },
-          { urlKeyId: { not: key.id } },
-          { prevSecretKeyId: { not: null, notIn: [key.id] } },
-        ],
-      },
-      orderBy: { id: "asc" },
-      take: 50,
-      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-    });
+    const stale = await findStaleChannels(db, key.id, cursor);
     if (stale.length === 0) break;
     cursor = stale[stale.length - 1].id;
-    for (const c of stale) {
+    for (const channel of stale) {
       seen++;
-      const secret = openSecret({ keyId: c.secretKeyId, sealed: c.secretSealed }, c.id, env);
-      const url = openUrl({ keyId: c.urlKeyId, sealed: c.urlSealed }, c.id, env);
-      if (secret === null || url === null) continue; // an old key that is gone: nothing to re-wrap with
-      const s = sealSecret(secret, c.id, env);
-      const u = sealUrl(url, c.id, env);
-      if (!s || !u) continue;
-      let prev: { prevSecretKeyId: string; prevSecretSealed: string } | undefined;
-      if (c.prevSecretKeyId && c.prevSecretSealed) {
-        const p = openSecret({ keyId: c.prevSecretKeyId, sealed: c.prevSecretSealed }, c.id, env);
-        const ps = p === null ? null : sealSecret(p, c.id, env);
-        if (ps) prev = { prevSecretKeyId: ps.keyId, prevSecretSealed: ps.sealed };
-      }
-      if (afterRead) await afterRead(c.id);
-      const { count } = await db.notificationChannel.updateMany({
-        where: {
-          id: c.id,
-          secretSealed: c.secretSealed,
-          urlSealed: c.urlSealed,
-          prevSecretSealed: c.prevSecretSealed,
-        },
-        data: { secretKeyId: s.keyId, secretSealed: s.sealed, urlKeyId: u.keyId, urlSealed: u.sealed, ...(prev ?? {}) },
-      });
-      if (count === 1) changed++;
+      if (await rewrapChannel(db, channel, env, afterRead)) changed++;
       if (changed >= limit) break;
     }
   }
   return changed;
+}
+
+/** One page, in id order after `cursor`, of the channels something not sealed under `keyId` holds. */
+function findStaleChannels(db: PrismaClient, keyId: string, cursor: string | undefined): Promise<NotificationChannel[]> {
+  return db.notificationChannel.findMany({
+    where: {
+      OR: [
+        { secretKeyId: { not: keyId } },
+        { urlKeyId: { not: keyId } },
+        { prevSecretKeyId: { not: null, notIn: [keyId] } },
+      ],
+    },
+    orderBy: { id: "asc" },
+    take: 50,
+    ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+  });
+}
+
+/** Re-seals one channel, compare-and-set on what was read. True when the channel was written. */
+async function rewrapChannel(
+  db: PrismaClient,
+  channel: NotificationChannel,
+  env: Env,
+  afterRead: ((channelId: string) => Promise<void>) | undefined
+): Promise<boolean> {
+  const data = resealedUnderCurrentKey(channel, env);
+  if (!data) return false;
+  if (afterRead) await afterRead(channel.id);
+  const { count } = await db.notificationChannel.updateMany({
+    where: {
+      id: channel.id,
+      secretSealed: channel.secretSealed,
+      urlSealed: channel.urlSealed,
+      prevSecretSealed: channel.prevSecretSealed,
+    },
+    data,
+  });
+  return count === 1;
+}
+
+/**
+ * The channel's secret, URL and previous secret sealed again under the current key, or null when
+ * the secret or the URL cannot be opened (an old key that is gone) or sealed. A previous secret
+ * that cannot be opened or sealed is left as it is.
+ */
+function resealedUnderCurrentKey(channel: NotificationChannel, env: Env): Prisma.NotificationChannelUpdateManyMutationInput | null {
+  const secret = openSecret({ keyId: channel.secretKeyId, sealed: channel.secretSealed }, channel.id, env);
+  const url = openUrl({ keyId: channel.urlKeyId, sealed: channel.urlSealed }, channel.id, env);
+  if (secret === null || url === null) return null;
+  const s = sealSecret(secret, channel.id, env);
+  const u = sealUrl(url, channel.id, env);
+  if (!s || !u) return null;
+  return { secretKeyId: s.keyId, secretSealed: s.sealed, urlKeyId: u.keyId, urlSealed: u.sealed, ...resealedPreviousSecret(channel, env) };
+}
+
+function resealedPreviousSecret(channel: NotificationChannel, env: Env): Partial<{ prevSecretKeyId: string; prevSecretSealed: string }> {
+  if (!channel.prevSecretKeyId || !channel.prevSecretSealed) return {};
+  const previous = openSecret({ keyId: channel.prevSecretKeyId, sealed: channel.prevSecretSealed }, channel.id, env);
+  const sealed = previous === null ? null : sealSecret(previous, channel.id, env);
+  return sealed ? { prevSecretKeyId: sealed.keyId, prevSecretSealed: sealed.sealed } : {};
 }
 
 /** How many tenants are served at once: a slow receiver stalls its own tenant, not the others. */

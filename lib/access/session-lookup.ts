@@ -51,15 +51,21 @@ export async function lookupSession(headers: Headers): Promise<LookedUpSession |
 }
 
 function readSession(body: unknown): LookedUpSession | null {
-  if (typeof body !== "object" || body === null) return null;
-  const { session, user } = body as { session?: unknown; user?: unknown };
-  if (typeof session !== "object" || session === null) return null;
-  if (typeof user !== "object" || user === null) return null;
-  const id = (user as { id?: unknown }).id;
-  if (typeof id !== "string" || id.length === 0) return null;
-  const org = (session as { activeOrganizationId?: unknown }).activeOrganizationId;
+  if (!isObject(body)) return null;
+  const { session, user } = body;
+  if (!isObject(session) || !isObject(user)) return null;
+  const id = nonEmptyString(user.id);
+  if (id === null) return null;
   return {
-    session: { activeOrganizationId: typeof org === "string" && org.length > 0 ? org : null },
+    session: { activeOrganizationId: nonEmptyString(session.activeOrganizationId) },
     user: { id },
   };
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
 }

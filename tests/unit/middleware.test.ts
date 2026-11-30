@@ -69,6 +69,22 @@ describe("middleware identity headers", () => {
     expect(getSession).not.toHaveBeenCalled();
   });
 
+  it("treats the login page, the root and the prefix-matched families as public, prefix look-alikes included", async () => {
+    // Pins the matching as it stands: `/api/ingest`, `/api/auth` and `/api/health` are bare
+    // prefixes (no trailing slash), `/api/v1/ingest/` and `/api/cron/` are not.
+    for (const path of ["/login", "/", "/api/ingest", "/api/ingestx", "/api/auth", "/api/authz", "/api/healthz"]) {
+      const res = await middleware(spoofedRequest(path));
+      expect(forwardedNames(res), path).not.toBeNull();
+      expect(forwardedNames(res), path).not.toContain("x-tenant-id");
+    }
+    expect(getSession).not.toHaveBeenCalled();
+    getSession.mockResolvedValue(null);
+    for (const path of ["/login/x", "/api/v1/ingest", "/api/v1/ingestx", "/console"]) {
+      const res = await middleware(spoofedRequest(path));
+      expect(res.headers.get("location"), path).toContain("/login");
+    }
+  });
+
   it("keeps the admin release route behind the session check", async () => {
     // Only the two agent download paths are public (issue #30); `/api/release`
     // itself publishes releases and needs a session.

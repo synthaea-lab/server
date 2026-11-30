@@ -2,53 +2,69 @@ import { NextRequest, NextResponse } from "next/server";
 import { lookupSession } from "@/lib/access/session-lookup";
 import { buildIdentityHeaders, stripIdentityHeaders } from "@/lib/access/tenant";
 
+/**
+ * Public routes - no authentication required, and no identity either: the client's own identity
+ * headers are dropped on them too, not just on protected routes. Each entry is one way a path
+ * matches; the comment says why the route has no browser session.
+ */
+const PUBLIC_PATH_PREFIXES = [
+  "/api/ingest",
+  // The agent's versioned ingest paths (`transport::DEFAULT_INGEST_ENDPOINT`,
+  // `DEFAULT_HEARTBEAT_ENDPOINT`); same model as /api/ingest.
+  "/api/v1/ingest/",
+  "/api/auth",
+  "/api/health",
+  // Scheduled jobs: the caller is a scheduler with no browser session. Each
+  // handler authenticates itself with `verifyCronRequest` (CRON_SECRET, fails
+  // closed when unset); without this the middleware redirected every cron call
+  // to /login before the handler ran.
+  "/api/cron/",
+] as const;
+
+const PUBLIC_EXACT_PATHS: ReadonlySet<string> = new Set([
+  // Agent release download (issue #30): authenticated by nginx proxy secret
+  // + mTLS in the handlers, like ingest, not by a browser session. Exact
+  // paths, so the session-protected admin route `/api/release` stays behind
+  // the session check.
+  "/api/release/manifest",
+  "/api/release/artifact",
+  // The key rotation an agent applies: same model, same exact-path rule.
+  "/api/release/key-rotation",
+  // Agent content download (issue #30): same model as the release routes.
+  // The admin routes under /api/content (halt, release, rollback) are not
+  // listed and stay behind the session check.
+  "/api/content/artifact",
+  // Agent common-set snapshot download: the agent's mTLS identity is the
+  // credential, checked by the handlers (`authenticateAgent`); no browser session exists.
+  "/api/snapshot/manifest",
+  "/api/snapshot/artifact",
+  "/login",
+  "/",
+]);
+
+const PUBLIC_PATH_PATTERNS = [
+  // Agent content manifest, one segment per ring (same model as `/api/content/artifact`).
+  /^\/api\/content\/manifest\/[^/]+$/,
+] as const;
+
+function isPublicPath(pathname: string): boolean {
+  return (
+    PUBLIC_PATH_PREFIXES.some((prefix) => pathname.startsWith(prefix)) ||
+    PUBLIC_EXACT_PATHS.has(pathname) ||
+    PUBLIC_PATH_PATTERNS.some((pattern) => pattern.test(pathname))
+  );
+}
+
 export async function middleware(req: NextRequest) {
-  // Public routes - no authentication required, and no identity either: the
-  // client's own identity headers are dropped here too, not just on protected
-  // routes.
-  if (
-    req.nextUrl.pathname.startsWith("/api/ingest") ||
-    // The agent's versioned ingest paths (`transport::DEFAULT_INGEST_ENDPOINT`,
-    // `DEFAULT_HEARTBEAT_ENDPOINT`); same model as /api/ingest.
-    req.nextUrl.pathname.startsWith("/api/v1/ingest/") ||
-    req.nextUrl.pathname.startsWith("/api/auth") ||
-    req.nextUrl.pathname.startsWith("/api/health") ||
-    // Agent release download (issue #30): authenticated by nginx proxy secret
-    // + mTLS in the handlers, like ingest, not by a browser session. Exact
-    // paths, so the session-protected admin route `/api/release` stays behind
-    // the session check.
-    req.nextUrl.pathname === "/api/release/manifest" ||
-    req.nextUrl.pathname === "/api/release/artifact" ||
-    // The key rotation an agent applies: same model, same exact-path rule.
-    req.nextUrl.pathname === "/api/release/key-rotation" ||
-    // Agent content download (issue #30): same model as the release routes.
-    // The admin routes under /api/content (halt, release, rollback) are not
-    // listed and stay behind the session check.
-    /^\/api\/content\/manifest\/[^/]+$/.test(req.nextUrl.pathname) ||
-    req.nextUrl.pathname === "/api/content/artifact" ||
-    // Agent common-set snapshot download: the agent's mTLS identity is the
-    // credential, checked by the handlers (`authenticateAgent`); no browser session exists.
-    req.nextUrl.pathname === "/api/snapshot/manifest" ||
-    req.nextUrl.pathname === "/api/snapshot/artifact" ||
-    // Scheduled jobs: the caller is a scheduler with no browser session. Each
-    // handler authenticates itself with `verifyCronRequest` (CRON_SECRET, fails
-    // closed when unset); without this the middleware redirected every cron call
-    // to /login before the handler ran.
-    req.nextUrl.pathname.startsWith("/api/cron/") ||
-    req.nextUrl.pathname === "/login" ||
-    req.nextUrl.pathname === "/"
-  ) {
+  if (isPublicPath(req.nextUrl.pathname)) {
     return NextResponse.next({
       request: { headers: stripIdentityHeaders(req.headers) },
     });
   }
 
-  // Check session for protected routes
   // Not `auth.api.getSession`: this runs on the Edge runtime, where the database adapter
   // cannot (#810).
   const session = await lookupSession(req.headers);
-
-  // Redirect to login if no session
   if (!session) {
     return NextResponse.redirect(new URL("/login", req.url));
   }

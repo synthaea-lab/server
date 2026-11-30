@@ -156,38 +156,54 @@ export async function loadIngestHealth(
 
 /** Pure part of [`loadIngestHealth`]: one entry per agent, summed over its kinds. */
 export function foldRows(rows: Row[]): Map<string, AgentIngestHealth> {
-  const byAgent = new Map<string, AgentIngestHealth>();
-  const lagTotals = new Map<string, { sum: number; count: number }>();
-  for (const r of rows) {
-    let h = byAgent.get(r.agent_id);
-    if (!h) {
-      h = {
-        agentId: r.agent_id,
-        lastAccepted: { events: null, detection: null, beacon: null },
-        refused4xx: 0,
-        refused5xx: 0,
-        skipped: 0,
-        lagMeanMs: null,
-        lagMaxMs: null,
-      };
-      byAgent.set(r.agent_id, h);
+  const byAgent = new Map<string, AgentAccumulator>();
+  for (const row of rows) {
+    let accumulator = byAgent.get(row.agent_id);
+    if (!accumulator) {
+      accumulator = emptyAccumulator(row.agent_id);
+      byAgent.set(row.agent_id, accumulator);
     }
-    if ((INGEST_KINDS as readonly string[]).includes(r.kind)) {
-      h.lastAccepted[r.kind as IngestKind] = r.last_accepted_at?.toISOString() ?? null;
-    }
-    h.refused4xx += r.refused_4xx ?? 0;
-    h.refused5xx += r.refused_5xx ?? 0;
-    h.skipped += r.skipped ?? 0;
-    if (r.lag_max_ms !== null) h.lagMaxMs = Math.max(h.lagMaxMs ?? 0, Number(r.lag_max_ms));
-    lagTotals.set(r.agent_id, {
-      sum: (lagTotals.get(r.agent_id)?.sum ?? 0) + Number(r.lag_sum_ms ?? 0),
-      count: (lagTotals.get(r.agent_id)?.count ?? 0) + Number(r.lag_count ?? 0),
-    });
+    addRow(accumulator, row);
   }
-  for (const [agentId, { sum, count }] of Array.from(lagTotals)) {
-    if (count > 0) byAgent.get(agentId)!.lagMeanMs = sum / count;
-  }
-  return byAgent;
+  return new Map(Array.from(byAgent, ([agentId, accumulator]) => [agentId, withLagMean(accumulator)]));
+}
+
+/** An agent's health while its rows are folded: the mean lag needs the totals, not the means. */
+type AgentAccumulator = { health: AgentIngestHealth; lagSumMs: number; lagCount: number };
+
+function emptyAccumulator(agentId: string): AgentAccumulator {
+  return {
+    health: {
+      agentId,
+      lastAccepted: { events: null, detection: null, beacon: null },
+      refused4xx: 0,
+      refused5xx: 0,
+      skipped: 0,
+      lagMeanMs: null,
+      lagMaxMs: null,
+    },
+    lagSumMs: 0,
+    lagCount: 0,
+  };
+}
+
+function isIngestKind(kind: string): kind is IngestKind {
+  return (INGEST_KINDS as readonly string[]).includes(kind);
+}
+
+function addRow(accumulator: AgentAccumulator, row: Row): void {
+  const { health } = accumulator;
+  if (isIngestKind(row.kind)) health.lastAccepted[row.kind] = row.last_accepted_at?.toISOString() ?? null;
+  health.refused4xx += row.refused_4xx ?? 0;
+  health.refused5xx += row.refused_5xx ?? 0;
+  health.skipped += row.skipped ?? 0;
+  if (row.lag_max_ms !== null) health.lagMaxMs = Math.max(health.lagMaxMs ?? 0, Number(row.lag_max_ms));
+  accumulator.lagSumMs += Number(row.lag_sum_ms ?? 0);
+  accumulator.lagCount += Number(row.lag_count ?? 0);
+}
+
+function withLagMean({ health, lagSumMs, lagCount }: AgentAccumulator): AgentIngestHealth {
+  return lagCount > 0 ? { ...health, lagMeanMs: lagSumMs / lagCount } : health;
 }
 
 /** Drops hourly rows older than the retention; returns how many. */

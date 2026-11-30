@@ -50,27 +50,27 @@ export function normalizeDomain(domain: string): string {
 export function extractObservations(event: unknown): Observation[] {
   if (typeof event !== "object" || event === null) return [];
   const e = event as Record<string, unknown>;
-  const found: Observation[] = [];
-
-  if (e.type === "exec") {
-    const image = nonEmptyString(e.image_path);
-    const sha = nonEmptyString(e.sha256)?.toLowerCase();
-    if (sha && SHA256.test(sha)) found.push({ kind: "sha256", key: sha });
-    if (image) {
-      const normalizedImage = normalizeImagePath(image);
-      found.push({ kind: "image_path", key: normalizedImage });
-      // The parent's full path when the platform resolved one, else its comm.
-      const parent = nonEmptyString(e.parent_image_path) ?? nonEmptyString(e.parent_comm);
-      if (parent) {
-        found.push({ kind: "transition", key: `${normalizeImagePath(parent)} -> ${normalizedImage}` });
-      }
-    }
-  } else if (e.type === "dns_query") {
-    const query = nonEmptyString(e.query);
-    if (query) found.push({ kind: "domain", key: normalizeDomain(query) });
-  }
-
+  const found = e.type === "exec" ? execObservations(e) : e.type === "dns_query" ? dnsObservations(e) : [];
   return found.filter((o) => o.key.length > 0 && o.key.length <= MAX_KEY_LENGTH);
+}
+
+function execObservations(exec: Record<string, unknown>): Observation[] {
+  const found: Observation[] = [];
+  const sha = nonEmptyString(exec.sha256)?.toLowerCase();
+  if (sha && SHA256.test(sha)) found.push({ kind: "sha256", key: sha });
+  const image = nonEmptyString(exec.image_path);
+  if (!image) return found;
+  const normalizedImage = normalizeImagePath(image);
+  found.push({ kind: "image_path", key: normalizedImage });
+  // The parent's full path when the platform resolved one, else its comm.
+  const parent = nonEmptyString(exec.parent_image_path) ?? nonEmptyString(exec.parent_comm);
+  if (parent) found.push({ kind: "transition", key: `${normalizeImagePath(parent)} -> ${normalizedImage}` });
+  return found;
+}
+
+function dnsObservations(dnsQuery: Record<string, unknown>): Observation[] {
+  const query = nonEmptyString(dnsQuery.query);
+  return query ? [{ kind: "domain", key: normalizeDomain(query) }] : [];
 }
 
 /** One `(kind, key)` folded over however many events showed it. */

@@ -79,16 +79,7 @@ export async function pruneUnreferencedArtifacts(
   // protected by the grace period, not by this set.
   const { hashes, releases } = await referencedArtifactHashes(prisma, options.loadBytes);
 
-  let names: string[];
-  try {
-    names = await readdir(dir);
-  } catch (error) {
-    if ((error as { code?: string }).code === "ENOENT") {
-      return { releases, referenced: hashes.size, deleted: 0, keptReferenced: 0, keptRecent: 0 };
-    }
-    throw error;
-  }
-
+  const names = await listStoreFiles(dir);
   const result: ArtifactRetentionResult = { releases, referenced: hashes.size, deleted: 0, keptReferenced: 0, keptRecent: 0 };
   for (const name of names) {
     // Only files named by a hash are the store's; anything else in the directory is not ours to delete.
@@ -97,15 +88,28 @@ export async function pruneUnreferencedArtifacts(
       result.keptReferenced++;
       continue;
     }
-    const file = path.join(dir, name);
-    const info = await stat(file);
-    if (!info.isFile()) continue;
-    if (now.getTime() - info.mtimeMs < minAgeMs) {
-      result.keptRecent++;
-      continue;
-    }
-    await unlink(file);
-    result.deleted++;
+    const outcome = await pruneIfOld(path.join(dir, name), now, minAgeMs);
+    if (outcome === "deleted") result.deleted++;
+    if (outcome === "kept-recent") result.keptRecent++;
   }
   return result;
+}
+
+/** The store's directory listing; a store never written to is empty, not an error. */
+async function listStoreFiles(dir: string): Promise<string[]> {
+  try {
+    return await readdir(dir);
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+/** Deletes one unreferenced store file unless it is within the grace period; a non-file is left alone. */
+async function pruneIfOld(file: string, now: Date, minAgeMs: number): Promise<"deleted" | "kept-recent" | "not-a-file"> {
+  const info = await stat(file);
+  if (!info.isFile()) return "not-a-file";
+  if (now.getTime() - info.mtimeMs < minAgeMs) return "kept-recent";
+  await unlink(file);
+  return "deleted";
 }

@@ -142,6 +142,71 @@ describe("draftRuleFromHunt", () => {
     expect(result).toMatchObject({ ok: false, problems: [expect.stringContaining("fires on the draft's own selection")] });
   });
 
+  it("writes the whole rule file, and lists the to-dos in order", () => {
+    const { files, todo } = ok(draftRuleFromHunt(hunt(), matches, { platform: "linux" }));
+    expect(files[0].content).toBe(
+      [
+        "# DRAFT graduated from hunt h-1 (query version 2). A person reviews it; it enters the normal PR and CI path.",
+        "title: 'Shadow file copy'",
+        "description: 'Graduated from a saved hunt; review before merging. Matches cp starts whose command line contains /etc/shadow.'",
+        "tags:",
+        "  - attack.t1003.008",
+        "level: medium",
+        "falsepositives:",
+        "  - 'TODO(analyst): the known benign scenarios for this rule.'",
+        "detection:",
+        "  selection:",
+        "    Image|endswith: '/cp'",
+        "    CommandLine|contains: '/etc/shadow'",
+        "  condition: selection",
+        "",
+      ].join("\n")
+    );
+    expect(todo).toEqual([
+      "The negative sample is derived (the matching command line without the text); replace it with a real benign lookalike.",
+      "falsepositives is a placeholder; list the real known false-positive scenarios.",
+      "Set the tactic and coverage tags (`attack.<tactic>`, `synthaea.coverage.<tactic>`) and check the title and description.",
+    ]);
+  });
+
+  it("puts the hunt's own description first, on one line, and keeps a supplied negative's note", () => {
+    const described = hunt({ text: undefined }, { description: "  Copies   the\nshadow file. " });
+    const result = ok(
+      draftRuleFromHunt(described, matches, { platform: "windows", negative: { image: "/usr/bin/ls", cmdline: "ls /etc" } })
+    );
+    expect(result.files[0].path).toBe("rules/sigma/windows/shadow_file_copy.yml");
+    expect(result.files[0].content).toContain(
+      "description: 'Copies the shadow file. Graduated from a saved hunt; review before merging.'"
+    );
+    expect(JSON.parse(result.files[1].content).non_matching).toEqual({
+      image: "/usr/bin/ls",
+      cmdline: "ls /etc",
+      note: "A benign lookalike supplied with the export.",
+    });
+    expect(result.todo[0]).toBe(
+      "The hunt has no text filter, so the selection matches every start of this image. Narrow it by hand: add a CommandLine condition."
+    );
+  });
+
+  it("gives every problem it finds, in order, not only the first", () => {
+    const result = draftRuleFromHunt(
+      hunt({ text: undefined }),
+      [exec("n", "/", "x\ny", { technique: "SIGMA", severity: "bad" })],
+      { platform: "linux" }
+    );
+    expect(result).toEqual({
+      ok: false,
+      problems: [
+        "No matched detection carries an ATT&CK technique id (T1059 or T1059.001), and a rule needs one. Add one to the hunt's techniques or fix the detections' technique.",
+        "No matched detection carries a severity (low, medium, high, critical).",
+        "The sample image “/” has no file name to match on.",
+        "The hunt has no text filter, so there is nothing to derive a negative sample from. Send one as `negative` ({ image, cmdline }): a benign process start the rule must not fire on.",
+        "the sample command line contains a line break or a control character, which the draft cannot carry; fix it first.",
+        "the negative command line contains a line break or a control character, which the draft cannot carry; fix it first.",
+      ],
+    });
+  });
+
   it("refuses a value with a line break instead of writing broken YAML", () => {
     const result = draftRuleFromHunt(hunt({ text: "shadow" }), [exec("l", "/bin/sh", "sh -c 'cat shadow\nrm x'")], {
       platform: "linux",
@@ -173,5 +238,18 @@ describe("parseGraduationRequest", () => {
     expect(() => parseGraduationRequest({ platform: "linux", negative: { image: "a", cmdline: "b", x: 1 } })).toThrow(
       'unknown field "negative.x"'
     );
+  });
+
+  it("names each bound of the negative sample", () => {
+    const linux = (negative: unknown) => () => parseGraduationRequest({ platform: "linux", negative });
+    expect(linux(null)).toThrow("negative must be an object with image and cmdline");
+    expect(linux([])).toThrow("negative must be an object with image and cmdline");
+    expect(linux({ image: " ", cmdline: "ls" })).toThrow("negative.image must be a string of 1 to 2000 characters");
+    expect(linux({ image: "a", cmdline: "x".repeat(2001) })).toThrow("negative.cmdline must be a string of 1 to 2000 characters");
+    expect(linux({ image: "a", cmdline: "b", note: 3 })).toThrow("negative.note must be a string of at most 2000 characters");
+    expect(parseGraduationRequest({ kind: "sigma", platform: "linux", negative: { image: "a", cmdline: "b" } })).toEqual({
+      platform: "linux",
+      negative: { image: "a", cmdline: "b" },
+    });
   });
 });

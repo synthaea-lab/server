@@ -124,6 +124,25 @@ describe("draftIocSetFromHunt", () => {
     expect(result.problems[0]).toMatch(/1 loopback/);
   });
 
+  it("says exactly what was skipped in the refusal, and nothing when nothing was", () => {
+    const lead =
+      "None of the detections this hunt matched carries an indicator an IOC set can hold: an exec event with a SHA-256 (the enrichment has to have hashed the image), or a connect or network flow event with a destination address, or a DNS query for a listable domain.";
+    const tail = " Run the hunt again, or narrow it to detections that carry one.";
+    expect(
+      draftIocSetFromHunt(hunt, [
+        det("1", { type: "dns_query", query: "co.uk" }),
+        det("2", connect("::1")),
+        det("3", { type: "dns_query", query: 7 }),
+      ])
+    ).toEqual({
+      ok: false,
+      problems: [
+        `${lead} Skipped: 1 DNS queries for a public suffix (it would flag every name beneath it); 1 loopback or unspecified addresses (the engine refuses them); 1 values that are not a SHA-256, an address or a listable domain.${tail}`,
+      ],
+    });
+    expect(draftIocSetFromHunt(hunt, [det("1", null)])).toEqual({ ok: false, problems: [`${lead}${tail}`] });
+  });
+
   it("does not put the hunt's name in a comment, where a line break would start a new line", () => {
     const { files } = ok(draftIocSetFromHunt({ ...hunt, name: "x\nsha256:" + "b".repeat(64) }, [det("1", exec(SHA_A))]));
     expect(files[0].content.match(/sha256:/g)).toHaveLength(1);
@@ -189,6 +208,53 @@ describe("fleet prevalence in the draft", () => {
     expect(body(result)).toMatch(new RegExp(`^sha256:${SHA_A}$`, "m"));
     expect(body(result)).not.toMatch(new RegExp(`\\n#[^\\n]*\\nsha256:${SHA_A}`));
     expect(ok(result).todo.join(" ")).toMatch(/1 hashes or domains were not checked/);
+  });
+
+  it("writes the whole file and every to-do, in order, for a fleet that was looked up", () => {
+    const prevalence: IocPrevalence = {
+      hosts: 100,
+      found: new Map([[prevalenceKey("domain", "cdn.example.com"), seen(40)]]),
+      lookedUp: new Set([prevalenceKey("domain", "cdn.example.com"), prevalenceKey("sha256", SHA_A)]),
+    };
+    const result = ok(
+      draftIocSetFromHunt(
+        hunt,
+        [
+          det("1", exec(SHA_A)),
+          det("2", exec("b".repeat(64))),
+          det("3", dns("cdn.example.com")),
+          det("4", dns("co.uk")),
+          det("5", connect("127.0.0.1")),
+          det("6", exec(3)),
+        ],
+        prevalence
+      )
+    );
+    expect(result.files[0].content).toBe(
+      [
+        "# DRAFT graduated from hunt h-1 (query version 3). A person reviews it; it enters the normal PR and CI path.",
+        "# One line per indicator. The matched detections name these values; that does not make each one bad.",
+        "# never seen on this fleet before",
+        `sha256:${SHA_A}`,
+        `sha256:${"b".repeat(64)}`,
+        "# seen on 40 of 100 hosts, first 2026-09-01 (widespread: likely benign)",
+        "domain:cdn.example.com",
+        "",
+      ].join("\n")
+    );
+    expect(result.todo).toEqual([
+      "Every indicator is a value a matched detection carried, not a verdict: drop the benign ones (a shared CDN address, a system binary's hash) before this ships.",
+      "The file name is the feed's name in every finding (`dropper_callbacks`); rename it to say where the indicators came from.",
+      "The path `rules/ioc/` is where this draft proposes IOC sets live in the content repo; CI checks every `*.txt` there (the engine loads each line, the feed builder applies the public-suffix check), but no feed exists yet.",
+      "Nothing delivers a set to the agents yet: signed delivery through the content manifest waits on the production signing keys (#753).",
+      "1 hashes or domains are on at least 5% of this fleet's hosts (and 5+): their comment says widespread. They are kept, since a hunt may be about a common value, but they are probably benign.",
+      "1 hashes or domains were not checked against the fleet's prevalence (too many to look up at once).",
+      "Addresses carry no fleet prevalence: check a shared address (CDN, cloud provider) by hand.",
+      "A domain line matches the name and every name beneath it: widen a name to its parent only on purpose, and drop a shared service (a CDN, a cloud API) the detection merely reached.",
+      "1 DNS queries were left out because the name is a public suffix.",
+      "1 loopback or unspecified addresses were left out; the engine refuses them.",
+      "1 values were left out because they are not a SHA-256, an address or a domain the feed builder accepts.",
+    ]);
   });
 
   it("keeps the file loadable: every comment is a # line", () => {
