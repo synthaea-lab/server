@@ -1,4 +1,5 @@
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
+import { findTenantHunt } from "@/lib/hunt/store";
 import { requireConsoleTenant } from "@/lib/access/console-session";
 import { NoOrganization } from "@/components/NoOrganization";
 import { huntQueryIsValid, huntToFormValues } from "@/lib/hunt/form";
@@ -14,7 +15,7 @@ export default async function EditHuntPage({ params }: { params: { id: string } 
   const { tenantId } = caller;
 
   // Scoped to the session's tenant: another tenant's hunt is a 404, never its contents.
-  const hunt = await prisma.hunt.findFirst({ where: { id: params.id, tenantId } });
+  const hunt = await findTenantHunt(db, tenantId, params.id);
   if (!hunt) notFound();
 
   return (

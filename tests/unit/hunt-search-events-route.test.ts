@@ -4,8 +4,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
-const db = vi.hoisted(() => ({ $transaction: vi.fn() }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const db = vi.hoisted(() => ({ transaction: vi.fn() }));
+vi.mock("@/lib/db", () => ({ db }));
 // A store without a reader no longer exists in the configuration (S3 has one, #1105), so the route's answer for it is reached through the environment seam.
 const archive = vi.hoisted(() => ({ noReader: false }));
 vi.mock("@/lib/lake/env", async (importActual) => {
@@ -28,9 +28,9 @@ beforeEach(async () => {
   delete process.env.LAKE_S3_BUCKET;
   slotFree = true;
   archive.noReader = false;
-  const tx = { $queryRaw: vi.fn(async () => [{ ok: slotFree }]) };
-  db.$transaction.mockReset();
-  db.$transaction.mockImplementation(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx));
+  const tx = { execute: vi.fn(async () => ({ rows: [{ locked: slotFree }] })) };
+  db.transaction.mockReset();
+  db.transaction.mockImplementation(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx));
 });
 afterEach(async () => {
   delete process.env.LAKE_DIR;
@@ -55,7 +55,7 @@ describe("POST /api/hunts/search with source events", () => {
   it("answers 503 while the lake is off, and takes no slot", async () => {
     const res = await post({ source: "events", query: eventQuery });
     expect(res.status).toBe(503);
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.transaction).not.toHaveBeenCalled();
   });
 
   it("answers 501, not the lake-off 503, and takes no slot, when the lake is on but its store has no reader", async () => {
@@ -65,7 +65,7 @@ describe("POST /api/hunts/search with source events", () => {
     const { error } = await res.json();
     expect(error).toContain("no reader");
     expect(error).not.toContain("is off");
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.transaction).not.toHaveBeenCalled();
   });
 
   it("names the lake-off case as off", async () => {
@@ -115,7 +115,7 @@ describe("POST /api/hunts/search with source events", () => {
 
   it("leaves the detection and case sources on the Postgres path", async () => {
     process.env.LAKE_DIR = dir;
-    db.$transaction.mockRejectedValue(new Error("db down at host db:5432"));
+    db.transaction.mockRejectedValue(new Error("db down at host db:5432"));
     vi.spyOn(console, "error").mockImplementation(() => {});
     const res = await post({ source: "detections", query: { version: 1, lastHours: 24 } });
     expect(res.status).toBe(500);

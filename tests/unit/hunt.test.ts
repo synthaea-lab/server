@@ -1,12 +1,8 @@
 import { describe, expect, it } from "vitest";
-import {
-  HuntValidationError,
-  MAX_TEXT_LENGTH,
-  MAX_WINDOW_HOURS,
-  escapeLike,
-  huntConditions,
-  parseHuntQuery,
-} from "@/lib/hunt/hunt";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { HuntValidationError, MAX_TEXT_LENGTH, MAX_WINDOW_HOURS, parseHuntQuery } from "@/lib/hunt/hunt";
+import { huntConditions } from "@/lib/hunt/detection-hunt";
 import { parseHuntInput, sameQuery } from "@/lib/hunt/input";
 
 const AGENT = "123e4567-e89b-12d3-a456-426614174000";
@@ -48,32 +44,32 @@ describe("parseHuntQuery", () => {
 
 describe("huntConditions", () => {
   const now = new Date("2026-10-06T12:00:00Z");
+  /** A condition as PostgreSQL receives it: the statement text, and the values bound to it. */
+  const rendered = (condition: SQL) => {
+    const query = new PgDialect().sqlToQuery(condition);
+    return { sql: query.sql, values: query.params };
+  };
 
   it("always scopes to the tenant and the window, and binds every value as a parameter", () => {
-    const [tenant, window, ...rest] = huntConditions("tenant-1", { version: 1, lastHours: 2 }, now);
+    const [tenant, window, ...rest] = huntConditions("tenant-1", { version: 1, lastHours: 2 }, now).map(rendered);
     expect(rest).toEqual([]);
     expect(tenant.values).toEqual(["tenant-1"]);
-    expect(window.values).toEqual([new Date("2026-10-06T10:00:00Z")]);
+    // A timestamp column binds its Date as an ISO string.
+    expect(window.values).toEqual(["2026-10-06T10:00:00.000Z"]);
   });
 
   it("never puts query text into the SQL itself", () => {
     const hostile = "'; DROP TABLE detections; --";
-    const conditions = huntConditions("t", parseHuntQuery({ ...base, text: hostile }), now);
+    const conditions = huntConditions("t", parseHuntQuery({ ...base, text: hostile }), now).map(rendered);
     for (const c of conditions) expect(c.sql).not.toContain("DROP");
     expect(conditions[2].values[0]).toContain("DROP");
   });
 
   it("matches a technique and its sub-techniques, or only a sub-technique", () => {
-    const [, , parent] = huntConditions("t", parseHuntQuery({ ...base, techniques: ["T1059"] }), now);
+    const [, , parent] = huntConditions("t", parseHuntQuery({ ...base, techniques: ["T1059"] }), now).map(rendered);
     expect(parent.values).toEqual(["T1059", "T1059.%"]);
-    const [, , exact] = huntConditions("t", parseHuntQuery({ ...base, techniques: ["T1059.001"] }), now);
+    const [, , exact] = huntConditions("t", parseHuntQuery({ ...base, techniques: ["T1059.001"] }), now).map(rendered);
     expect(exact.values).toEqual(["T1059.001"]);
-  });
-});
-
-describe("escapeLike", () => {
-  it("makes %, _ and the escape character literal", () => {
-    expect(escapeLike("100%_done\\")).toBe("100\\%\\_done\\\\");
   });
 });
 

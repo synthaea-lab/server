@@ -8,6 +8,7 @@ import {
   prisma,
 } from "../helpers/db";
 import { createTenantHeaders } from "../helpers/http";
+import { db } from "@/lib/db";
 import { GET as listHunts, POST as createHunt } from "@/app/api/hunts/route";
 import { DELETE as deleteHunt, GET as getHunt, PATCH as patchHunt } from "@/app/api/hunts/[id]/route";
 import { POST as runHuntRoute } from "@/app/api/hunts/[id]/run/route";
@@ -20,8 +21,7 @@ import {
 } from "@/lib/hunt/hunt";
 import { dueHunts, pruneHuntRuns, runHunt } from "@/lib/hunt/runner";
 import { recordObservations } from "@/lib/prevalence/prevalence";
-import { Prisma } from "@prisma/client";
-import { db } from "@/lib/db";
+import { sql } from "drizzle-orm";
 
 const HOUR = 3_600_000;
 const query = { version: 1, lastHours: 24, techniques: ["T1059"] };
@@ -87,7 +87,7 @@ describe("saved hunts (real database)", () => {
 
     const run = async (q: object) => {
       const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "h", query: { version: 1, lastHours: 24, ...q } } });
-      return runHunt(prisma, hunt, "manual");
+      return runHunt(db, hunt, "manual");
     };
     expect((await run({ techniques: ["T1059"] })).matchCount).toBe(2);
     expect((await run({ techniques: ["T1059.001"] })).matchCount).toBe(1);
@@ -104,7 +104,7 @@ describe("saved hunts (real database)", () => {
     await createTestDetection(tenant.id, a.id, { event: { cmdline: "echo 100%_done" } });
     await createTestDetection(tenant.id, a.id, { event: { cmdline: "echo 1000 done" } });
     const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "h", query: { version: 1, lastHours: 24, text: "100%_done" } } });
-    expect((await runHunt(prisma, hunt, "manual")).matchCount).toBe(1);
+    expect((await runHunt(db, hunt, "manual")).matchCount).toBe(1);
   });
 
   it("never matches another tenant's detections", async () => {
@@ -118,7 +118,7 @@ describe("saved hunts (real database)", () => {
     // Naming the other tenant's agent in the query does not help either.
     const spy = await createTestAgent(theirs.id);
     const sneaky = await prisma.hunt.create({ data: { tenantId: mine.id, ownerId: "u", name: "h", query: { version: 1, lastHours: 24, agentIds: [spy.id] } } });
-    expect((await runHunt(prisma, sneaky, "manual")).matchCount).toBe(0);
+    expect((await runHunt(db, sneaky, "manual")).matchCount).toBe(0);
   });
 
   it("keeps another tenant's hunt out of reach: 404 on read, update, run and delete", async () => {
@@ -140,13 +140,13 @@ describe("saved hunts (real database)", () => {
     const pause = () => new Promise((r) => setTimeout(r, 25));
 
     await pause();
-    expect(await runHunt(prisma, hunt, "manual")).toMatchObject({ matchCount: 1, newMatchCount: 1 });
+    expect(await runHunt(db, hunt, "manual")).toMatchObject({ matchCount: 1, newMatchCount: 1 });
     await pause();
-    expect(await runHunt(prisma, hunt, "manual")).toMatchObject({ matchCount: 1, newMatchCount: 0 });
+    expect(await runHunt(db, hunt, "manual")).toMatchObject({ matchCount: 1, newMatchCount: 0 });
     await pause();
     await createTestDetection(tenant.id, a.id, { technique: "T1059.004" });
     await pause();
-    expect(await runHunt(prisma, hunt, "manual")).toMatchObject({ matchCount: 2, newMatchCount: 1 });
+    expect(await runHunt(db, hunt, "manual")).toMatchObject({ matchCount: 2, newMatchCount: 1 });
   });
 
   it("bumps the version only when the query changes, and past runs keep the version they ran", async () => {
@@ -171,7 +171,7 @@ describe("saved hunts (real database)", () => {
     const broken = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "broken", query: { version: 1, lastHours: 0 }, scheduleMinutes: 60 } });
     const fine = await create(tenant.id, { scheduleMinutes: 60 });
 
-    const run = await runHunt(prisma, broken, "manual");
+    const run = await runHunt(db, broken, "manual");
     expect(run.error).toContain("lastHours");
     expect(run).toMatchObject({ matchCount: 0, newMatchCount: 0 });
 
@@ -180,16 +180,16 @@ describe("saved hunts (real database)", () => {
     expect(await prisma.huntRun.count({ where: { huntId: fine.id, error: null } })).toBe(1);
   });
 
-  it("lets Postgres cancel a search that outlasts Prisma's default 5 s transaction window", async () => {
-    // Prisma closes an interactive transaction after 5 s unless told otherwise, which would
-    // end a 10 s search with "Transaction already closed" before the statement timeout fires.
-    // A 6 s statement timeout and an 8 s sleep show which one wins.
+  it("lets Postgres cancel a search at its statement timeout, however long past 5 s it is", async () => {
+    // Prisma closed an interactive transaction after 5 s unless told otherwise, which ended a 10 s
+    // search with "Transaction already closed" before the statement timeout fired; the statement
+    // timeout is what bounds a search. A 6 s statement timeout and an 8 s sleep show it wins.
     expect(HUNT_TRANSACTION_TIMEOUT_MS).toBeGreaterThan(10_000);
     const tenant = await createTestTenant();
     const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "slow", query } });
-    const run = await runHunt(prisma, hunt, "manual", new Date(), {
+    const run = await runHunt(db, hunt, "manual", new Date(), {
       statementTimeoutMs: 6_000,
-      beforeQuery: (tx) => tx.$executeRaw(Prisma.sql`SELECT pg_sleep(8)`),
+      beforeQuery: (tx) => tx.execute(sql`SELECT pg_sleep(8)`),
     });
     expect(run.error).toBe("the search exceeded its time limit and was cancelled");
     expect(run).toMatchObject({ matchCount: 0, newMatchCount: 0 });
@@ -198,8 +198,8 @@ describe("saved hunts (real database)", () => {
   it("never stores or returns driver internals for a run that fails", async () => {
     const tenant = await createTestTenant();
     const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "h", query } });
-    const run = await runHunt(prisma, hunt, "manual", new Date(), {
-      beforeQuery: (tx) => tx.$executeRaw(Prisma.sql`SELECT * FROM table_that_is_not_there`),
+    const run = await runHunt(db, hunt, "manual", new Date(), {
+      beforeQuery: (tx) => tx.execute(sql`SELECT * FROM table_that_is_not_there`),
     });
     expect(run.error).toBe("the run failed (see the server log)");
     expect(run.error).not.toMatch(/table_that_is_not_there|relation|public\./i);
@@ -266,8 +266,8 @@ describe("saved hunts (real database)", () => {
     const tenant = await createTestTenant();
     const hunt = await prisma.hunt.create({ data: { tenantId: tenant.id, ownerId: "u", name: "slow", query } });
 
-    const running = runHunt(prisma, hunt, "manual", new Date(), {
-      beforeQuery: (tx) => tx.$executeRaw(Prisma.sql`SELECT pg_sleep(1)`),
+    const running = runHunt(db, hunt, "manual", new Date(), {
+      beforeQuery: (tx) => tx.execute(sql`SELECT pg_sleep(1)`),
     });
     await new Promise((r) => setTimeout(r, 400));
     const inFlight = await prisma.huntRun.findMany({ where: { huntId: hunt.id } });
@@ -289,7 +289,7 @@ describe("saved hunts (real database)", () => {
 
     await createTestDetection(tenant.id, a.id, { technique: "T1059.001" });
     await pause();
-    expect(await runHunt(prisma, hunt, "manual")).toMatchObject({ matchCount: 1, newMatchCount: 1 });
+    expect(await runHunt(db, hunt, "manual")).toMatchObject({ matchCount: 1, newMatchCount: 1 });
     await pause();
     await createTestDetection(tenant.id, a.id, { technique: "T1059.004" });
     await pause();
@@ -300,7 +300,7 @@ describe("saved hunts (real database)", () => {
     await pause();
 
     // The baseline is the last run that produced a result, so the second detection is new.
-    expect(await runHunt(prisma, hunt, "manual")).toMatchObject({ matchCount: 2, newMatchCount: 1 });
+    expect(await runHunt(db, hunt, "manual")).toMatchObject({ matchCount: 2, newMatchCount: 1 });
   });
 
   it("the cron runs only due scheduled hunts, and prunes history", async () => {
@@ -314,7 +314,7 @@ describe("saved hunts (real database)", () => {
     await prisma.huntRun.create({ data: { huntId: fresh.id, tenantId: tenant.id, startedAt: new Date(now - 10 * 60_000), queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual" } });
     await prisma.huntRun.create({ data: { huntId: stale.id, tenantId: tenant.id, startedAt: new Date(now - 2 * HOUR), queryVersion: 1, query, sampleDetectionIds: [], trigger: "manual" } });
 
-    expect((await dueHunts(prisma)).map((h) => h.id).sort()).toEqual([never.id, stale.id].sort());
+    expect((await dueHunts(db)).map((h) => h.id).sort()).toEqual([never.id, stale.id].sort());
 
     const res = await runHuntsCron(new NextRequest("http://localhost/api/cron/run-hunts", { headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` } }));
     expect(await res.json()).toMatchObject({ due: 2, ran: 2, failed: 0 });
@@ -339,7 +339,7 @@ describe("saved hunts (real database)", () => {
     await prisma.huntRun.createMany({ data: Array.from({ length: HUNT_RUNS_KEPT + 5 }, (_, i) => data(hunt.id, i)) });
     await prisma.huntRun.createMany({ data: [data(other.id, 0)] });
 
-    expect(await pruneHuntRuns(prisma)).toBe(5);
+    expect(await pruneHuntRuns(db)).toBe(5);
     expect(await prisma.huntRun.count({ where: { huntId: hunt.id } })).toBe(HUNT_RUNS_KEPT);
     const oldest = await prisma.huntRun.findFirstOrThrow({ where: { huntId: hunt.id }, orderBy: { startedAt: "asc" } });
     expect(oldest.startedAt).toEqual(new Date(Date.UTC(2026, 0, 1) + 5 * 1000));

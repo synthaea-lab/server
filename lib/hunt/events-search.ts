@@ -1,5 +1,5 @@
-import type { Prisma, PrismaClient } from "@prisma/client";
-import { HUNT_STATEMENT_TIMEOUT_MS, HUNT_TRANSACTION_TIMEOUT_MS } from "@/lib/hunt/hunt";
+import type { Db, Tx } from "@/lib/db";
+import { HUNT_STATEMENT_TIMEOUT_MS } from "@/lib/hunt/hunt";
 import { eventWindow, type EventQuery } from "@/lib/hunt/events";
 import { SEARCH_PAGE_SIZE, admitSearch } from "@/lib/hunt/search";
 import { MAX_ROWS, queryLake, type LakeRow } from "@/lib/lake/query";
@@ -17,7 +17,8 @@ import type { EventArchive } from "@/lib/lake/store";
  *   504: the readers rethrow the signal's reason, not the SDK's `AbortError`, which would be a 500.
  * - **In flight.** It takes one of the tenant's two slots (`admitSearch`), the same slots as a
  *   detection or case search, held for the whole read (the advisory lock lives in the transaction
- *   that wraps it). `busy` is a 429.
+ *   that wraps it). `busy` is a 429. The transaction runs no statement during the read, so the
+ *   deadline above, not a statement timeout, is what bounds how long it holds the slot.
  * - **Rows.** A page is at most `SEARCH_PAGE_SIZE` rows, and a row carries the typed columns only,
  *   each cut to `FIELD_MAX`: never the event's source text (`includeEvent: false`, so the column is
  *   not even read), which is where a command line or an argument list lives.
@@ -67,7 +68,7 @@ export type EventSearchOptions = {
   /** Test seam: a shorter time limit. */
   timeoutMs?: number;
   /** Test seam: runs once the slot is held, before the read. */
-  beforeRead?: (tx: Prisma.TransactionClient) => Promise<unknown>;
+  beforeRead?: (tx: Tx) => Promise<unknown>;
 };
 
 const cut = (value: string | null): string | null => (value === null ? null : value.slice(0, FIELD_MAX));
@@ -93,7 +94,7 @@ function toEventRow(r: LakeRow): EventRow {
  * has no read side: a 501). Neither opens a transaction or takes a slot.
  */
 export async function searchEventsWithinLimit(
-  prisma: PrismaClient,
+  db: Db,
   archive: EventArchive,
   tenantId: string,
   query: EventQuery,
@@ -105,43 +106,39 @@ export async function searchEventsWithinLimit(
   const { reader } = archive;
   const timeoutMs = options.timeoutMs ?? HUNT_STATEMENT_TIMEOUT_MS;
   const { from, to } = eventWindow(query, now);
-  return prisma.$transaction(
-    async (tx) => {
-      if (!(await admitSearch(tx, tenantId))) return { status: "busy" } as const;
-      await options.beforeRead?.(tx);
-      const signal = AbortSignal.timeout(timeoutMs);
-      const result = await queryLake(reader, {
-        tenantId,
-        from,
-        to,
-        types: query.types,
-        where: query.where,
-        limit: SEARCH_PAGE_SIZE,
-        order: "desc",
-        includeEvent: false,
-        signal,
-      });
-      // queryLake checks the deadline only before a file: a last file that ran past it (plus the
-      // transaction's margin) would return a page that the commit then loses to an expired
-      // transaction, a 500. Throw the TimeoutError here instead, which is a 504.
-      signal.throwIfAborted();
-      const page: EventPage = {
-        source: "events",
-        truncated: result.truncated,
-        incomplete: result.filesSkipped > 0,
-        from,
-        to,
-        rows: result.rows.map(toEventRow),
-      };
-      if (query.types !== undefined && !result.listingTruncated) {
-        const found = new Set(result.typesFound);
-        const unknown = query.types.filter((t) => !found.has(t));
-        if (unknown.length > 0) page.unknownTypes = unknown;
-      }
-      return { status: "ok", page } as const;
-    },
-    { timeout: timeoutMs + (HUNT_TRANSACTION_TIMEOUT_MS - HUNT_STATEMENT_TIMEOUT_MS) }
-  );
+  return db.transaction(async (tx) => {
+    if (!(await admitSearch(tx, tenantId))) return { status: "busy" } as const;
+    await options.beforeRead?.(tx);
+    const signal = AbortSignal.timeout(timeoutMs);
+    const result = await queryLake(reader, {
+      tenantId,
+      from,
+      to,
+      types: query.types,
+      where: query.where,
+      limit: SEARCH_PAGE_SIZE,
+      order: "desc",
+      includeEvent: false,
+      signal,
+    });
+    // queryLake checks the deadline only before a file: a last file that ran past it would
+    // otherwise return a page late. Throw the TimeoutError here instead, which is a 504.
+    signal.throwIfAborted();
+    const page: EventPage = {
+      source: "events",
+      truncated: result.truncated,
+      incomplete: result.filesSkipped > 0,
+      from,
+      to,
+      rows: result.rows.map(toEventRow),
+    };
+    if (query.types !== undefined && !result.listingTruncated) {
+      const found = new Set(result.typesFound);
+      const unknown = query.types.filter((t) => !found.has(t));
+      if (unknown.length > 0) page.unknownTypes = unknown;
+    }
+    return { status: "ok", page } as const;
+  });
 }
 
 /** Events a run keeps as its sample: one page, as the search shows. */
@@ -185,7 +182,7 @@ export type EventHuntOutcome = { status: "ok"; result: EventHuntResult } | { sta
  * oldest days were not read, where late-archived events with old agent stamps sit).
  */
 export async function runEventHuntWithinLimit(
-  prisma: PrismaClient,
+  db: Db,
   archive: EventArchive,
   tenantId: string,
   query: EventQuery,
@@ -198,38 +195,35 @@ export async function runEventHuntWithinLimit(
   const { reader } = archive;
   const timeoutMs = options.timeoutMs ?? HUNT_STATEMENT_TIMEOUT_MS;
   const { from, to } = eventWindow(query, now);
-  return prisma.$transaction(
-    async (tx) => {
-      if (!(await admitSearch(tx, tenantId))) return { status: "busy" } as const;
-      await options.beforeRead?.(tx);
-      const signal = AbortSignal.timeout(timeoutMs);
-      const found = await queryLake(reader, {
-        tenantId,
-        from,
-        to,
-        types: query.types,
-        where: query.where,
-        limit: MAX_ROWS,
-        order: "desc",
-        includeEvent: false,
-        signal,
-      });
-      signal.throwIfAborted();
-      const fresh =
-        newSince === null
-          ? found.rows.length
-          : found.rows.filter((r) => r.archivedAt.getTime() > newSince.getTime() && r.archivedAt.getTime() <= now.getTime()).length;
-      return {
-        status: "ok",
-        result: {
-          matchCount: found.rows.length,
-          newMatchCount: fresh,
-          sample: found.rows.slice(0, HUNT_EVENT_SAMPLE_SIZE).map(toEventRow),
-          truncated: found.truncated,
-          incomplete: found.filesSkipped > 0,
-        },
-      } as const;
-    },
-    { timeout: timeoutMs + (HUNT_TRANSACTION_TIMEOUT_MS - HUNT_STATEMENT_TIMEOUT_MS) }
-  );
+  return db.transaction(async (tx) => {
+    if (!(await admitSearch(tx, tenantId))) return { status: "busy" } as const;
+    await options.beforeRead?.(tx);
+    const signal = AbortSignal.timeout(timeoutMs);
+    const found = await queryLake(reader, {
+      tenantId,
+      from,
+      to,
+      types: query.types,
+      where: query.where,
+      limit: MAX_ROWS,
+      order: "desc",
+      includeEvent: false,
+      signal,
+    });
+    signal.throwIfAborted();
+    const fresh =
+      newSince === null
+        ? found.rows.length
+        : found.rows.filter((r) => r.archivedAt.getTime() > newSince.getTime() && r.archivedAt.getTime() <= now.getTime()).length;
+    return {
+      status: "ok",
+      result: {
+        matchCount: found.rows.length,
+        newMatchCount: fresh,
+        sample: found.rows.slice(0, HUNT_EVENT_SAMPLE_SIZE).map(toEventRow),
+        truncated: found.truncated,
+        incomplete: found.filesSkipped > 0,
+      },
+    } as const;
+  });
 }

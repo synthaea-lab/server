@@ -41,7 +41,7 @@ describe("hunt.new_matches", () => {
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: new Date(Date.now() - HOUR), event: { cmdline: "powershell -enc SECRET-ARGUMENT" } });
     const hunt = await mkHunt(tenant.id);
     const ch = await channel(tenant.id, [hunt.id]);
-    const run = await runHunt(prisma, hunt, "schedule");
+    const run = await runHunt(db, hunt, "schedule");
     expect(run.newMatchCount).toBe(1);
 
     const rows = await prisma.notification.findMany();
@@ -59,7 +59,7 @@ describe("hunt.new_matches", () => {
     const tenant = await createTestTenant();
     const hunt = await mkHunt(tenant.id);
     await channel(tenant.id, [hunt.id]);
-    expect((await runHunt(prisma, hunt, "schedule")).newMatchCount).toBe(0);
+    expect((await runHunt(db, hunt, "schedule")).newMatchCount).toBe(0);
     expect(await prisma.notification.count()).toBe(0);
   });
 
@@ -71,9 +71,9 @@ describe("hunt.new_matches", () => {
     const otherHunt = await mkHunt(tenant.id, "other");
     await channel(tenant.id, [otherHunt.id]); // lists a different hunt
     await channel(other.id, [hunt.id]); // another tenant's channel naming this hunt
-    await runHunt(prisma, hunt, "manual"); // no detections: nothing new
+    await runHunt(db, hunt, "manual"); // no detections: nothing new
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: new Date(Date.now() - HOUR) });
-    await runHunt(prisma, hunt, "manual"); // a new match, but nobody subscribed
+    await runHunt(db, hunt, "manual"); // a new match, but nobody subscribed
     expect(await prisma.notification.count()).toBe(0);
   });
 
@@ -83,9 +83,9 @@ describe("hunt.new_matches", () => {
     const hunt = await mkHunt(tenant.id);
     await channel(tenant.id, [hunt.id]);
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: new Date(Date.now() - HOUR) });
-    await runHunt(prisma, hunt, "schedule");
+    await runHunt(db, hunt, "schedule");
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: new Date() });
-    await runHunt(prisma, hunt, "schedule");
+    await runHunt(db, hunt, "schedule");
     expect(await prisma.notification.count()).toBe(1);
   });
 
@@ -97,7 +97,7 @@ describe("hunt.new_matches", () => {
     await createTestDetection(tenant.id, agent.id, { technique: "T1059.001", timestamp: new Date(Date.now() - HOUR) });
     const spy = failChannelReads();
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    const run = await runHunt(prisma, hunt, "schedule");
+    const run = await runHunt(db, hunt, "schedule");
     spy.mockRestore();
     log.mockRestore();
     expect(run.error).toBeNull();

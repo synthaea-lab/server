@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { prisma } from "@/lib/prisma";
+import { db } from "@/lib/db";
 import { dueHunts, pruneHuntRuns, runHunt } from "@/lib/hunt/runner";
 
 /** Hunts one call runs, and the time after which it starts no more, so a backlog cannot make one request run for minutes. The rest wait for the next call. */
@@ -22,17 +22,17 @@ export async function GET(req: NextRequest) {
     const denied = await verifyCronRequest(req);
     if (denied) return denied;
 
-    const due = await dueHunts(prisma);
+    const due = await dueHunts(db);
     const deadline = Date.now() + TIME_BUDGET_MS;
     let ran = 0;
     let failed = 0;
     for (const hunt of due.slice(0, MAX_HUNTS_PER_CALL)) {
       if (Date.now() > deadline) break;
-      const run = await runHunt(prisma, hunt, "schedule");
+      const run = await runHunt(db, hunt, "schedule");
       ran += 1;
       if (run.error) failed += 1;
     }
-    const pruned = await pruneHuntRuns(prisma);
+    const pruned = await pruneHuntRuns(db);
     return NextResponse.json({ due: due.length, ran, failed, deferred: due.length - ran, pruned });
   } catch (error) {
     console.error("Run hunts error:", error);

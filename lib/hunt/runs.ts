@@ -1,5 +1,70 @@
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { and, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { QueryBuilder } from "drizzle-orm/pg-core";
+import type { Executor } from "@/lib/db";
+import { huntRuns, hunts } from "@/lib/db/schema";
 import type { RunLike } from "@/lib/hunt/view";
+
+/** A row of `hunt_runs`. */
+export type HuntRun = typeof huntRuns.$inferSelect;
+
+/**
+ * The columns of a run the history lists: every one except `sampleEvents`. A run's event sample is up
+ * to 50 rows of typed columns (about 100 KB), so a history of 100 runs would carry about 10 MB; the
+ * page shows one sample and reads it on its own.
+ */
+const HUNT_RUN_HISTORY_COLUMNS = {
+  id: huntRuns.id,
+  huntId: huntRuns.huntId,
+  tenantId: huntRuns.tenantId,
+  startedAt: huntRuns.startedAt,
+  finishedAt: huntRuns.finishedAt,
+  queryVersion: huntRuns.queryVersion,
+  query: huntRuns.query,
+  matchCount: huntRuns.matchCount,
+  newMatchCount: huntRuns.newMatchCount,
+  sampleDetectionIds: huntRuns.sampleDetectionIds,
+  error: huntRuns.error,
+  trigger: huntRuns.trigger,
+  truncated: huntRuns.truncated,
+  incomplete: huntRuns.incomplete,
+};
+
+/** A run as the history lists it: without its event sample. */
+export type HistoryRun = Omit<HuntRun, "sampleEvents">;
+
+/** The hunt's newest `limit` runs, newest first, without their event samples. */
+export function findRunHistory(db: Executor, tenantId: string, huntId: string, limit: number): Promise<HistoryRun[]> {
+  return db
+    .select(HUNT_RUN_HISTORY_COLUMNS)
+    .from(huntRuns)
+    .where(and(eq(huntRuns.huntId, huntId), eq(huntRuns.tenantId, tenantId)))
+    .orderBy(desc(huntRuns.startedAt))
+    .limit(limit);
+}
+
+/** The events a run sampled, as stored; none when the run is not the tenant's. */
+export async function findRunSampleEvents(db: Executor, tenantId: string, runId: string): Promise<unknown> {
+  const [run] = await db
+    .select({ sampleEvents: huntRuns.sampleEvents })
+    .from(huntRuns)
+    .where(and(eq(huntRuns.id, runId), eq(huntRuns.tenantId, tenantId)))
+    .limit(1);
+  return run?.sampleEvents;
+}
+
+/**
+ * The hunt's newest run that produced a result: finished, without an error. A run still going, or
+ * one that never finished, has nothing to compare with and is never taken for it.
+ */
+export async function findLatestResultRun(db: Executor, hunt: { id: string; tenantId: string }): Promise<HuntRun | undefined> {
+  const [run] = await db
+    .select()
+    .from(huntRuns)
+    .where(and(eq(huntRuns.huntId, hunt.id), eq(huntRuns.tenantId, hunt.tenantId), isNotNull(huntRuns.finishedAt), isNull(huntRuns.error)))
+    .orderBy(desc(huntRuns.startedAt))
+    .limit(1);
+  return run;
+}
 
 /**
  * What the hunt list shows of each hunt's runs (#61): the newest run, which says what is
@@ -13,50 +78,50 @@ export type HuntRunSummary = {
   result: { startedAt: Date; matchCount: number; newMatchCount: number } | null;
 };
 
-type Row = {
-  huntId: string;
-  latestStartedAt: Date | null;
-  latestFinishedAt: Date | null;
-  latestError: string | null;
-  resultStartedAt: Date | null;
-  matchCount: number | null;
-  newMatchCount: number | null;
-};
+/** Builds the lateral subqueries `newestRunsByHunt` joins; they run as part of its statement. */
+const subquery = new QueryBuilder();
 
-export async function newestRunsByHunt(
-  db: Pick<PrismaClient, "$queryRaw">,
-  tenantId: string,
-  huntIds: string[]
-): Promise<Map<string, HuntRunSummary>> {
+/** The hunt's runs, newest first; `resultsOnly` keeps the finished ones without an error. */
+function newestRunOf(name: string, resultsOnly: boolean) {
+  return subquery
+    .select({
+      huntId: huntRuns.huntId,
+      startedAt: huntRuns.startedAt,
+      finishedAt: huntRuns.finishedAt,
+      error: huntRuns.error,
+      matchCount: huntRuns.matchCount,
+      newMatchCount: huntRuns.newMatchCount,
+    })
+    .from(huntRuns)
+    .where(
+      and(
+        eq(huntRuns.huntId, hunts.id),
+        eq(huntRuns.tenantId, hunts.tenantId),
+        resultsOnly ? isNotNull(huntRuns.finishedAt) : undefined,
+        resultsOnly ? isNull(huntRuns.error) : undefined
+      )
+    )
+    .orderBy(desc(huntRuns.startedAt))
+    .limit(1)
+    .as(name);
+}
+
+export async function newestRunsByHunt(db: Executor, tenantId: string, huntIds: string[]): Promise<Map<string, HuntRunSummary>> {
   const summaries = new Map<string, HuntRunSummary>();
   if (huntIds.length === 0) return summaries;
-  const rows = await db.$queryRaw<Row[]>(Prisma.sql`
-    SELECT h.id AS "huntId",
-           l.started_at AS "latestStartedAt", l.finished_at AS "latestFinishedAt", l.error AS "latestError",
-           g.started_at AS "resultStartedAt", g.match_count AS "matchCount", g.new_match_count AS "newMatchCount"
-    FROM hunts h
-    LEFT JOIN LATERAL (
-      SELECT started_at, finished_at, error FROM hunt_runs
-      WHERE hunt_id = h.id AND tenant_id = h.tenant_id
-      ORDER BY started_at DESC LIMIT 1
-    ) l ON true
-    LEFT JOIN LATERAL (
-      SELECT started_at, match_count, new_match_count FROM hunt_runs
-      WHERE hunt_id = h.id AND tenant_id = h.tenant_id AND finished_at IS NOT NULL AND error IS NULL
-      ORDER BY started_at DESC LIMIT 1
-    ) g ON true
-    WHERE h.tenant_id = ${tenantId} AND h.id IN (${Prisma.join(huntIds)})
-  `);
-  for (const row of rows) {
-    summaries.set(row.huntId, {
-      latest: row.latestStartedAt
-        ? { startedAt: row.latestStartedAt, finishedAt: row.latestFinishedAt, error: row.latestError }
-        : null,
-      result:
-        row.resultStartedAt && row.matchCount !== null && row.newMatchCount !== null
-          ? { startedAt: row.resultStartedAt, matchCount: row.matchCount, newMatchCount: row.newMatchCount }
-          : null,
-    });
-  }
+  const latest = newestRunOf("latest", false);
+  const result = newestRunOf("result", true);
+  const rows = await db
+    .select({
+      huntId: hunts.id,
+      latest: { startedAt: latest.startedAt, finishedAt: latest.finishedAt, error: latest.error },
+      result: { startedAt: result.startedAt, matchCount: result.matchCount, newMatchCount: result.newMatchCount },
+    })
+    .from(hunts)
+    .leftJoinLateral(latest, eq(latest.huntId, hunts.id))
+    .leftJoinLateral(result, eq(result.huntId, hunts.id))
+    .where(and(eq(hunts.tenantId, tenantId), inArray(hunts.id, huntIds)));
+  // A hunt with no run (or no result) has the joined side's columns all null: Drizzle gives it as null.
+  for (const row of rows) summaries.set(row.huntId, { latest: row.latest, result: row.result });
   return summaries;
 }
