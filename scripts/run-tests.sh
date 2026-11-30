@@ -25,8 +25,7 @@ echo "Starting test database..."
 "${COMPOSE[@]}" up -d --wait --wait-timeout 60
 
 echo "Creating the schema..."
-# `db push`: prisma/migrations is gitignored, so `migrate deploy` has nothing to apply.
-npx prisma db push --skip-generate --accept-data-loss
+npm run db:migrate
 
 echo ""
 echo "Running unit tests..."

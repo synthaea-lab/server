@@ -25,8 +25,8 @@ The standalone output is served by `node server.js`, not by `next start`.
 outside Docker after `npm run build`: it copies the static assets and `public/` next to the
 standalone server, as the image does, then starts it.
 
-The `runner` image does not apply the schema. Run `npx prisma db push` against its database from
-a build environment first ([Data model](data-model.md#applying-the-schema)).
+The `runner` image does not apply the schema. Run `npm run db:migrate` against its database from
+a build environment before starting a new version ([Data model](data-model.md#applying-the-schema)).
 
 ## The Compose stack
 
@@ -35,7 +35,7 @@ a build environment first ([Data model](data-model.md#applying-the-schema)).
 | Service | Image | Role | Published on the host |
 | --- | --- | --- | --- |
 | `postgres` | `postgres:15-alpine` | Database, with a `pg_isready` health check and a named volume `postgres_data` | `5432` |
-| `server` | `dev` stage of the Dockerfile | Pushes the schema (`prisma db push --skip-generate`), then runs `next dev`. Starts once `postgres` is healthy. | Nothing; port 3000 inside the network |
+| `server` | `dev` stage of the Dockerfile | Applies the migrations (`npm run db:migrate`), then runs `next dev`. Starts once `postgres` is healthy. | Nothing; port 3000 inside the network |
 | `proxy` | `nginx:alpine` | Terminates TLS and mTLS on 8443 | `8443` |
 
 The `server` service bind-mounts the repository at `/app` (with anonymous volumes over

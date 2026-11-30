@@ -89,10 +89,9 @@ jobs:
         run: npm run typecheck
       - name: lint
         run: npm run lint
-      # `db push`, not `migrate`: server/.gitignore excludes prisma/migrations, so
-      # there are none to apply. A fresh database each run makes data loss moot.
+      # The migrations under drizzle/, the same path every environment takes.
       - name: create the schema
-        run: npx prisma db push --skip-generate --accept-data-loss
+        run: npm run db:migrate
       - name: unit tests
         run: npx vitest run tests/unit
       # One file at a time (`fileParallelism: false` in vitest.config.ts, #541):

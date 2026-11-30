@@ -36,7 +36,7 @@ npx vitest run tests/unit                     # anywhere, no database
 
 docker compose -f docker-compose.test.yml up -d --wait
 DATABASE_URL="postgresql://synthaea:synthaea_test@localhost:5433/synthaea_test" \
-  npx prisma db push --skip-generate --accept-data-loss
+  npm run db:migrate
 npm run test:integration                      # vitest run tests/integration
 docker compose -f docker-compose.test.yml down --volumes
 ```

@@ -86,19 +86,22 @@ and a session's `activeOrganizationId` is used as the tenant id.
 
 ## Applying the schema
 
-There are no migration files: `prisma/migrations/` is ignored by Git, and every environment
-applies the schema with `prisma db push`.
+The schema is [`lib/db/schema.ts`](../lib/db/schema.ts) (Drizzle), and every environment gets it
+from the migrations under [`drizzle/`](../drizzle), applied in order by `npm run db:migrate`
+([`scripts/db-migrate.mjs`](../scripts/db-migrate.mjs)): the Compose stack before it starts the
+application, CI and [`scripts/run-tests.sh`](../scripts/run-tests.sh) on their fresh test database,
+a deployment before it starts the new version.
 
-- The Compose stack runs `npx prisma db push --skip-generate` before starting the application.
-- CI and [`scripts/run-tests.sh`](../scripts/run-tests.sh) push the schema to a fresh test
-  database with `--accept-data-loss`.
-- Outside Docker, run `npx prisma db push` after changing the schema, and `npx prisma generate`
-  to update the client. In the Compose stack, rebuild the image (`docker compose build server`)
-  so the client inside it matches.
-
-A change that cannot be applied without losing data stops `db push` unless `--accept-data-loss`
-is given. Because there is no migration path, upgrading a server with data in it may require
-resetting the database; this is part of what "alpha" means for the server.
+- **Changing the schema.** Edit `lib/db/schema.ts`, run `npm run db:generate` to write the next
+  migration, read the SQL it wrote, and commit both. A new non-null column on a table with rows
+  needs a default.
+- **The baseline.** `drizzle/0000_baseline.sql` is the schema as Prisma had built it, taken with
+  `drizzle-kit pull`: applied to an empty database it gives the same schema, object for object.
+  A database built before the migrations (by `prisma db push`) is adopted: its tables are kept and
+  the baseline recorded as applied. One older than the baseline is refused, with the one command
+  to bring it up to date first.
+- **During the move from Prisma.** Prisma still reads and writes the modules not moved yet, so
+  `prisma/schema.prisma` must stay the same schema: no schema change lands until the move is done.
 
 At start-up the server checks that the `decoy_tokens` table exists and logs an error if it does
 not ([`checkDecoyTable`](../lib/ingest/decoy.ts)), since a missing table would otherwise only show when

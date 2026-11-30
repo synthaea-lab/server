@@ -35,9 +35,9 @@ docker compose up --build
 
 These are development keys. Do not reuse them anywhere else, and do not commit them.
 
-The server creates its database schema at startup with `prisma db push`; there is no migration
-history. After editing `prisma/schema.prisma`, rebuild the image (`docker compose build server`) so
-the Prisma client inside the container matches the new schema.
+The server applies its schema migrations (`drizzle/`) at startup with `npm run db:migrate`. After
+pulling a change that adds a migration, restart the `server` service; after a dependency change,
+rebuild its image (`docker compose build server`).
 
 Check that the stack answers through the proxy:
 
@@ -229,7 +229,7 @@ The application also runs directly on Node.js 20 against any PostgreSQL 15 datab
 ```bash
 cp .env.example .env        # then edit DATABASE_URL and the secrets
 npm ci
-npx prisma db push
+npm run db:migrate
 npm run dev
 ```
 
