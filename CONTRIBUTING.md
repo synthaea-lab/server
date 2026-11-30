@@ -46,7 +46,7 @@ create the schema, then run them:
 ```bash
 docker compose -f docker-compose.test.yml up -d
 DATABASE_URL="postgresql://synthaea:synthaea_test@localhost:5433/synthaea_test" \
-  npx prisma db push --skip-generate --accept-data-loss
+  npm run db:migrate
 npm run test:integration
 ```
 
@@ -69,9 +69,9 @@ repositories, and the helpers.
 - **Tenants and organizations share an id.** A session's `activeOrganizationId` is the tenant id.
   Tenants are created only through `provisionTenant` (`lib/access/tenant-provisioning.ts`), which creates
   both rows together; better-auth's own organization creation and deletion are disabled.
-- **Schema changes.** The schema is applied with `prisma db push`; there are no migration files.
-  The better-auth tables are Prisma models, and an integration test fails if a better-auth upgrade
-  needs a field the schema lacks.
+- **Schema changes.** The schema is `lib/db/schema.ts`; a change comes with the migration
+  `npm run db:generate` writes under `drizzle/` (docs/data-model.md). An integration test fails if
+  a better-auth upgrade needs a field the schema lacks.
 - **Module notes.** When a change alters what a functional area does, update its notes in the
   matching directory (`hunt/README.md`, `datalake/README.md`, ...).
 

@@ -44,9 +44,8 @@ services:
       - .:/app:z
       - /app/node_modules
       - /app/.next
-    # `db push`, not `migrate deploy`: server/.gitignore excludes prisma/migrations, so a
-    # clone has none to apply (CI does the same, .github/workflows/server.yml).
-    command: sh -c "npx prisma db push --skip-generate && npm run dev"
+    # The migrations under drizzle/, as CI applies them (.github/workflows/server.yml).
+    command: sh -c "npm run db:migrate && npm run dev"
 
   # mTLS terminating proxy (nginx)
   proxy:

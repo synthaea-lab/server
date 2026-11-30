@@ -24,7 +24,7 @@ Two ways to run the application:
 
   ```bash
   cp .env.example .env          # set DATABASE_URL and the secrets
-  npx prisma db push
+  npm run db:migrate
   npm run dev                   # http://localhost:3000
   ```
 
@@ -112,7 +112,7 @@ local run needs it).
 
 ### A schema field
 
-Edit [`prisma/schema.prisma`](../prisma/schema.prisma), then `npx prisma db push` and
-`npx prisma generate`. A new non-null column on a table with rows needs a default. There is no
-migration file to write ([Data model](data-model.md#applying-the-schema)). In the Compose stack,
-rebuild the `server` image afterwards.
+Edit [`lib/db/schema.ts`](../lib/db/schema.ts), run `npm run db:generate`, read the migration it
+writes under `drizzle/`, and commit both ([Data model](data-model.md#applying-the-schema)). A new
+non-null column on a table with rows needs a default. While Prisma is still in use, no schema
+change lands (the two schemas must stay the same).
