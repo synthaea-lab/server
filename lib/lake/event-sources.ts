@@ -13,11 +13,25 @@ const WHITESPACE = /\s/;
 
 /**
  * The source text of each element of the body's top-level `events` array, in order, or null when the
- * body has none. The body must already be valid JSON (the route parsed it); like `JSON.parse`, the
- * last `events` key wins.
+ * body has none. The body must already be valid JSON (the route parsed it). It reads keys as
+ * `JSON.parse` does, so the two always agree on which array is the events: a key is compared once
+ * its escapes are decoded (`"\u0065vents"` is `events`), and the last `events` key wins, even when
+ * its value is not an array. A hostile agent once could have the lake archive one list while
+ * detection ran on another, with a second, escaped `events` key.
  */
 export function eventSources(raw: string): string[] | null {
   return new EventsScanner(raw).scan();
+}
+
+/** Whether a string token, quotes included, is the key `events` once its escapes are decoded. */
+function isEventsKey(token: string): boolean {
+  if (token === '"events"') return true;
+  if (!token.includes("\\")) return false;
+  try {
+    return JSON.parse(token) === "events";
+  } catch {
+    return false;
+  }
 }
 
 /** +1 for an opening bracket, -1 for a closing one, 0 for anything else. */
@@ -43,7 +57,8 @@ class EventsScanner {
     let depth = 0;
     while (this.at < this.raw.length) {
       if (this.raw[this.at] === '"') {
-        found = this.readString(depth === 1) ?? found;
+        const key = this.readString(depth === 1);
+        if (key.isEvents) found = key.elements;
       } else {
         depth += nesting(this.raw[this.at]);
         this.at += 1;
@@ -53,25 +68,29 @@ class EventsScanner {
   }
 
   /**
-   * Reads past the string at `at`. When it is a top-level `"events"` key whose value is an array,
-   * reads past the array too and returns its elements; otherwise returns null and stops right after
-   * the string.
+   * Reads past the string at `at`. When it is a top-level `events` key, says so, and when its value
+   * is an array reads past the array too and returns its elements (null for any other value, which
+   * stops right after the key).
    */
-  private readString(topLevel: boolean): string[] | null {
+  private readString(topLevel: boolean): { isEvents: false } | { isEvents: true; elements: string[] | null } {
     const start = this.at;
     this.skipString();
-    if (!topLevel || this.raw.slice(start, this.at) !== '"events"') return null;
+    if (!topLevel || !isEventsKey(this.raw.slice(start, this.at))) return { isEvents: false };
     const afterKey = this.at;
-    const elements = this.readEventsValue();
+    // A key is followed by `:`; the same text as a value (`"kind":"events"`) is not one.
+    this.skipWhitespace();
+    if (this.raw[this.at] !== ":") {
+      this.at = afterKey;
+      return { isEvents: false };
+    }
+    this.at += 1;
+    const elements = this.readEventsArray();
     if (elements === null) this.at = afterKey;
-    return elements;
+    return { isEvents: true, elements };
   }
 
-  /** After an `"events"` string: the elements of the array it is the key of, or null when it is not such a key. */
-  private readEventsValue(): string[] | null {
-    this.skipWhitespace();
-    if (this.raw[this.at] !== ":") return null;
-    this.at += 1;
+  /** After an `events` key's colon: the elements of its value when it is an array, else null. */
+  private readEventsArray(): string[] | null {
     this.skipWhitespace();
     if (this.raw[this.at] !== "[") return null;
     const elements = this.readArrayElements();

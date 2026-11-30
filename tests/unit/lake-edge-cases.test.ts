@@ -25,8 +25,22 @@ describe("eventSources at the edges", () => {
     expect(eventSources('["events",1]')).toBeNull();
   });
 
-  it("keeps the earlier array when a later events key is not an array", () => {
-    expect(eventSources('{"events":[1],"events":null}')).toEqual(["1"]);
+  // eventSources must agree with JSON.parse on which array is the events, or the lake archives
+  // one list while detection ran on another (found 2026-11-30).
+  it("lets the last events key win, as JSON.parse does, even when its value is not an array", () => {
+    const raw = '{"events":[1],"events":null}';
+    expect(JSON.parse(raw).events).toBeNull();
+    expect(eventSources(raw)).toBeNull();
+  });
+
+  it("reads an escaped events key as the events key, as JSON.parse does", () => {
+    const raw = '{"events":[{"type":"a"}],"\\u0065vents":[{"type":"b"}]}';
+    expect(JSON.parse(raw).events).toEqual([{ type: "b" }]);
+    expect(eventSources(raw)).toEqual(['{"type":"b"}']);
+  });
+
+  it("does not take an escaped value spelled events for the key", () => {
+    expect(eventSources('{"events":[1],"kind":"\\u0065vents"}')).toEqual(["1"]);
   });
 
   it("keeps literals, nested arrays and escaped quotes as their exact text", () => {
