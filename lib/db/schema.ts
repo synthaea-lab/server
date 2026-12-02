@@ -1128,9 +1128,19 @@ export const agents = pgTable(
     createdAt: timestamp("created_at", { precision: 3, mode: "date" })
       .default(sql`CURRENT_TIMESTAMP`)
       .notNull(),
+    // The certificate the server issued for this agent, when it issues one. Null on a row created
+    // by the admin-registration path (which only reserves an enrollment id); set when the agent
+    // enrols and the server signs its CSR. `certStatus` is "none" until issuance, then "active",
+    // then "revoked"; the fingerprint is the SHA-256 of the DER, for matching and revocation.
+    certSerial: text("cert_serial"),
+    certFingerprint: text("cert_fingerprint"),
+    certIssuedAt: timestamp("cert_issued_at", { precision: 3, mode: "date" }),
+    certNotAfter: timestamp("cert_not_after", { precision: 3, mode: "date" }),
+    certStatus: text("cert_status").default("none").notNull(),
   },
   (table) => [
     index("agents_enrollment_id_idx").using("btree", table.enrollmentId.asc().nullsLast()),
+    uniqueIndex("agents_cert_fingerprint_key").using("btree", table.certFingerprint.asc().nullsLast()),
     uniqueIndex("agents_enrollment_id_key").using("btree", table.enrollmentId.asc().nullsLast()),
     index("agents_tenant_id_last_seen_idx").using(
       "btree",
@@ -1152,6 +1162,46 @@ export const agents = pgTable(
       columns: [table.tenantId],
       foreignColumns: [tenants.id],
       name: "agents_tenant_id_fkey",
+    })
+      .onUpdate("cascade")
+      .onDelete("cascade"),
+  ],
+);
+
+/**
+ * A bearer token an admin mints so a host can enrol itself: the agent presents it once to
+ * `POST /api/v1/enroll`, the server picks the enrollment id and signs the agent's CSR. The token
+ * is the whole credential for that unauthenticated route, so it is stored only as a SHA-256 hash
+ * (the plaintext is shown to the admin once, at mint), and it is bounded three ways — it expires,
+ * it has a use cap, and it can be revoked. A new agent lands in `ring`.
+ */
+export const enrollmentTokens = pgTable(
+  "enrollment_tokens",
+  {
+    id: text()
+      .primaryKey()
+      .notNull()
+      .$defaultFn(() => randomUUID()),
+    tenantId: text("tenant_id").notNull(),
+    tokenHash: text("token_hash").notNull(),
+    ring: text().default("prod").notNull(),
+    label: text(),
+    maxUses: integer("max_uses").notNull(),
+    usedCount: integer("used_count").default(0).notNull(),
+    expiresAt: timestamp("expires_at", { precision: 3, mode: "date" }).notNull(),
+    createdBy: text("created_by").notNull(),
+    createdAt: timestamp("created_at", { precision: 3, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    revokedAt: timestamp("revoked_at", { precision: 3, mode: "date" }),
+  },
+  (table) => [
+    uniqueIndex("enrollment_tokens_token_hash_key").using("btree", table.tokenHash.asc().nullsLast()),
+    index("enrollment_tokens_tenant_id_idx").using("btree", table.tenantId.asc().nullsLast()),
+    foreignKey({
+      columns: [table.tenantId],
+      foreignColumns: [tenants.id],
+      name: "enrollment_tokens_tenant_id_fkey",
     })
       .onUpdate("cascade")
       .onDelete("cascade"),

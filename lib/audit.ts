@@ -13,6 +13,7 @@ export type AuditAction =
   | "content.release.rollback"
   | "corpus.version.finalize"
   | "enrollment.create"
+  | "enrollment.token.mint"
   | "notify.channel.create"
   | "notify.channel.delete"
   | "notify.channel.disable"

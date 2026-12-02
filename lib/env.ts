@@ -85,6 +85,19 @@ export function cronSecret(env: Environment): string | undefined {
 }
 
 /**
+ * The PEM of the enrollment CA certificate (`ENROLLMENT_CA_CERT_PEM`) and its private key
+ * (`ENROLLMENT_CA_KEY_PEM`). `undefined` when either is unset or empty: the server issues no agent
+ * certificate then and fails closed, exactly as an unprovisioned response-policy signer arms nothing.
+ */
+export function enrollmentCaCertificatePem(env: Environment): string | undefined {
+  return env.ENROLLMENT_CA_CERT_PEM || undefined;
+}
+
+export function enrollmentCaPrivateKeyPem(env: Environment): string | undefined {
+  return env.ENROLLMENT_CA_KEY_PEM || undefined;
+}
+
+/**
  * The `auth_user.id` values allowed to act before a tenant exists (`PLATFORM_OPERATOR_USER_IDS`,
  * comma-separated, entries trimmed, empty entries dropped). Unset or empty is an empty list: nobody is allowed.
  */
