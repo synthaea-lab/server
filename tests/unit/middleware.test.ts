@@ -135,6 +135,22 @@ describe("middleware identity headers", () => {
     }
   });
 
+  it("serves the two agent enrol paths without a session and nothing else under /api/v1/enroll", async () => {
+    // Regression (lab enrol round-trip): the enrol and renew routes landed in #137 with their
+    // nginx locations but were not on the public list, so behind nginx an agent got a 307 to
+    // /login and could never bootstrap. The handlers were tested directly and never met the
+    // middleware. The admin mint route /api/enrollment/tokens must stay behind the session check.
+    getSession.mockResolvedValue(null);
+    for (const path of ["/api/v1/enroll", "/api/v1/enroll/renew"]) {
+      const res = await middleware(spoofedRequest(path));
+      expect(res.headers.get("location"), path).toBeNull();
+    }
+    for (const path of ["/api/v1/enrollx", "/api/v1/enroll/extra", "/api/enrollment/tokens"]) {
+      const res = await middleware(spoofedRequest(path));
+      expect(res.headers.get("location"), path).toContain("/login");
+    }
+  });
+
   it("injects the session identity on protected routes", async () => {
     getSession.mockResolvedValue({
       session: { activeOrganizationId: "own-tenant" },
