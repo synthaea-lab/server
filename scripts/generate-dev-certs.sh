@@ -20,7 +20,13 @@ SANS="DNS:localhost,IP:127.0.0.1,IP:::1${DEV_CERT_SANS:+,$DEV_CERT_SANS}"
 mkdir -p $CERTS_DIR
 
 echo "==> Generating CA certificate..."
+# The CA key is ECDSA P-256, not openssl's RSA default: this same CA doubles as the enrollment
+# CA (lib/enrollment/ca.ts), which signs agent CSRs with ECDSA/SHA-256 to match the P-256 keypair
+# the agent generates — one signature algorithm covers both sides. An ECDSA CA signs the RSA
+# server and client leaves below just as well (the CA's signature algorithm is independent of the
+# subject's key type).
 openssl req -new -x509 -days 3650 -nodes \
+  -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
   -out $CERTS_DIR/ca.crt \
   -keyout $CERTS_DIR/ca.key \
   -subj "/C=US/ST=Dev/L=Dev/O=Synthaea/OU=Dev/CN=Synthaea Dev CA" \
