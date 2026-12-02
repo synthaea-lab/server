@@ -39,6 +39,13 @@ const PUBLIC_EXACT_PATHS: ReadonlySet<string> = new Set([
   // credential, checked by the handlers (`authenticateAgent`); no browser session exists.
   "/api/snapshot/manifest",
   "/api/snapshot/artifact",
+  // Agent bootstrap enrolment: the host has no browser session and no client certificate yet.
+  // The handler authenticates it with the nginx proxy secret and a one-time enrollment token
+  // (`verifyProxyAuth` + `consumeEnrollmentToken`). Exact path, so the admin mint route
+  // `/api/enrollment/tokens` stays behind the session check. Renewal is reached the same way,
+  // its handler authenticating the agent's presented certificate (`authenticateAgent`).
+  "/api/v1/enroll",
+  "/api/v1/enroll/renew",
   "/api/health",
   "/login",
   "/",
