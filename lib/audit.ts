@@ -13,6 +13,8 @@ export type AuditAction =
   | "content.release.rollback"
   | "corpus.version.finalize"
   | "enrollment.create"
+  | "enrollment.renew"
+  | "enrollment.self"
   | "enrollment.token.mint"
   | "notify.channel.create"
   | "notify.channel.delete"
@@ -36,6 +38,13 @@ export type AuditDetail =
   | null
   | readonly AuditDetail[]
   | { readonly [key: string]: AuditDetail | undefined };
+
+/**
+ * The audit actor for an action no human initiated: a scheduler run, or a host enrolling or
+ * renewing its own certificate with a token rather than a session. Recorded in `userId` where a
+ * session would otherwise supply a user id.
+ */
+export const SYSTEM_ACTOR = "system";
 
 export interface AuditEntry {
   tenantId: string;

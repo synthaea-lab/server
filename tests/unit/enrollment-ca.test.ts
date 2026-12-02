@@ -2,43 +2,13 @@ import "reflect-metadata";
 import { describe, it, expect, beforeAll } from "vitest";
 import * as x509 from "@peculiar/x509";
 import { loadEnrollmentCa, enrollmentCaMaterial, CaUnprovisionedError, CsrInvalidError } from "@/lib/enrollment/ca";
-
-const algorithm: EcKeyGenParams = { name: "ECDSA", namedCurve: "P-256" };
-const signing: EcdsaParams = { name: "ECDSA", hash: "SHA-256" };
-
-/** A throwaway CA, as `scripts/generate-dev-certs.sh` makes for the lab, but in memory. */
-async function devCa(): Promise<{ env: Record<string, string>; certificate: x509.X509Certificate }> {
-  x509.cryptoProvider.set(globalThis.crypto);
-  const keys = (await crypto.subtle.generateKey(algorithm, true, ["sign", "verify"])) as CryptoKeyPair;
-  const certificate = await x509.X509CertificateGenerator.createSelfSigned({
-    serialNumber: "01",
-    name: "CN=Synthaea Enrollment CA,O=Synthaea",
-    notBefore: new Date(),
-    notAfter: new Date(Date.now() + 3650 * 864e5),
-    signingAlgorithm: signing,
-    keys,
-    extensions: [new x509.BasicConstraintsExtension(true, undefined, true)],
-  });
-  const keyPkcs8 = await crypto.subtle.exportKey("pkcs8", keys.privateKey);
-  const env = {
-    ENROLLMENT_CA_CERT_PEM: certificate.toString("pem"),
-    ENROLLMENT_CA_KEY_PEM: x509.PemConverter.encode(keyPkcs8, "PRIVATE KEY"),
-  };
-  return { env, certificate };
-}
-
-/** A CSR, as the agent's rcgen produces at enrolment: an ECDSA keypair signing its own request. */
-async function agentCsr(subject = "CN=unenrolled"): Promise<string> {
-  const keys = (await crypto.subtle.generateKey(algorithm, true, ["sign", "verify"])) as CryptoKeyPair;
-  const csr = await x509.Pkcs10CertificateRequestGenerator.create({ name: subject, keys, signingAlgorithm: signing });
-  return csr.toString("pem");
-}
+import { devEnrollmentCa, agentCsr } from "../helpers/enrollment-crypto";
 
 describe("enrollment CA", () => {
-  let ca: Awaited<ReturnType<typeof devCa>>;
+  let ca: Awaited<ReturnType<typeof devEnrollmentCa>>;
 
   beforeAll(async () => {
-    ca = await devCa();
+    ca = await devEnrollmentCa();
   });
 
   it("signs a CSR into a client certificate whose subject is the server-chosen enrollment id", async () => {
