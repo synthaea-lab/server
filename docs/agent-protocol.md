@@ -35,16 +35,17 @@ answers:
 | `401` / `403` | No session with an active tenant / the caller is not an owner or admin. |
 
 `enrollment_id` is unique across all tenants, so one certificate CN can only ever name one
-agent. Today the server does not issue certificates: the CA that signs agent certificates is the
-one nginx is configured with ([Deployment](deployment.md#certificates)), and an operator places a
-certificate with the registered CN on the host. An agent whose certificate the proxy accepts but
-whose CN is not enrolled gets `403 Agent not enrolled` on every endpoint.
+agent. A certificate reaches the host one of two ways: an operator places one with the registered
+CN by hand (the CA nginx is configured with, [Deployment](deployment.md#certificates)), or the host
+enrols itself and the server issues one (next section). Either way, an agent whose certificate the
+proxy accepts but whose CN is not enrolled gets `403 Agent not enrolled` on every endpoint.
 
 ### Issuing certificates
 
-The server is gaining its own issuance, so a host can enrol itself instead of an operator placing
-a certificate by hand (roadmap M8). The parts below are built; the `POST /api/v1/enroll` endpoint
-that ties them together is the next step and is not wired yet.
+The server issues its own certificates, so a host can enrol itself instead of an operator placing
+a certificate by hand (roadmap M8). The CA and token primitives below back three routes: a host
+bootstraps at `POST /api/v1/enroll`, renews at `POST /api/v1/enroll/renew`, and an admin mints the
+token the host needs at `POST /api/enrollment/tokens`.
 
 - **A per-deployment CA** ([`lib/enrollment/ca.ts`](../lib/enrollment/ca.ts)). The server holds one
   CA and signs the certificate-signing request an agent presents, choosing the subject itself — the
@@ -59,6 +60,27 @@ that ties them together is the next step and is not wired yet.
   unauthenticated route, so it is stored only as a SHA-256 hash — the plaintext is shown once, at
   mint — and bounded three ways: it expires, it has a use cap, and it can be revoked. Consuming a
   use is a single conditional `UPDATE`, so two hosts racing on the last use cannot both win.
+
+The routes:
+
+- **`POST /api/v1/enroll`** ([`app/api/v1/enroll/route.ts`](../app/api/v1/enroll/route.ts)) — the one
+  agent route reachable **without** a client certificate, because the host does not have one yet. It
+  is authenticated by the enrollment token in its body (`{ token, csr, hostname?, version? }`); nginx
+  still requires the proxy secret, so it cannot be reached except through the proxy. The server
+  ignores the CSR's subject and assigns the CN itself (`agent-<32 hex>`), consumes one token use, and
+  inserts the `agents` row with the certificate's identity recorded on it. Returns `201` with the
+  agent id, enrollment id, ring, the issued `certificatePem`, the `caCertificatePem` it chains to,
+  and the expiry; `401` for a rejected token, `400` for a bad CSR, `503` when no CA is provisioned
+  (the CA is loaded before a use is spent, so an unprovisioned CA never burns a token).
+- **`POST /api/v1/enroll/renew`** ([`app/api/v1/enroll/renew/route.ts`](../app/api/v1/enroll/renew/route.ts))
+  — an already-enrolled host renews before expiry. Unlike bootstrap it authenticates with the
+  certificate it already holds (mTLS), so nginx requires a client certificate here. The renewed
+  certificate keeps the agent's enrollment id (the CN of the presented certificate), so identity is
+  unbroken. Body `{ csr }`; returns `200` with the new `certificatePem` and its `notAfter`.
+- **`POST /api/enrollment/tokens`** ([`app/api/enrollment/tokens/route.ts`](../app/api/enrollment/tokens/route.ts))
+  — a tenant `owner`/`admin` mints a token (`{ ring?, maxUses?, ttlSeconds?, label? }`, defaulting to
+  the prod ring, one use, a one-day expiry). Returns `201` with the token id, the plaintext token
+  (shown once), and its expiry.
 
 **Why it is built this way.** Issuing certificates keeps the certificate's CN under the server's
 control (the agent cannot choose its own identity) and lets a host enrol unattended with nothing
