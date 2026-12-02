@@ -35,9 +35,38 @@ answers:
 | `401` / `403` | No session with an active tenant / the caller is not an owner or admin. |
 
 `enrollment_id` is unique across all tenants, so one certificate CN can only ever name one
-agent. The server does not issue certificates: the CA that signs agent certificates is the one
-nginx is configured with ([Deployment](deployment.md#certificates)). An agent whose certificate
-the proxy accepts but whose CN is not enrolled gets `403 Agent not enrolled` on every endpoint.
+agent. Today the server does not issue certificates: the CA that signs agent certificates is the
+one nginx is configured with ([Deployment](deployment.md#certificates)), and an operator places a
+certificate with the registered CN on the host. An agent whose certificate the proxy accepts but
+whose CN is not enrolled gets `403 Agent not enrolled` on every endpoint.
+
+### Issuing certificates
+
+The server is gaining its own issuance, so a host can enrol itself instead of an operator placing
+a certificate by hand (roadmap M8). The parts below are built; the `POST /api/v1/enroll` endpoint
+that ties them together is the next step and is not wired yet.
+
+- **A per-deployment CA** ([`lib/enrollment/ca.ts`](../lib/enrollment/ca.ts)). The server holds one
+  CA and signs the certificate-signing request an agent presents, choosing the subject itself — the
+  agent never names its own identity. The CA is ECDSA P-256, matching the keypair the agent
+  generates, so one signature algorithm covers both sides; an issued certificate is X.509 v3 with
+  `clientAuth` extended key usage and a single `CN` subject (the enrollment id), exactly what the
+  agent's strict TLS client needs. The CA certificate and key are read from the environment
+  (`ENROLLMENT_CA_CERT_PEM`, `ENROLLMENT_CA_KEY_PEM`); when either is unset the server issues
+  nothing and fails closed, the same posture as an unprovisioned response-policy signer.
+- **Enrollment tokens** ([`lib/enrollment/tokens.ts`](../lib/enrollment/tokens.ts)). An admin mints a
+  bearer token that a host presents once to enrol. The token is the whole credential for an
+  unauthenticated route, so it is stored only as a SHA-256 hash — the plaintext is shown once, at
+  mint — and bounded three ways: it expires, it has a use cap, and it can be revoked. Consuming a
+  use is a single conditional `UPDATE`, so two hosts racing on the last use cannot both win.
+
+**Why it is built this way.** Issuing certificates keeps the certificate's CN under the server's
+control (the agent cannot choose its own identity) and lets a host enrol unattended with nothing
+but a short-lived token, instead of an operator minting and placing a certificate per machine. The
+token is hashed and bounded because it is the only thing standing in front of the unauthenticated
+enroll route. The CA fails closed so a production server without a provisioned CA — the custody of
+the CA key being a deliberate, owner-gated decision — issues nothing rather than signing with a
+placeholder. Revocation and CA rotation are tracked and not built yet.
 
 ### How a request is authenticated
 
