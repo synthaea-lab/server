@@ -68,6 +68,6 @@ describe("event ingest (real database)", () => {
 
     expect(await getPrevalence(db, t2.id, "sha256", SHA)).toBeNull();
     const after = await db.query.agents.findFirst({ where: eq(agents.id, a.id) });
-    expect(after!.lastSeen.getTime()).toBeGreaterThan(before.getTime());
+    expect(after!.lastSeen!.getTime()).toBeGreaterThan(before.getTime());
   });
 });

@@ -42,7 +42,9 @@ export default async function HostPage({ params }: { params: { id: string } }) {
             <Panel className="p-4 text-sm">
               {agent.status === "silent" ? (
                 <p className="text-danger">
-                  No heartbeat since {formatTime(new Date(agent.lastSeen))}. Everything below is from its last beacon.
+                  {agent.lastSeen
+                    ? `No heartbeat since ${formatTime(new Date(agent.lastSeen))}. Everything below is from its last beacon.`
+                    : `No heartbeat since it enrolled, ${formatTime(new Date(agent.enrolledAt))}.`}
                 </p>
               ) : (
                 <HealthFindings agent={agent} />
@@ -70,7 +72,13 @@ function HostHeader({ agent, now }: { agent: FleetAgent; now: Date }) {
           </Badge>
           {agent.health && <Badge>agent {agent.health.agentVersion}</Badge>}
           <span className="text-xs text-fg-subtle">
-            Last heartbeat <span title={formatTime(new Date(agent.lastSeen))}>{formatAge(new Date(agent.lastSeen), now)}</span>
+            {agent.lastSeen ? (
+              <>
+                Last heartbeat <span title={formatTime(new Date(agent.lastSeen))}>{formatAge(new Date(agent.lastSeen), now)}</span>
+              </>
+            ) : (
+              "No heartbeat yet"
+            )}
           </span>
         </>
       }
@@ -86,7 +94,9 @@ function currentHealth(agent: FleetAgent): FleetAgent["health"] {
 
 /** Why a host's sensors and telemetry are unknown: it stopped reporting, or it never sent a beacon. */
 function unknownBecause(agent: FleetAgent, now: Date): string {
-  return agent.status === "silent" ? `no heartbeat for ${formatAge(new Date(agent.lastSeen), now).replace(" ago", "")}` : "no beacon yet";
+  if (agent.status !== "silent") return "no beacon yet";
+  if (!agent.lastSeen) return "never sent a heartbeat";
+  return `no heartbeat for ${formatAge(new Date(agent.lastSeen), now).replace(" ago", "")}`;
 }
 
 /**

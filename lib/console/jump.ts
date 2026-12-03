@@ -2,6 +2,7 @@ import { and, desc, eq, ilike, or } from "drizzle-orm";
 import type { Executor } from "@/lib/db";
 import { containsPattern } from "@/lib/db/errors";
 import { agents, cases, hunts } from "@/lib/db/schema";
+import { byLastContact } from "@/lib/fleet/silence";
 
 /**
  * What the command bar (⌘K) offers for what was typed: the tenant's hosts, cases and hunts whose
@@ -40,7 +41,7 @@ function findHosts(db: Executor, tenantId: string, text: string, pattern: string
     .select({ id: agents.id, hostname: agents.hostname, ring: agents.ring })
     .from(agents)
     .where(and(eq(agents.tenantId, tenantId), or(ilike(agents.hostname, pattern), eq(agents.id, text))))
-    .orderBy(desc(agents.lastSeen))
+    .orderBy(byLastContact)
     .limit(JUMP_RESULTS_PER_KIND);
 }
 

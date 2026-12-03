@@ -235,6 +235,6 @@ function changeDetails(event: HostEvent, host: Host, now: Date, caseUrl: string 
     const silentSensors = host.health ? host.health.sensors.filter((s) => s.silent).map((s) => s.name) : [];
     return { silent_sensors: silentSensors, telemetry_loss: lostRecently(host.health?.lossObservedAt, now) };
   }
-  if (event === "host.silent") return { last_seen: host.agent.lastSeen.toISOString(), case_url: caseUrl };
+  if (event === "host.silent") return { last_seen: host.agent.lastSeen?.toISOString() ?? null, case_url: caseUrl };
   return {};
 }

@@ -25,7 +25,7 @@ import { ACTIVE_CASE_STATUSES } from "@/lib/hunt/search";
 // standing exception for the host.) The list is `ACTIVE_CASE_STATUSES` in `lib/hunt/search.ts`,
 // next to `CASE_STATUSES`: any status not in it is closed until it is added there on purpose.
 
-type SilentAgent = { id: string; hostname: string | null; enrollmentId: string; lastSeen: Date };
+type SilentAgent = { id: string; hostname: string | null; enrollmentId: string; lastSeen: Date | null; createdAt: Date };
 
 /** What a lookup reads back from a case to tell which agent it belongs to. */
 export type CaseText = { id: string; title: string; description: string | null };
@@ -38,8 +38,9 @@ export function silentCaseTitle(agent: Pick<SilentAgent, "id" | "hostname">): st
   return `${SILENT_TITLE_PREFIX} ${agent.hostname || agent.id}`;
 }
 
-export function silentCaseDescription(agent: Pick<SilentAgent, "enrollmentId" | "lastSeen">): string {
-  return `Agent has not sent heartbeat for >5 minutes. Last seen: ${agent.lastSeen.toISOString()}. ${enrollmentMark(agent.enrollmentId)}`;
+export function silentCaseDescription(agent: Pick<SilentAgent, "enrollmentId" | "lastSeen" | "createdAt">): string {
+  const lastSeen = agent.lastSeen?.toISOString() ?? `never (enrolled ${agent.createdAt.toISOString()})`;
+  return `Agent has not sent heartbeat for >5 minutes. Last seen: ${lastSeen}. ${enrollmentMark(agent.enrollmentId)}`;
 }
 
 /**

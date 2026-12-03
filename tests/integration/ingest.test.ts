@@ -57,7 +57,7 @@ describe("Ingest API (real database)", () => {
         timestamp: new Date(payload.timestamp_ns / 1_000_000),
       });
       const after = await storedAgent(agent.id);
-      expect(after.lastSeen.getTime()).toBeGreaterThan(agent.lastSeen.getTime());
+      expect(after.lastSeen!.getTime()).toBeGreaterThan(agent.lastSeen!.getTime());
     });
 
     it("refuses a detection with an invalid severity with 400 and stores nothing", async () => {
@@ -121,7 +121,7 @@ describe("Ingest API (real database)", () => {
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ status: "ok", agentId: agent.id, ring: "canary_0" });
       const after = await storedAgent(agent.id);
-      expect(after.lastSeen.getTime()).toBeGreaterThan(agent.lastSeen.getTime());
+      expect(after.lastSeen!.getTime()).toBeGreaterThan(agent.lastSeen!.getTime());
     });
 
     it("refuses a certificate naming no enrolled agent with 403", async () => {

@@ -27,7 +27,7 @@ and a session's `activeOrganizationId` is used as the tenant id.
 | Model | One row per | Notes |
 | --- | --- | --- |
 | `Tenant` | Tenant | `lakeRetentionDays` (default 90) is the telemetry archive retention; `0` keeps nothing. |
-| `Agent` | Enrolled agent | `enrollmentId` is the certificate CN, unique across tenants. `ring` defaults to `prod`. `lastSeen` is updated by every authenticated upload. |
+| `Agent` | Enrolled agent | `enrollmentId` is the certificate CN, unique across tenants. `ring` defaults to `prod`. `lastSeen` is updated by every authenticated upload, and null until the first one. |
 | `AgentHealth` | Agent | The latest health beacon, overwritten by each one: version, per-sensor state (`sensors` JSON), spool size, cumulative loss, rarity, self-protection and IOC counters (`BigInt`), and `lossObservedAt`, the server time a loss counter last rose. |
 | `IngestStat` | Tenant, agent, kind and hour | Received, accepted, skipped and refused counts and event lag for `events`, `detection` and `beacon`. |
 | `DecoyToken` | Agent and token hash | SHA-256 of a planted decoy credential. Unique per agent and hash; several agents may hold the same hash. The relation to `Agent` is `NoAction`, so an agent holding decoys cannot be deleted while they would silently stop alarming. |

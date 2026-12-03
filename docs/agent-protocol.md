@@ -240,9 +240,9 @@ The answer is `{ status: "ok", agentId, ring, lastSeen }`. From these rows
 
 | State | Meaning |
 | --- | --- |
-| `silent` | No heartbeat for 5 minutes. |
+| `silent` | No heartbeat for 5 minutes, counted from enrollment for an agent that has never sent one. |
 | `degraded` | Heartbeating, but a sensor reports silent or a loss counter rose in the last 10 minutes. |
-| `no_beacon` | Heartbeating, but no beacon stored (an older agent, or rejected beacons). |
+| `no_beacon` | Heartbeating, but no beacon stored (an older agent, or rejected beacons); also an agent enrolled less than 5 minutes ago that has not sent a heartbeat yet. |
 | `healthy` | Otherwise. |
 
 ### Decoy credentials

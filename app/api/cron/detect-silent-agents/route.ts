@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifyCronRequest } from "@/lib/access/cron-auth";
-import { lt } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { agents as agentsTable, cases } from "@/lib/db/schema";
 import {
@@ -10,6 +9,7 @@ import {
   silentCaseTitle,
 } from "@/lib/cases/silent-agent-case";
 import { SILENCE_THRESHOLD_MS } from "@/lib/fleet/health";
+import { silentSince } from "@/lib/fleet/silence";
 
 export async function GET(req: NextRequest) {
   try {
@@ -21,7 +21,7 @@ export async function GET(req: NextRequest) {
     const threshold = new Date(Date.now() - SILENCE_THRESHOLD_MS);
 
     // Find silent agents
-    const silentAgents = await db.select().from(agentsTable).where(lt(agentsTable.lastSeen, threshold));
+    const silentAgents = await db.select().from(agentsTable).where(silentSince(threshold));
 
     const byTenant = new Map<string, typeof silentAgents>();
     for (const agent of silentAgents) {

@@ -15,6 +15,13 @@
       "when": 1796200658366,
       "tag": "0001_chief_ronan",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796302069157,
+      "tag": "0002_agent_last_seen_nullable",
+      "breakpoints": true
     }
   ]
 }

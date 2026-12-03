@@ -7,6 +7,7 @@ import { MAX_SILENT_RATE } from "@/lib/content/ring-regression";
 import { newestRelease, type Release } from "@/lib/content/release-store";
 import type { Ring } from "@/lib/content/rings";
 import { SILENCE_THRESHOLD_MS } from "@/lib/fleet/health";
+import { heardSince } from "@/lib/fleet/silence";
 
 /** The window a ring's detections and false positives are counted over. */
 export const DETECTION_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -55,7 +56,7 @@ const subquery = new QueryBuilder();
 export async function loadRingActivity(db: Executor, tenantId: string, ring: Ring, now: Date): Promise<RingActivity> {
   const inRing = and(eq(agents.tenantId, tenantId), eq(agents.ring, ring));
   const totalAgents = await db.$count(agents, inRing);
-  const healthyAgents = await db.$count(agents, and(inRing, gte(agents.lastSeen, new Date(now.getTime() - SILENCE_THRESHOLD_MS))));
+  const healthyAgents = await db.$count(agents, and(inRing, heardSince(new Date(now.getTime() - SILENCE_THRESHOLD_MS))));
 
   const recentDetectionsOfRing = and(
     eq(detections.tenantId, tenantId),

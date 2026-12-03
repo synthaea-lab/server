@@ -54,8 +54,8 @@ export function HostsTable({ agents, counts, now }: { agents: FleetAgent[]; coun
                 <HostStatusBadge status={agent.status} />
               </Td>
               <Td mono>{agent.ring}</Td>
-              <Td className="whitespace-nowrap" title={formatTime(new Date(agent.lastSeen))}>
-                {formatAge(new Date(agent.lastSeen), now)}
+              <Td className="whitespace-nowrap" title={agent.lastSeen ? formatTime(new Date(agent.lastSeen)) : undefined}>
+                {agent.lastSeen ? formatAge(new Date(agent.lastSeen), now) : <span className="text-fg-subtle">Never</span>}
               </Td>
               <Td numeric>{openCases ? <Badge tone="danger">{openCases}</Badge> : 0}</Td>
               <Td numeric>{counts.get(agent.id)?.recentDetections ?? 0}</Td>

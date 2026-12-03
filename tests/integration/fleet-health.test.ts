@@ -356,7 +356,7 @@ describe("fleet health against a real database (issue #83)", () => {
 
     const [after] = await db.select().from(agents).where(eq(agents.id, agent.id));
     expect(after).toBeDefined();
-    expect(after.lastSeen.getTime()).toBeGreaterThan(old.getTime());
+    expect(after.lastSeen!.getTime()).toBeGreaterThan(old.getTime());
     expect(await db.$count(agentHealth)).toBe(0);
     expect((await getFleet(tenant.id))[0].status).toBe("no_beacon");
   });

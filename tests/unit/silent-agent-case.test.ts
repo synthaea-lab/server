@@ -8,7 +8,8 @@ import {
 } from "@/lib/cases/silent-agent-case";
 
 const lastSeen = new Date("2026-10-19T10:00:00Z");
-const d = (enrollmentId: string) => silentCaseDescription({ enrollmentId, lastSeen });
+const createdAt = new Date("2026-10-18T09:00:00Z");
+const d = (enrollmentId: string) => silentCaseDescription({ enrollmentId, lastSeen, createdAt });
 
 describe("silent-agent case text", () => {
   // These strings are stored in existing cases and searched by both lookups below.
@@ -19,8 +20,16 @@ describe("silent-agent case text", () => {
   });
 
   it("ends the description with the enrollment id", () => {
-    expect(silentCaseDescription({ enrollmentId: "enr-1", lastSeen })).toBe(
+    expect(silentCaseDescription({ enrollmentId: "enr-1", lastSeen, createdAt })).toBe(
       "Agent has not sent heartbeat for >5 minutes. Last seen: 2026-10-19T10:00:00.000Z. Enrollment ID: enr-1"
+    );
+  });
+});
+
+describe("silent-agent case text for an agent that never sent a heartbeat", () => {
+  it("says so and gives the enrollment time instead of a last-seen time", () => {
+    expect(silentCaseDescription({ enrollmentId: "enr-1", lastSeen: null, createdAt })).toBe(
+      "Agent has not sent heartbeat for >5 minutes. Last seen: never (enrolled 2026-10-18T09:00:00.000Z). Enrollment ID: enr-1"
     );
   });
 });
