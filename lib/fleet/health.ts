@@ -4,6 +4,15 @@ export const SILENCE_THRESHOLD_MS = 5 * 60 * 1000;
 /** How long after a loss counter last rose a host still counts as degraded for it (#83). */
 export const LOSS_WINDOW_MS = 10 * 60 * 1000;
 
+/**
+ * When an agent's silence is counted from: its last heartbeat, or its enrollment while it has
+ * never sent one. Silence only: a console never shows this as a heartbeat. `lib/fleet/silence.ts`
+ * is the same rule as a query.
+ */
+export function lastContact(agent: { lastSeen: Date | null; createdAt: Date }): Date {
+  return agent.lastSeen ?? agent.createdAt;
+}
+
 export type FleetStatus = "silent" | "degraded" | "healthy" | "no_beacon";
 
 export type SensorState = { name: string; pulse_count: number; silent: boolean };
@@ -16,11 +25,11 @@ export type SensorState = { name: string; pulse_count: number; silent: boolean }
  * agent's last beacon is stale, so its sensors are not reported as the reason.
  */
 export function fleetStatus(
-  agent: { lastSeen: Date },
+  agent: { lastSeen: Date | null; createdAt: Date },
   health: { sensors: SensorState[]; lossObservedAt?: Date | null } | null,
   now: Date
 ): FleetStatus {
-  if (now.getTime() - agent.lastSeen.getTime() > SILENCE_THRESHOLD_MS) return "silent";
+  if (now.getTime() - lastContact(agent).getTime() > SILENCE_THRESHOLD_MS) return "silent";
   if (!health) return "no_beacon";
   return health.sensors.some((s) => s.silent) || lostRecently(health.lossObservedAt, now)
     ? "degraded"

@@ -35,7 +35,7 @@ export async function enrollAgent(db: Db, enrollment: Enrollment): Promise<{ id:
   return db.transaction(async (tx) => {
     const [created] = await tx
       .insert(agents)
-      .values({ tenantId, enrollmentId, hostname, version, lastSeen: new Date() })
+      .values({ tenantId, enrollmentId, hostname, version })
       .returning({ id: agents.id, ring: agents.ring });
     await recordAudit(tx, {
       tenantId,
@@ -81,7 +81,6 @@ export async function enrollAgentWithCertificate(db: Db, enrollment: SelfEnrollm
         ring,
         hostname,
         version,
-        lastSeen: new Date(),
         certSerial: certificate.serialHex,
         certFingerprint: certificate.fingerprintSha256,
         certIssuedAt: new Date(),

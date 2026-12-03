@@ -22,7 +22,7 @@ export async function markAgentSeen(db: Executor, agentId: string, at: Date = ne
     .update(agents)
     .set({ lastSeen: at })
     .where(eq(agents.id, agentId))
-    .returning({ id: agents.id, tenantId: agents.tenantId, ring: agents.ring, lastSeen: agents.lastSeen });
+    .returning({ id: agents.id, tenantId: agents.tenantId, ring: agents.ring });
   if (!seen) throw new AgentGoneError(agentId);
-  return seen;
+  return { ...seen, lastSeen: at };
 }

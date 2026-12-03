@@ -178,7 +178,10 @@ describe("parseHeartbeatBody", () => {
 
 describe("fleetStatus", () => {
   const now = new Date("2026-10-01T12:00:00Z");
-  const seen = (msAgo: number) => ({ lastSeen: new Date(now.getTime() - msAgo) });
+  const seen = (msAgo: number) => {
+    const at = new Date(now.getTime() - msAgo);
+    return { lastSeen: at, createdAt: at };
+  };
   const sensor = (silent: boolean) => ({ name: "linux-ebpf", pulse_count: 1, silent });
 
   it("calls an agent with a silent sensor degraded, not healthy", () => {
@@ -191,6 +194,12 @@ describe("fleetStatus", () => {
     expect(fleetStatus(seen(SILENCE_THRESHOLD_MS), { sensors: [sensor(false)] }, now)).toBe("healthy");
   });
 
+  it("counts the silence of an agent that never sent a heartbeat from its enrollment", () => {
+    const enrolled = (msAgo: number) => ({ lastSeen: null, createdAt: new Date(now.getTime() - msAgo) });
+    expect(fleetStatus(enrolled(1000), null, now)).toBe("no_beacon");
+    expect(fleetStatus(enrolled(SILENCE_THRESHOLD_MS + 1), null, now)).toBe("silent");
+  });
+
   it("separates an agent that never sent a beacon from a healthy one", () => {
     expect(fleetStatus(seen(1000), null, now)).toBe("no_beacon");
   });
@@ -198,7 +207,8 @@ describe("fleetStatus", () => {
 
 describe("fleetStatus and recent telemetry loss (#83)", () => {
   const now = new Date("2026-10-01T12:00:00Z");
-  const seen = { lastSeen: new Date(now.getTime() - 1000) };
+  const recently = new Date(now.getTime() - 1000);
+  const seen = { lastSeen: recently, createdAt: recently };
   const ok = [{ name: "linux-ebpf", pulse_count: 1, silent: false }];
   const lostAgo = (ms: number) => new Date(now.getTime() - ms);
 
@@ -214,7 +224,8 @@ describe("fleetStatus and recent telemetry loss (#83)", () => {
   });
 
   it("keeps silent and no_beacon ahead of loss, and loss does not hide a silent sensor", () => {
-    const stale = { lastSeen: new Date(now.getTime() - SILENCE_THRESHOLD_MS - 1) };
+    const long = new Date(now.getTime() - SILENCE_THRESHOLD_MS - 1);
+    const stale = { lastSeen: long, createdAt: long };
     expect(fleetStatus(stale, { sensors: ok, lossObservedAt: lostAgo(1000) }, now)).toBe("silent");
     expect(fleetStatus(seen, null, now)).toBe("no_beacon");
     expect(

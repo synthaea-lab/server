@@ -82,7 +82,8 @@ export async function createTestAgent(
     ring: string;
     hostname: string;
     version: string;
-    lastSeen: Date;
+    /** `null` for an agent that has never sent a heartbeat; defaults to now. */
+    lastSeen: Date | null;
   }>
 ) {
   const [agent] = await db
@@ -96,7 +97,7 @@ export async function createTestAgent(
       hostname: overrides?.hostname || "test-host",
       version: overrides?.version || "0.1.0",
       ring: overrides?.ring || "prod",
-      lastSeen: overrides?.lastSeen || new Date(),
+      lastSeen: overrides?.lastSeen === null ? null : overrides?.lastSeen || new Date(),
     })
     .returning();
   return agent;

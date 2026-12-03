@@ -1,0 +1,1 @@
+ALTER TABLE "agents" ALTER COLUMN "last_seen" DROP NOT NULL;

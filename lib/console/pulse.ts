@@ -1,6 +1,8 @@
 import { desc, eq } from "drizzle-orm";
 import type { Executor } from "@/lib/db";
 import { agents, cases, detections, fleetCases } from "@/lib/db/schema";
+import { lastContact } from "@/lib/fleet/health";
+import { byLastContact } from "@/lib/fleet/silence";
 
 /**
  * A tenant's pulse: one string that changes whenever something a console page shows changes (a
@@ -30,13 +32,13 @@ async function latestChange(db: Executor, table: typeof detections | typeof case
   return row;
 }
 
-/** The tenant's host seen last, or undefined when it has none. */
+/** The tenant's host heard from or enrolled last, or undefined when it has none. */
 async function latestBeacon(db: Executor, tenantId: string): Promise<Mark | undefined> {
   const [row] = await db
-    .select({ id: agents.id, at: agents.lastSeen })
+    .select({ id: agents.id, lastSeen: agents.lastSeen, createdAt: agents.createdAt })
     .from(agents)
     .where(eq(agents.tenantId, tenantId))
-    .orderBy(desc(agents.lastSeen))
+    .orderBy(byLastContact)
     .limit(1);
-  return row;
+  return row && { id: row.id, at: lastContact(row) };
 }

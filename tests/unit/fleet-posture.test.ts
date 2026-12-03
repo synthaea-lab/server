@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { FleetAgent } from "@/lib/fleet/fleet";
 import { foldPosture } from "@/lib/fleet/posture";
 
-const agent = (id: string): FleetAgent => ({ id, hostname: id, ring: "prod", version: null, lastSeen: "2026-11-30T10:00:00Z", status: "healthy", health: null });
+const agent = (id: string): FleetAgent => ({ id, hostname: id, ring: "prod", version: null, lastSeen: "2026-11-30T10:00:00Z", enrolledAt: "2026-11-01T10:00:00Z", status: "healthy", health: null });
 const at = (minute: number) => new Date(Date.UTC(2026, 10, 30, 9, minute));
 const detection = (agentId: string, caseId: string, technique: string, severity: string, minute: number) => ({ agentId, caseId, technique, severity, timestamp: at(minute) });
 

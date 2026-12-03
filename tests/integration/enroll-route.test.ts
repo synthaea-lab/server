@@ -72,6 +72,7 @@ describe("POST /api/v1/enroll (real database)", () => {
 
     const agent = await storedAgent(body.agentId);
     expect(agent).toMatchObject({ tenantId: admin.tenantId, enrollmentId: body.enrollmentId, ring: "canary", hostname: "vm-01", certStatus: "active" });
+    expect(agent.lastSeen).toBeNull(); // enrolling is not a heartbeat
     expect(agent.certFingerprint).toMatch(/^[0-9a-f]{64}$/);
     expect(agent.certNotAfter).toBeInstanceOf(Date);
 

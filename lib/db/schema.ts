@@ -1124,7 +1124,8 @@ export const agents = pgTable(
     hostname: text(),
     version: text(),
     ring: text().default("prod").notNull(),
-    lastSeen: timestamp("last_seen", { precision: 3, mode: "date" }).notNull(),
+    /** The last authenticated upload; null until the first one. */
+    lastSeen: timestamp("last_seen", { precision: 3, mode: "date" }),
     createdAt: timestamp("created_at", { precision: 3, mode: "date" })
       .default(sql`CURRENT_TIMESTAMP`)
       .notNull(),

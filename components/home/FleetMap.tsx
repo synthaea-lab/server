@@ -25,7 +25,10 @@ function tileState(host: HostPosture, now: Date): { tone: Tone; line: string; fi
     return { tone: severityTone(host.threat), line: `${host.threat} · ${furthest?.name ?? "stage unknown"}${silent}`, filled: true };
   }
   const { status } = host.agent;
-  if (status === "silent") return { tone: "danger", line: `silent ${formatAge(new Date(host.agent.lastSeen), now)}`, filled: false };
+  if (status === "silent") {
+    const { lastSeen } = host.agent;
+    return { tone: "danger", line: lastSeen ? `silent ${formatAge(new Date(lastSeen), now)}` : "silent · never reported", filled: false };
+  }
   return { tone: FLEET_STATUS_TONE[status], line: FLEET_STATUS_LABEL[status], filled: false };
 }
 

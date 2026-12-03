@@ -5,7 +5,7 @@ import { cases } from "@/lib/db/schema";
 import { cleanDatabase, createTestTenant } from "../helpers/db";
 
 const lastSeen = new Date("2026-10-19T10:00:00Z");
-const description = (enrollmentId: string) => silentCaseDescription({ enrollmentId, lastSeen });
+const description = (enrollmentId: string) => silentCaseDescription({ enrollmentId, lastSeen, createdAt: lastSeen });
 
 async function caseOf(tenantId: string, title: string, enrollmentId: string | null, status = "open") {
   const [created] = await db

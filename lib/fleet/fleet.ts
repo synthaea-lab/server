@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { Executor } from "@/lib/db";
 import { agentHealth, agents } from "@/lib/db/schema";
 import {
@@ -11,13 +11,16 @@ import {
   type FleetStatus,
   type SensorState,
 } from "@/lib/fleet/health";
+import { byLastContact } from "@/lib/fleet/silence";
 
 export type FleetAgent = {
   id: string;
   hostname: string | null;
   ring: string;
   version: string | null;
-  lastSeen: string;
+  /** The last heartbeat; null for an agent that has never sent one. */
+  lastSeen: string | null;
+  enrolledAt: string;
   status: FleetStatus;
   /** Only for an agent that has sent a beacon. */
   health: {
@@ -73,7 +76,7 @@ function agentsWithHealth(db: Executor) {
 export async function loadFleet(db: Executor, tenantId: string, now: Date = new Date()): Promise<FleetAgent[]> {
   const rows = await agentsWithHealth(db)
     .where(eq(agents.tenantId, tenantId))
-    .orderBy(desc(agents.lastSeen))
+    .orderBy(byLastContact)
     .limit(FLEET_PAGE_SIZE);
   const order: Record<FleetStatus, number> = { silent: 0, degraded: 1, no_beacon: 2, healthy: 3 };
   return rows.map((row) => fleetAgentOf(row, now)).sort((x, y) => order[x.status] - order[y.status]);
@@ -94,7 +97,8 @@ function fleetAgentOf({ agent, health }: AgentWithHealth, now: Date): FleetAgent
     hostname: agent.hostname,
     ring: agent.ring,
     version: agent.version,
-    lastSeen: agent.lastSeen.toISOString(),
+    lastSeen: agent.lastSeen?.toISOString() ?? null,
+    enrolledAt: agent.createdAt.toISOString(),
     status: fleetStatus(agent, health ? { sensors, lossObservedAt: health.lossObservedAt } : null, now),
     health: health && healthView(health, sensors, now),
   };
