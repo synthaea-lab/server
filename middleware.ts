@@ -39,6 +39,10 @@ const PUBLIC_EXACT_PATHS: ReadonlySet<string> = new Set([
   // credential, checked by the handlers (`authenticateAgent`); no browser session exists.
   "/api/snapshot/manifest",
   "/api/snapshot/artifact",
+  // Agent corpus submission: the agent's mTLS identity is the credential, checked by the
+  // handler (`authenticateAgent`). Exact path: finalize and versions are admin routes and
+  // stay behind the session check.
+  "/api/corpus/submit",
   // Agent bootstrap enrolment: the host has no browser session and no client certificate yet.
   // The handler authenticates it with the nginx proxy secret and a one-time enrollment token
   // (`verifyProxyAuth` + `consumeEnrollmentToken`). Exact path, so the admin mint route

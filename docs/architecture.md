@@ -119,8 +119,9 @@ Three areas are planned and have notes but no code yet:
 [DFIR workbench](../forensics/README.md) and [attack disruption](../disruption/README.md).
 
 The corpus routes (`app/api/corpus/*`) store benign telemetry samples per tenant and export
-a finalized version as JSONL for model training. They are not yet part of the agent protocol:
-the submit route is not on the middleware's list of agent paths.
+a finalized version as JSONL for model training. Agents submit samples to
+`POST /api/corpus/submit`, authenticated like every other agent endpoint; finalizing and
+listing versions are admin routes.
 
 A version's `status` moves `collecting` to `finalizing` to `finalized`. Submit inserts its
 samples first and locks the version row last, with a guarded `UPDATE ... WHERE status =

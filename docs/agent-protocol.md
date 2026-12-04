@@ -126,6 +126,7 @@ ones that take a ring check it against the row.
 | Release artifact | `GET /api/release/artifact?release_version=&path=&sha256=` | [`release/artifact`](../app/api/release/artifact/route.ts) |
 | Key-rotation manifest | `GET /api/release/key-rotation` | [`release/key-rotation`](../app/api/release/key-rotation/route.ts) |
 | Common-set snapshot | `GET /api/snapshot/manifest`, `GET /api/snapshot/artifact?sha256=` | [`snapshot/*`](../app/api/snapshot) |
+| Benign corpus samples | `POST /api/corpus/submit` | [`corpus/submit`](../app/api/corpus/submit/route.ts) |
 
 The `v1` aliases re-export the same handlers: the agent's compiled-in event path carries the
 version prefix. The download endpoints are described in

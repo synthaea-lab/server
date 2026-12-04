@@ -135,6 +135,18 @@ describe("middleware identity headers", () => {
     }
   });
 
+  it("serves the agent corpus submit path without a session and keeps the admin corpus routes behind it", async () => {
+    // The submit handler authenticates the agent itself (proxy secret + client certificate);
+    // finalize and versions are admin routes and need a session.
+    getSession.mockResolvedValue(null);
+    const submit = await middleware(spoofedRequest("/api/corpus/submit"));
+    expect(submit.headers.get("location")).toBeNull();
+    for (const path of ["/api/corpus/finalize", "/api/corpus/versions", "/api/corpus/submit/extra", "/api/corpus"]) {
+      const res = await middleware(spoofedRequest(path));
+      expect(res.headers.get("location"), path).toContain("/login");
+    }
+  });
+
   it("serves the two agent enrol paths without a session and nothing else under /api/v1/enroll", async () => {
     // Regression (lab enrol round-trip): the enrol and renew routes landed in #137 with their
     // nginx locations but were not on the public list, so behind nginx an agent got a 307 to

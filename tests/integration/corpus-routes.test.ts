@@ -17,8 +17,11 @@ import { GET as listVersions } from "@/app/api/corpus/versions/route";
 
 // Characterization tests: they pin what the three corpus routes answer today, so the
 // refactors that move their logic into `lib/` (SV-019, SV-020) and the auth change on
-// `submit` (SV-003b) start from an executable spec. Assertions marked "current behavior"
+// `submit` start from an executable spec. Assertions marked "current behavior"
 // pin answers those items are expected to change.
+
+const PROXY_SECRET = "test-proxy-secret";
+const PROXY = { "X-Proxy-Secret": PROXY_SECRET };
 
 const sample = (timestamp: string, eventType = "exec", event: Record<string, unknown> = { pid: 1 }) => ({
   timestamp,
@@ -26,12 +29,15 @@ const sample = (timestamp: string, eventType = "exec", event: Record<string, unk
   event,
 });
 
-/** Calls the submit route as the agent `enrollmentId`, or with explicit `headers`. */
+/**
+ * Calls the submit route as the agent `enrollmentId` through the proxy, or with explicit
+ * `headers` (which then carry the proxy secret only if the caller adds it).
+ */
 function submitReq(enrollmentId: string, body: unknown, headers?: Record<string, string>) {
   return submit(
     new NextRequest("http://localhost/api/corpus/submit", {
       method: "POST",
-      headers: headers ?? createMtlsHeaders(enrollmentId),
+      headers: headers ?? { ...createMtlsHeaders(enrollmentId), ...PROXY },
       body: typeof body === "string" ? body : JSON.stringify(body),
     })
   );
@@ -99,10 +105,14 @@ afterAll(async () => {
 });
 
 describe("POST /api/corpus/submit", () => {
-  beforeEach(cleanDatabase);
+  beforeEach(async () => {
+    process.env.NGINX_PROXY_SECRET = PROXY_SECRET;
+    await cleanDatabase();
+  });
 
   it("refuses a request whose client certificate was not verified with 401", async () => {
     const res = await submitReq("e1", {}, {
+      ...PROXY,
       "X-Client-Cert-Verified": "FAILED",
       "X-Client-Cert-Subject": "CN=e1,O=synthaea",
     });
@@ -111,13 +121,14 @@ describe("POST /api/corpus/submit", () => {
   });
 
   it("refuses a verified certificate with no subject with 401", async () => {
-    const res = await submitReq("e1", {}, { "X-Client-Cert-Verified": "SUCCESS" });
+    const res = await submitReq("e1", {}, { ...PROXY, "X-Client-Cert-Verified": "SUCCESS" });
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({ error: "Unauthorized - mTLS authentication required" });
   });
 
   it("refuses a subject with no CN with 400", async () => {
     const res = await submitReq("e1", {}, {
+      ...PROXY,
       "X-Client-Cert-Verified": "SUCCESS",
       "X-Client-Cert-Subject": "O=synthaea",
     });
@@ -131,15 +142,28 @@ describe("POST /api/corpus/submit", () => {
     expect(await res.json()).toEqual({ error: "Agent not enrolled" });
   });
 
-  it("accepts an enrolled agent without the proxy secret header (current behavior, see SV-003)", async () => {
+  it("refuses an enrolled agent's certificate headers without the proxy secret with 403", async () => {
+    // Certificate headers that did not come through nginx are spoofable: a caller reaching the
+    // server port directly must not be able to submit as another tenant's agent.
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "e-noproxy");
     const headers = createMtlsHeaders("e-noproxy");
-    expect(headers).not.toHaveProperty("X-Proxy-Secret");
 
-    const res = await submitReq("e-noproxy", { corpusVersion: 1, samples: [sample("2026-01-01T00:00:00Z")] });
+    const res = await submitReq("e-noproxy", { corpusVersion: 1, samples: [sample("2026-01-01T00:00:00Z")] }, headers);
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(403);
+    expect(await db.$count(corpusSamples)).toBe(0);
+  });
+
+  it("refuses a wrong proxy secret with 403", async () => {
+    const tenant = await createTestTenant();
+    await createTestAgent(tenant.id, "e-badproxy");
+    const headers = { ...createMtlsHeaders("e-badproxy"), "X-Proxy-Secret": "not-the-secret" };
+
+    const res = await submitReq("e-badproxy", { corpusVersion: 1, samples: [sample("2026-01-01T00:00:00Z")] }, headers);
+
+    expect(res.status).toBe(403);
+    expect(await db.$count(corpusSamples)).toBe(0);
   });
 
   it("refuses an invalid body with 400 and the zod issues", async () => {

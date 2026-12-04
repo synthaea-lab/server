@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { findEnrolledAgent } from "@/lib/ingest/agent-enrollment";
-import { extractEnrollmentId } from "@/lib/access/tenant";
+import { authenticateAgent } from "@/lib/access/agent-auth";
 import { submitSamples, type SubmitSamplesResult } from "@/lib/ingest/corpus";
 import { invalidRequest } from "@/lib/http/handler";
 import { z } from "zod";
@@ -22,14 +21,16 @@ const CorpusSubmissionSchema = z.object({
  * POST /api/corpus/submit
  * Agent endpoint: Submit benign telemetry samples for T3 corpus curation
  *
- * Authentication: mTLS (X-Client-Cert-Verified + X-Client-Cert-Subject)
+ * Authentication: nginx proxy secret + mTLS + enrolled agent (`authenticateAgent`). The tenant
+ * comes from the agent's certificate, never from the request.
  * Request body: { corpusVersion: number, samples: Array<CorpusSample> }
  * Response: { status: "accepted", samplesAccepted: number }
  */
 export async function POST(req: NextRequest) {
   try {
-    const agent = await enrolledAgent(req);
-    if (agent instanceof NextResponse) return agent;
+    const authenticated = await authenticateAgent(req);
+    if ("response" in authenticated) return authenticated.response;
+    const { agent } = authenticated;
 
     const read = await readJsonBody(req);
     if ("response" in read) return read.response;
@@ -46,29 +47,6 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
-}
-
-/**
- * The enrolled agent the client certificate names, or the refusal. Checks the mTLS headers
- * only, not the proxy secret `authenticateAgent` also requires (SV-003).
- */
-async function enrolledAgent(req: NextRequest): Promise<{ id: string; tenantId: string } | NextResponse> {
-  const certVerified = req.headers.get("X-Client-Cert-Verified");
-  const certSubject = req.headers.get("X-Client-Cert-Subject");
-  if (certVerified !== "SUCCESS" || !certSubject) {
-    return NextResponse.json(
-      { error: "Unauthorized - mTLS authentication required" },
-      { status: 401 }
-    );
-  }
-
-  const enrollmentId = extractEnrollmentId(certSubject);
-  if (!enrollmentId) {
-    return NextResponse.json({ error: "Invalid certificate subject" }, { status: 400 });
-  }
-
-  const agent = await findEnrolledAgent(db, enrollmentId);
-  return agent ?? NextResponse.json({ error: "Agent not enrolled" }, { status: 403 });
 }
 
 function submitResponse(
