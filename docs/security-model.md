@@ -51,7 +51,8 @@ time), a verified certificate, a CN in the subject, and an `agents` row with tha
 [Agent protocol](agent-protocol.md#how-a-request-is-authenticated) has the details. nginx refuses
 the agent paths without a valid certificate before the application sees them.
 
-A certificate is the whole credential. The server does not issue certificates and keeps no
+A certificate is the whole credential. The server issues one at enrollment when its CA is
+provisioned ([Issuing certificates](agent-protocol.md#issuing-certificates)) but keeps no
 revocation list: an agent stays able to authenticate as long as nginx accepts its certificate and
 its `agents` row exists.
 
