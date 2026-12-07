@@ -11,7 +11,7 @@ control. There is no Synthaea cloud: you run the server yourself.
 
 > [!WARNING]
 > **Status: alpha.** The server runs as a development stack with Docker Compose. It is not
-> hardened for production, and its API and database schema change without a migration path. Run
+> hardened for production, and its API and database schema still change between versions. Run
 > it on a lab network and do not expose it to the internet.
 
 ## Features
@@ -21,6 +21,8 @@ Built today:
 - **Agent ingest.** mTLS endpoints for event batches, detections and heartbeats. Agents register
   the decoy credentials they plant, and any request that presents one raises an alarm. An agent
   that stops sending heartbeats opens a case.
+- **Enrollment.** A host enrols itself with a bounded, one-time token and receives a client
+  certificate from the server's CA, which it can renew. Revocation is not built yet.
 - **Cases.** Detections are grouped into cases per host and joined into fleet cases when hosts
   share a file hash or a signed-in identity. The case page shows the fleet prevalence of what
   each detection touched and an optional narrative written by an LLM over the case's evidence
@@ -93,7 +95,8 @@ in the documentation.
   releases, the security model, the data model, scheduled jobs, configuration, deployment,
   development and testing.
 - [CONTRIBUTING.md](CONTRIBUTING.md): building, testing and submitting changes.
-- Module notes, one per functional area. The code itself lives in `app/`, `lib/` and `drizzle/`.
+- Module notes, one per functional area. Most of the code lives in `app/`, `lib/` and `drizzle/`;
+  `assistant/` also holds its own.
 
   | Area | Notes |
   | --- | --- |
