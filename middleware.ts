@@ -39,6 +39,10 @@ const PUBLIC_EXACT_PATHS: ReadonlySet<string> = new Set([
   // credential, checked by the handlers (`authenticateAgent`); no browser session exists.
   "/api/snapshot/manifest",
   "/api/snapshot/artifact",
+  // Agent per-site ML threshold calibration: mTLS-authenticated by the handlers
+  // (`authenticateAgent`); no browser session exists.
+  "/api/ml/scores",
+  "/api/ml/threshold",
   // Agent corpus submission: the agent's mTLS identity is the credential, checked by the
   // handler (`authenticateAgent`). Exact path: finalize and versions are admin routes and
   // stay behind the session check.
