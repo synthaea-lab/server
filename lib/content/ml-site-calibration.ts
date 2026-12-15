@@ -1,0 +1,222 @@
+import { createPublicKey, verify as edVerify } from "node:crypto";
+import { z } from "zod";
+import { sortKeysDeep } from "@/lib/content/manifest";
+import type { SnapshotSigner } from "@/lib/content/snapshot-manifest";
+
+/**
+ * Per-site ML threshold recalibration and signed threshold manifest.
+ *
+ * Mirrors the exact per-process minimum + conservative finite-sample conformal
+ * calibration implemented in `synthaea-lab/ml` (`synthaea_ml/training/gbm_correlation.py`)
+ * so the control plane can recalibrate a tenant's `threshold` from benign site scores
+ * without changing or re-distributing the `model.onnx` graph.
+ */
+export const SITE_CALIBRATION_SCHEMA_VERSION = 1;
+
+/** SPKI prefix for a raw 32-byte Ed25519 public key. */
+const SPKI_ED25519_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+export const SiteCalibrationManifest = z
+  .object({
+    schema_version: z.literal(SITE_CALIBRATION_SCHEMA_VERSION),
+    kind: z.literal("ml-site-threshold"),
+    model_family: z.string().min(1),
+    model_version: z.string().min(1),
+    /** Decision-style threshold: scores strictly below this value are anomalous. */
+    threshold: z.number().finite(),
+    fp_budget_per_endpoint_day: z.number().positive(),
+    benign_baseline_rate: z.number().positive(),
+    process_count: z.number().int().min(1),
+    hosts_covered: z.number().int().min(1),
+    /** Unix seconds when calibration was computed. */
+    calibrated_at: z.number().int().min(0),
+    signature: z.string(),
+  })
+  .strict();
+export type SiteCalibrationManifest = z.infer<typeof SiteCalibrationManifest>;
+
+export type ProcessScoreSample = {
+  hostId: string;
+  pid: number;
+  generation?: number | null;
+  score: number;
+};
+
+export type SiteCalibrationParams = {
+  /** Target false positives per endpoint per day (default 5.0 over 1000 = 0.5%). */
+  fpBudget: number;
+  /** Estimated benign scored processes per endpoint per day (default 1000.0). */
+  benignRatePerDay: number;
+  /** Apply finite-sample conservative margin (default true). */
+  conservative: boolean;
+  /** Minimum distinct benign process incarnations required to publish (fail-closed guard). */
+  minProcesses: number;
+  /** Minimum distinct reporting hosts required to publish (fail-closed guard). */
+  minHostsCovered: number;
+  /** Hard safety bounds for the computed threshold so poisoned batches cannot break detection. */
+  minThreshold: number;
+  maxThreshold: number;
+};
+
+export const DEFAULT_SITE_CALIBRATION_PARAMS: SiteCalibrationParams = {
+  fpBudget: 5.0,
+  benignRatePerDay: 1000.0,
+  conservative: true,
+  minProcesses: 500,
+  minHostsCovered: 2,
+  minThreshold: -0.5,
+  maxThreshold: 0.25,
+};
+
+export type SiteCalibrationOutcome =
+  | {
+      status: "calibrated";
+      threshold: number;
+      effectiveFpBudget: number;
+      processCount: number;
+      hostsCovered: number;
+      calibratedAt: number;
+    }
+  | { status: "skipped"; reason: string };
+
+/**
+ * Reduces per-snapshot scores to one score per process incarnation: the lowest (most
+ * anomalous) score, matching the agent's runtime `ML_BEHAVIOR` / belief semantics.
+ * Non-finite scores (`NaN`, `±Infinity`) are dropped.
+ */
+export function aggregateProcessMinScores(samples: readonly ProcessScoreSample[]): number[] {
+  const minByProc = new Map<string, number>();
+  for (const sample of samples) {
+    if (!Number.isFinite(sample.score)) continue;
+    const key = `${sample.hostId}:${sample.pid}:${sample.generation ?? "none"}`;
+    const prev = minByProc.get(key);
+    if (prev === undefined || sample.score < prev) {
+      minByProc.set(key, sample.score);
+    }
+  }
+  return Array.from(minByProc.values());
+}
+
+/**
+ * Exact TypeScript counterpart of `gbm_correlation.conservative_fp_budget`: lowers
+ * `fpBudget` by a finite-sample safety margin so block-correlated site captures do not
+ * overshoot their target FPR out of sample.
+ */
+export function conservativeFpBudget(
+  fpBudget: number,
+  benignRatePerDay: number,
+  nSamples: number,
+  z = 1.96
+): number {
+  if (nSamples <= 0 || benignRatePerDay <= 0) return fpBudget;
+  const alpha = Math.min(Math.max(fpBudget / benignRatePerDay, 1e-6), 0.5);
+  const nEff = Math.max(50.0, nSamples / 8.0);
+  const margin = z * Math.sqrt((alpha * (1.0 - alpha)) / nEff);
+  const alphaSafe = Math.max(alpha * 0.25, alpha - margin);
+  return alphaSafe * benignRatePerDay;
+}
+
+/**
+ * Linear-interpolation percentile matching `numpy.percentile(values, percentile, method="linear")`.
+ */
+export function linearPercentile(values: readonly number[], percentile: number): number {
+  if (values.length === 0) {
+    throw new Error("cannot compute percentile of empty array");
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  if (sorted.length === 1) return sorted[0];
+  const clamped = Math.min(Math.max(percentile, 0), 100);
+  const rank = (clamped / 100) * (sorted.length - 1);
+  const lo = Math.floor(rank);
+  const hi = Math.ceil(rank);
+  const frac = rank - lo;
+  return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
+}
+
+/**
+ * Computes a site's conformal ML threshold from benign process-score samples, enforcing
+ * minimum host/process coverage and threshold sanity bounds.
+ */
+export function calibrateSiteThreshold(
+  samples: readonly ProcessScoreSample[],
+  params: Partial<SiteCalibrationParams> = {},
+  nowSec: number = Math.floor(Date.now() / 1000)
+): SiteCalibrationOutcome {
+  const cfg: SiteCalibrationParams = { ...DEFAULT_SITE_CALIBRATION_PARAMS, ...params };
+
+  const finiteSamples = samples.filter((s) => Number.isFinite(s.score));
+  const hosts = new Set(finiteSamples.map((s) => s.hostId));
+  if (hosts.size < cfg.minHostsCovered) {
+    return {
+      status: "skipped",
+      reason: `insufficient host coverage (${hosts.size} < ${cfg.minHostsCovered})`,
+    };
+  }
+
+  const procMinScores = aggregateProcessMinScores(finiteSamples);
+  if (procMinScores.length < cfg.minProcesses) {
+    return {
+      status: "skipped",
+      reason: `insufficient benign processes (${procMinScores.length} < ${cfg.minProcesses})`,
+    };
+  }
+
+  const effectiveFpBudget = cfg.conservative
+    ? conservativeFpBudget(cfg.fpBudget, cfg.benignRatePerDay, procMinScores.length)
+    : cfg.fpBudget;
+  const percentile = (effectiveFpBudget / cfg.benignRatePerDay) * 100.0;
+  const threshold = linearPercentile(procMinScores, percentile);
+
+  if (!Number.isFinite(threshold) || threshold < cfg.minThreshold || threshold > cfg.maxThreshold) {
+    return {
+      status: "skipped",
+      reason: `computed threshold ${threshold} outside safety bounds [${cfg.minThreshold}, ${cfg.maxThreshold}]`,
+    };
+  }
+
+  return {
+    status: "calibrated",
+    threshold,
+    effectiveFpBudget,
+    processCount: procMinScores.length,
+    hostsCovered: hosts.size,
+    calibratedAt: nowSec,
+  };
+}
+
+export function canonicalSiteCalibrationManifest(
+  manifest: SiteCalibrationManifest | Omit<SiteCalibrationManifest, "signature">
+): string {
+  return JSON.stringify(sortKeysDeep({ ...manifest, signature: "" }), null, 2);
+}
+
+/** Signs a per-site threshold manifest using the tenant's Ed25519 snapshot signer. */
+export async function signSiteCalibrationManifest(
+  manifest: Omit<SiteCalibrationManifest, "signature">,
+  signer: SnapshotSigner
+): Promise<SiteCalibrationManifest> {
+  const unsigned = { ...manifest, signature: "" };
+  const sig = await signer.sign(Buffer.from(canonicalSiteCalibrationManifest(unsigned), "utf8"));
+  return SiteCalibrationManifest.parse({
+    ...unsigned,
+    signature: Buffer.from(sig).toString("base64"),
+  });
+}
+
+/** Verifies a signed per-site threshold manifest against a raw 32-byte Ed25519 public key. */
+export function verifySiteCalibrationManifest(
+  manifest: SiteCalibrationManifest,
+  publicKeyRaw: Uint8Array
+): boolean {
+  const parsed = SiteCalibrationManifest.safeParse(manifest);
+  if (!parsed.success || !parsed.data.signature) return false;
+  const pubKey = createPublicKey({
+    key: Buffer.concat([SPKI_ED25519_PREFIX, Buffer.from(publicKeyRaw)]),
+    format: "der",
+    type: "spki",
+  });
+  const canonical = Buffer.from(canonicalSiteCalibrationManifest(parsed.data), "utf8");
+  const sigBytes = Buffer.from(parsed.data.signature, "base64");
+  if (sigBytes.length !== 64) return false;
+  return edVerify(null, canonical, pubKey, sigBytes);
+}

@@ -1,0 +1,108 @@
+import { describe, expect, it } from "vitest";
+import {
+  aggregateProcessMinScores,
+  calibrateSiteThreshold,
+  conservativeFpBudget,
+  linearPercentile,
+  signSiteCalibrationManifest,
+  verifySiteCalibrationManifest,
+  type ProcessScoreSample,
+} from "@/lib/content/ml-site-calibration";
+import { signerFromSeed, TEST_SNAPSHOT_SEED } from "@/lib/content/snapshot-manifest";
+
+describe("ml-site-calibration", () => {
+  it("reduces snapshots to the minimum score per (hostId, pid, generation) and drops non-finite values", () => {
+    const samples: ProcessScoreSample[] = [
+      { hostId: "h1", pid: 10, generation: 1, score: 0.08 },
+      { hostId: "h1", pid: 10, generation: 1, score: -0.02 },
+      { hostId: "h1", pid: 10, generation: 1, score: 0.04 },
+      { hostId: "h1", pid: 10, generation: 2, score: 0.05 },
+      { hostId: "h2", pid: 10, generation: 1, score: -0.01 },
+      { hostId: "h2", pid: 99, generation: 1, score: Number.NaN },
+      { hostId: "h2", pid: 98, generation: 1, score: Number.POSITIVE_INFINITY },
+    ];
+    expect(aggregateProcessMinScores(samples)).toEqual([-0.02, 0.05, -0.01]);
+  });
+
+  it("matches Python conservative_fp_budget formula", () => {
+    // n=5743, alpha=0.005, n_eff=5743/8=717.875, margin=1.96*sqrt(0.005*0.995/717.875) ~= 0.005161
+    // alpha_safe = max(0.00125, 0.005 - 0.005161) = 0.00125 -> effective budget = 1.25
+    expect(conservativeFpBudget(5.0, 1000.0, 5743)).toBeCloseTo(1.25, 6);
+    // Larger sample (n=44031) stays above the 0.25*alpha floor (~3.1365)
+    expect(conservativeFpBudget(5.0, 1000.0, 44031)).toBeCloseTo(3.136547, 5);
+  });
+
+  it("computes linear percentiles matching numpy.percentile", () => {
+    expect(linearPercentile([10, 20, 30, 40, 50], 0)).toBe(10);
+    expect(linearPercentile([10, 20, 30, 40, 50], 50)).toBe(30);
+    expect(linearPercentile([10, 20, 30, 40, 50], 25)).toBe(20);
+    expect(linearPercentile([10, 20, 30, 40, 50], 10)).toBeCloseTo(14, 10);
+  });
+
+  it("enforces host coverage, minimum process count, and safety threshold bounds", () => {
+    const singleHost: ProcessScoreSample[] = Array.from({ length: 600 }, (_, i) => ({
+      hostId: "h1",
+      pid: i,
+      generation: 1,
+      score: 0.05,
+    }));
+    expect(calibrateSiteThreshold(singleHost).status).toBe("skipped");
+
+    const tooFewProcs: ProcessScoreSample[] = Array.from({ length: 100 }, (_, i) => ({
+      hostId: i % 2 === 0 ? "h1" : "h2",
+      pid: i,
+      generation: 1,
+      score: 0.05,
+    }));
+    expect(calibrateSiteThreshold(tooFewProcs).status).toBe("skipped");
+
+    const poisoned: ProcessScoreSample[] = Array.from({ length: 600 }, (_, i) => ({
+      hostId: i % 2 === 0 ? "h1" : "h2",
+      pid: i,
+      generation: 1,
+      score: -2.0,
+    }));
+    expect(calibrateSiteThreshold(poisoned).status).toBe("skipped");
+  });
+
+  it("calibrates a multi-host site conservatively and signs/verifies the manifest", async () => {
+    const samples: ProcessScoreSample[] = [];
+    for (let i = 0; i < 1000; i++) {
+      const hostId = i % 2 === 0 ? "h1" : "h2";
+      // Spread benign process min-scores linearly from -0.05 to +0.15; add a higher second snapshot.
+      const minScore = -0.05 + (i / 999) * 0.2;
+      samples.push({ hostId, pid: i, generation: 1, score: minScore + 0.03 });
+      samples.push({ hostId, pid: i, generation: 1, score: minScore });
+    }
+
+    const res = calibrateSiteThreshold(samples, {}, 1_797_345_000);
+    expect(res.status).toBe("calibrated");
+    if (res.status !== "calibrated") return;
+    expect(res.processCount).toBe(1000);
+    expect(res.hostsCovered).toBe(2);
+    expect(res.threshold).toBeLessThan(-0.045);
+
+    const signer = signerFromSeed(TEST_SNAPSHOT_SEED);
+    const signed = await signSiteCalibrationManifest(
+      {
+        schema_version: 1,
+        kind: "ml-site-threshold",
+        model_family: "correlation-gbm-linux",
+        model_version: "0.1.0",
+        threshold: res.threshold,
+        fp_budget_per_endpoint_day: res.effectiveFpBudget,
+        benign_baseline_rate: 1000.0,
+        process_count: res.processCount,
+        hosts_covered: res.hostsCovered,
+        calibrated_at: res.calibratedAt,
+      },
+      signer
+    );
+
+    expect(verifySiteCalibrationManifest(signed, signer.publicKey())).toBe(true);
+    // Tampering with threshold invalidates the Ed25519 signature.
+    expect(
+      verifySiteCalibrationManifest({ ...signed, threshold: signed.threshold + 0.01 }, signer.publicKey())
+    ).toBe(false);
+  });
+});
