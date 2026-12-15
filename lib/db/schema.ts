@@ -21,6 +21,7 @@ import {
   text,
   timestamp,
   bigint,
+  doublePrecision,
   jsonb,
   uniqueIndex,
   integer,
@@ -973,6 +974,80 @@ export const commonSetSnapshots = pgTable(
       columns: [table.tenantId],
       foreignColumns: [tenants.id],
       name: "common_set_snapshots_tenant_id_fkey",
+    })
+      .onUpdate("cascade")
+      .onDelete("cascade"),
+  ],
+);
+
+export const mlScoreSamples = pgTable(
+  "ml_score_samples",
+  {
+    id: text()
+      .primaryKey()
+      .notNull()
+      .$defaultFn(() => randomUUID()),
+    tenantId: text("tenant_id").notNull(),
+    hostId: text("host_id").notNull(),
+    modelFamily: text("model_family").notNull(),
+    modelVersion: text("model_version").notNull(),
+    pid: integer().notNull(),
+    generation: bigint({ mode: "number" }),
+    score: doublePrecision().notNull(),
+    observedAt: timestamp("observed_at", { precision: 3, mode: "date" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => [
+    index("ml_score_samples_tenant_model_observed_idx").using(
+      "btree",
+      table.tenantId.asc().nullsLast(),
+      table.modelFamily.asc().nullsLast(),
+      table.modelVersion.asc().nullsLast(),
+      table.observedAt.desc().nullsLast(),
+    ),
+    index("ml_score_samples_observed_at_idx").using("btree", table.observedAt.asc().nullsLast()),
+    foreignKey({
+      columns: [table.tenantId],
+      foreignColumns: [tenants.id],
+      name: "ml_score_samples_tenant_id_fkey",
+    })
+      .onUpdate("cascade")
+      .onDelete("cascade"),
+  ],
+);
+
+export const mlSiteThresholds = pgTable(
+  "ml_site_thresholds",
+  {
+    id: text()
+      .primaryKey()
+      .notNull()
+      .$defaultFn(() => randomUUID()),
+    tenantId: text("tenant_id").notNull(),
+    modelFamily: text("model_family").notNull(),
+    modelVersion: text("model_version").notNull(),
+    threshold: doublePrecision().notNull(),
+    processCount: integer("process_count").notNull(),
+    hostsCovered: integer("hosts_covered").notNull(),
+    calibratedAt: timestamp("calibrated_at", { precision: 3, mode: "date" }).notNull(),
+    manifest: jsonb().notNull(),
+    updatedAt: timestamp("updated_at", { precision: 3, mode: "date" })
+      .notNull()
+      .$defaultFn(() => new Date())
+      .$onUpdate(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex("ml_site_thresholds_tenant_model_key").using(
+      "btree",
+      table.tenantId.asc().nullsLast(),
+      table.modelFamily.asc().nullsLast(),
+      table.modelVersion.asc().nullsLast(),
+    ),
+    foreignKey({
+      columns: [table.tenantId],
+      foreignColumns: [tenants.id],
+      name: "ml_site_thresholds_tenant_id_fkey",
     })
       .onUpdate("cascade")
       .onDelete("cascade"),

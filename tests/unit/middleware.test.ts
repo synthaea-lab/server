@@ -54,6 +54,9 @@ describe("middleware identity headers", () => {
       "/api/content/artifact",
       "/api/snapshot/manifest",
       "/api/snapshot/artifact",
+      "/api/ml/scores",
+      "/api/ml/threshold",
+      "/api/cron/calibrate-ml-thresholds",
       "/api/v1/ingest/events",
       "/api/v1/ingest/heartbeat",
       "/api/cron/detect-silent-agents",
@@ -130,6 +133,18 @@ describe("middleware identity headers", () => {
       expect(res.headers.get("location"), path).toBeNull();
     }
     for (const path of ["/api/snapshot", "/api/snapshot/other", "/api/snapshot/manifest/extra", "/api/snapshots/manifest"]) {
+      const res = await middleware(spoofedRequest(path));
+      expect(res.headers.get("location"), path).toContain("/login");
+    }
+  });
+
+  it("serves the two agent ML calibration paths without a session and nothing else under /api/ml", async () => {
+    getSession.mockResolvedValue(null);
+    for (const path of ["/api/ml/scores", "/api/ml/threshold"]) {
+      const res = await middleware(spoofedRequest(path));
+      expect(res.headers.get("location"), path).toBeNull();
+    }
+    for (const path of ["/api/ml", "/api/ml/other", "/api/ml/scores/extra", "/api/ml/threshold/extra"]) {
       const res = await middleware(spoofedRequest(path));
       expect(res.headers.get("location"), path).toContain("/login");
     }
