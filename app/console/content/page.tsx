@@ -16,10 +16,14 @@ export const metadata: Metadata = { title: "Content" };
 export default async function ContentPage() {
   const caller = await requireConsoleTenant({ withRole: true });
   if ("noOrganization" in caller) return <NoOrganization />;
-  const retentionDays = mlCalibrationParamsFromEnv(process.env).retentionDays;
   const [{ rings, truncated }, mlResult] = await Promise.all([
     loadRings(db, caller.tenantId),
-    loadMlCalibrationObservability(db, caller.tenantId, new Date(), { retentionDays })
+    Promise.resolve()
+      .then(() =>
+        loadMlCalibrationObservability(db, caller.tenantId, new Date(), {
+          retentionDays: mlCalibrationParamsFromEnv(process.env).retentionDays,
+        })
+      )
       .then((data) => ({ data, loadError: false as const }))
       .catch((error: unknown) => {
         console.error("ML calibration observability load error:", error);
