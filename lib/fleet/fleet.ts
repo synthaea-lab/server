@@ -5,6 +5,7 @@ import {
   fleetStatus,
   lostRecently,
   sensorsOf,
+  type CorrelatorShedding,
   type EtwShedding,
   type Misordering,
   type RingLoss,
@@ -52,6 +53,8 @@ export type FleetAgent = {
     alertsDropped: number;
     /** What the Windows ETW sensor's caches shed, and the command lines it could not read, since it started; zeros elsewhere (#91). */
     etwShedding: EtwShedding;
+    /** What the correlator's bounded web-shell pairing and UDP flow gate shed since the agent started (agent#354). */
+    correlatorShedding: CorrelatorShedding;
     /** What the Linux eBPF probes lost to a full ring since the agent started; zeros elsewhere (#95). */
     ringLoss: RingLoss;
     /** Events the Linux agent judged out of timestamp order since it started; zeros elsewhere. */
@@ -133,6 +136,13 @@ function healthView(health: AgentHealth, sensors: SensorState[], now: Date): Non
       cmdlinesFromCreation: Number(health.etwCmdlinesFromCreation),
       cmdlinesLost: Number(health.etwCmdlinesLost),
       creationCmdlinesShed: Number(health.etwCreationCmdlinesShed),
+    },
+    correlatorShedding: {
+      webShellPendingOverflow: Number(health.webShellPendingOverflow),
+      webShellRequestsEvicted: Number(health.webShellRequestsEvicted),
+      webShellLateWindowExpired: Number(health.webShellLateWindowExpired),
+      udpSendRepeatsSuppressed: Number(health.udpSendRepeatsSuppressed),
+      udpSendFlowsEvicted: Number(health.udpSendFlowsEvicted),
     },
     ringLoss: {
       dropped: Number(health.ringDropped),

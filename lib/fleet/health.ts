@@ -94,6 +94,37 @@ export function etwSheddingSummary(shed: EtwShedding): string {
   return moved.length === 0 ? "none" : moved.join(", ");
 }
 
+/**
+ * What the correlator's bounded state shed since the agent started, on every platform (agent#354).
+ * None of it is telemetry the server never receives, so none of it is a loss counter: the web-shell
+ * pairing degrades to a generic alert, and the UDP gate drops repeats on purpose.
+ */
+export type CorrelatorShedding = {
+  /** Shells alerted generically at once because the pending queue was full. */
+  webShellPendingOverflow: number;
+  /** Access-log requests dropped from the request ring before a shell could use them. */
+  webShellRequestsEvicted: number;
+  /** Pending shells whose late window closed with no access-log line. */
+  webShellLateWindowExpired: number;
+  /** Datagrams of a flow already admitted, kept off the bus by the UDP flow gate. */
+  udpSendRepeatsSuppressed: number;
+  /** Flows the UDP gate forgot at its cap while still remembered as recently admitted. */
+  udpSendFlowsEvicted: number;
+};
+
+/** The correlator's shedding in one cell: "none" when nothing was shed, else only what moved. */
+export function correlatorSheddingSummary(shed: CorrelatorShedding): string {
+  const parts = [
+    [shed.webShellPendingOverflow, "web shells alerted without a request"],
+    [shed.webShellRequestsEvicted, "web requests evicted"],
+    [shed.webShellLateWindowExpired, "web shells with no request in time"],
+    [shed.udpSendRepeatsSuppressed, "UDP repeats suppressed"],
+    [shed.udpSendFlowsEvicted, "UDP flows evicted"],
+  ] as const;
+  const moved = parts.filter(([count]) => count > 0).map(([count, what]) => `${count} ${what}`);
+  return moved.length === 0 ? "none" : moved.join(", ");
+}
+
 /** What the Linux eBPF probes lost to a full ring buffer (agent#336). */
 export type RingLoss = {
   /** Events lost, summed over every ring. */

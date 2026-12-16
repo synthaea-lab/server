@@ -1,7 +1,7 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import type { FleetAgent } from "@/lib/fleet/fleet";
-import { etwSheddingSummary, iocFeedSummary, misorderingSummary, ringLossSummary } from "@/lib/fleet/health";
+import { correlatorSheddingSummary, etwSheddingSummary, iocFeedSummary, misorderingSummary, ringLossSummary } from "@/lib/fleet/health";
 import { fleetViewHref, hostSignals } from "@/lib/fleet/view";
 import { formatAge, formatTime } from "@/lib/ui/time";
 import { HostStatusBadge } from "@/components/StateBadges";
@@ -140,6 +140,7 @@ export function SensorsTable({ agents }: { agents: FleetAgent[] }) {
         <Th>Parent images evicted</Th>
         <Th>IOC feed</Th>
         <Th>ETW caches shed</Th>
+        <Th>Correlator shed</Th>
         <Th>eBPF events lost</Th>
         <Th>Events out of order</Th>
       </THead>
@@ -150,6 +151,7 @@ export function SensorsTable({ agents }: { agents: FleetAgent[] }) {
             <BeaconTd agent={agent}>{(h) => `${h.parentImageEvictedLive} live, ${h.parentImageEvictedDead} exited`}</BeaconTd>
             <BeaconTd agent={agent}>{(h) => iocFeedSummary(h)}</BeaconTd>
             <BeaconTd agent={agent}>{(h) => etwSheddingSummary(h.etwShedding)}</BeaconTd>
+            <BeaconTd agent={agent}>{(h) => correlatorSheddingSummary(h.correlatorShedding)}</BeaconTd>
             <BeaconTd agent={agent}>{(h) => ringLossSummary(h.ringLoss)}</BeaconTd>
             <BeaconTd agent={agent}>{(h) => misorderingSummary(h.misordering)}</BeaconTd>
           </Tr>

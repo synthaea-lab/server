@@ -1,5 +1,5 @@
 import type { FleetAgent } from "@/lib/fleet/fleet";
-import { etwSheddingSummary, iocFeedSummary, misorderingSummary, ringLossSummary } from "@/lib/fleet/health";
+import { correlatorSheddingSummary, etwSheddingSummary, iocFeedSummary, misorderingSummary, ringLossSummary } from "@/lib/fleet/health";
 import { Panel, Section } from "@/components/ui/Page";
 
 type Health = NonNullable<FleetAgent["health"]>;
@@ -27,6 +27,7 @@ function counterGroups(health: Health): { title: string; counters: Counter[] }[]
         { label: "Parent images evicted", value: `${health.parentImageEvictedLive} live, ${health.parentImageEvictedDead} exited`, loss: health.parentImageEvictedLive > 0 },
         { label: "IOC feed", value: iocFeedSummary(health) },
         { label: "ETW caches shed", value: etwSheddingSummary(health.etwShedding) },
+        { label: "Correlator shed", value: correlatorSheddingSummary(health.correlatorShedding) },
         { label: "eBPF events lost", value: ringLossSummary(health.ringLoss), loss: health.ringLoss.dropped > 0 },
         { label: "Events out of order", value: misorderingSummary(health.misordering) },
       ],

@@ -71,6 +71,11 @@ export const agentHealth = pgTable(
     etwCmdlinesFromCreation: bigint("etw_cmdlines_from_creation", { mode: "bigint" }).default(sql`0`).notNull(),
     etwCmdlinesLost: bigint("etw_cmdlines_lost", { mode: "bigint" }).default(sql`0`).notNull(),
     etwCreationCmdlinesShed: bigint("etw_creation_cmdlines_shed", { mode: "bigint" }).default(sql`0`).notNull(),
+    webShellPendingOverflow: bigint("web_shell_pending_overflow", { mode: "bigint" }).default(sql`0`).notNull(),
+    webShellRequestsEvicted: bigint("web_shell_requests_evicted", { mode: "bigint" }).default(sql`0`).notNull(),
+    webShellLateWindowExpired: bigint("web_shell_late_window_expired", { mode: "bigint" }).default(sql`0`).notNull(),
+    udpSendRepeatsSuppressed: bigint("udp_send_repeats_suppressed", { mode: "bigint" }).default(sql`0`).notNull(),
+    udpSendFlowsEvicted: bigint("udp_send_flows_evicted", { mode: "bigint" }).default(sql`0`).notNull(),
     sensors: jsonb().notNull(),
   },
   (table) => [

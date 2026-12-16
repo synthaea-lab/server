@@ -5,6 +5,7 @@ import {
   SILENCE_THRESHOLD_MS,
   fleetStatus,
   etwSheddingSummary,
+  correlatorSheddingSummary,
   misorderingSummary,
   ringLossSummary,
   iocFeedSummary,
@@ -141,6 +142,23 @@ describe("parseHeartbeatBody", () => {
     ]);
   });
 
+  it("reads what the correlator shed, and counts it as zero for an agent that predates it (agent#354)", () => {
+    const fields = [
+      "web_shell_pending_overflow",
+      "web_shell_requests_evicted",
+      "web_shell_late_window_expired",
+      "udp_send_repeats_suppressed",
+      "udp_send_flows_evicted",
+    ] as const;
+    const shed = parseHeartbeatBody({
+      beacon: beacon(Object.fromEntries(fields.map((field, i) => [field, 41 + i]))),
+    });
+    expect(fields.map((field) => shed?.[field])).toEqual([41, 42, 43, 44, 45]);
+
+    const old = parseHeartbeatBody({ beacon: beacon() });
+    expect(fields.map((field) => old?.[field])).toEqual([0, 0, 0, 0, 0]);
+  });
+
   it("returns null for a body with no usable beacon instead of throwing", () => {
     for (const body of [null, "x", 7, {}, { beacon: null }, { beacon: { timestamp_ns: 1 } }]) {
       expect(parseHeartbeatBody(body)).toBeNull();
@@ -155,7 +173,7 @@ describe("parseHeartbeatBody", () => {
     expect(parseHeartbeatBody({ beacon: beacon({ rarity_applied: -1 }) })).toBeNull();
     expect(parseHeartbeatBody({ beacon: beacon({ rarity_withheld: 0.5 }) })).toBeNull();
     expect(parseHeartbeatBody({ beacon: beacon({ rarity_unapplied: "3" }) })).toBeNull();
-    for (const field of ["watchdog_restarts", "tamper_events", "parent_image_evicted_live", "parent_image_evicted_dead", "ioc_indicators", "ioc_findings", "ioc_cooled_down", "ioc_own_skipped", "ioc_sibling_skipped", "alerts_dropped", "etw_pid_cache_evicted", "etw_silo_evicted", "etw_marks_dropped", "etw_quarantine_unremembered", "ring_dropped", "exec_ring_dropped", "etw_cmdlines_from_creation", "etw_cmdlines_lost", "etw_creation_cmdlines_shed"]) {
+    for (const field of ["watchdog_restarts", "tamper_events", "parent_image_evicted_live", "parent_image_evicted_dead", "ioc_indicators", "ioc_findings", "ioc_cooled_down", "ioc_own_skipped", "ioc_sibling_skipped", "alerts_dropped", "etw_pid_cache_evicted", "etw_silo_evicted", "etw_marks_dropped", "etw_quarantine_unremembered", "ring_dropped", "exec_ring_dropped", "etw_cmdlines_from_creation", "etw_cmdlines_lost", "etw_creation_cmdlines_shed", "web_shell_pending_overflow", "web_shell_requests_evicted", "web_shell_late_window_expired", "udp_send_repeats_suppressed", "udp_send_flows_evicted"]) {
       expect(parseHeartbeatBody({ beacon: beacon({ [field]: -1 }) }), `${field} -1`).toBeNull();
       expect(parseHeartbeatBody({ beacon: beacon({ [field]: 0.5 }) }), `${field} 0.5`).toBeNull();
       expect(parseHeartbeatBody({ beacon: beacon({ [field]: "3" }) }), `${field} "3"`).toBeNull();
@@ -360,6 +378,28 @@ describe("ringLossSummary (#95)", () => {
   it("gives the total, and the process starts among it when the exec ring lost any", () => {
     expect(ringLossSummary({ dropped: 1000, execDropped: 0 })).toBe("1000");
     expect(ringLossSummary({ dropped: 1000, execDropped: 3 })).toBe("1000 (3 process starts)");
+  });
+});
+
+describe("correlatorSheddingSummary", () => {
+  const shed = (over: Partial<Parameters<typeof correlatorSheddingSummary>[0]> = {}) => ({
+    webShellPendingOverflow: 0,
+    webShellRequestsEvicted: 0,
+    webShellLateWindowExpired: 0,
+    udpSendRepeatsSuppressed: 0,
+    udpSendFlowsEvicted: 0,
+    ...over,
+  });
+
+  it("says none when the correlator shed nothing", () => {
+    expect(correlatorSheddingSummary(shed())).toBe("none");
+  });
+
+  it("names only what moved", () => {
+    expect(correlatorSheddingSummary(shed({ udpSendRepeatsSuppressed: 999 }))).toBe("999 UDP repeats suppressed");
+    expect(correlatorSheddingSummary(shed({ webShellPendingOverflow: 3, webShellLateWindowExpired: 5, udpSendFlowsEvicted: 1 }))).toBe(
+      "3 web shells alerted without a request, 5 web shells with no request in time, 1 UDP flows evicted"
+    );
   });
 });
 
