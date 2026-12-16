@@ -16,6 +16,8 @@ export type AuditAction =
   | "enrollment.renew"
   | "enrollment.self"
   | "enrollment.token.mint"
+  | "ml.calibration.recalibrate"
+  | "ml.calibration.reset"
   | "notify.channel.create"
   | "notify.channel.delete"
   | "notify.channel.disable"

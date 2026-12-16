@@ -172,6 +172,26 @@ export async function listActiveMlModels(
     .where(and(eq(mlScoreSamples.tenantId, tenantId), gte(mlScoreSamples.observedAt, since)));
 }
 
+/** Deletes the stored site threshold override for `(tenantId, modelFamily, modelVersion)`. */
+export async function deleteSiteThreshold(
+  db: Executor,
+  tenantId: string,
+  modelFamily: string,
+  modelVersion: string
+): Promise<{ deleted: boolean }> {
+  const removed = await db
+    .delete(mlSiteThresholds)
+    .where(
+      and(
+        eq(mlSiteThresholds.tenantId, tenantId),
+        eq(mlSiteThresholds.modelFamily, modelFamily),
+        eq(mlSiteThresholds.modelVersion, modelVersion)
+      )
+    )
+    .returning({ tenantId: mlSiteThresholds.tenantId });
+  return { deleted: removed.length > 0 };
+}
+
 /** Fetches the stored raw manifest JSON for `(tenantId, modelFamily, modelVersion)`, if any. */
 export async function loadStoredSiteThreshold(
   db: Executor,

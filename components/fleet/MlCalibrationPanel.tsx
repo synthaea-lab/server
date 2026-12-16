@@ -7,6 +7,7 @@ import type { Tone } from "@/lib/ui/tone";
 import { formatTime } from "@/lib/ui/time";
 import { Badge } from "@/components/ui/Badge";
 import { Footnote, Panel, Section } from "@/components/ui/Page";
+import { MlCalibrationControls } from "@/components/fleet/MlCalibrationControls";
 
 const HEALTH_TONE: Record<MlCalibrationHealth, Tone> = {
   healthy: "success",
@@ -33,12 +34,33 @@ function fmtDelta(value: number | null): string {
   return `${value >= 0 ? "+" : ""}${value.toFixed(4)}`;
 }
 
+function ThresholdMetrics({ model: m }: { model: MlModelCalibrationStatus }) {
+  return (
+    <dl className="grid grid-cols-3 gap-2 border-t border-line pt-3 text-xs">
+      <div>
+        <dt className="text-fg-subtle">Active threshold</dt>
+        <dd className="mt-0.5 font-mono text-sm font-medium text-fg">{fmtThreshold(m.activeThreshold)}</dd>
+      </div>
+      <div>
+        <dt className="text-fg-subtle">Shipped default</dt>
+        <dd className="mt-0.5 font-mono text-sm text-fg-muted">{fmtThreshold(m.defaultThreshold)}</dd>
+      </div>
+      <div>
+        <dt className="text-fg-subtle">Drift (Δ)</dt>
+        <dd className="mt-0.5 font-mono text-sm text-fg-muted">{fmtDelta(m.deltaFromDefault)}</dd>
+      </div>
+    </dl>
+  );
+}
+
 function ModelCalibrationCard({
   model: m,
   retentionDays,
+  isAdmin,
 }: {
   model: MlModelCalibrationStatus;
   retentionDays: number;
+  isAdmin: boolean;
 }) {
   return (
     <Panel className="flex flex-col gap-3 p-4">
@@ -51,20 +73,7 @@ function ModelCalibrationCard({
           {HEALTH_LABEL[m.status]}
         </Badge>
       </div>
-      <dl className="grid grid-cols-3 gap-2 border-t border-line pt-3 text-xs">
-        <div>
-          <dt className="text-fg-subtle">Active threshold</dt>
-          <dd className="mt-0.5 font-mono text-sm font-medium text-fg">{fmtThreshold(m.activeThreshold)}</dd>
-        </div>
-        <div>
-          <dt className="text-fg-subtle">Shipped default</dt>
-          <dd className="mt-0.5 font-mono text-sm text-fg-muted">{fmtThreshold(m.defaultThreshold)}</dd>
-        </div>
-        <div>
-          <dt className="text-fg-subtle">Drift (Δ)</dt>
-          <dd className="mt-0.5 font-mono text-sm text-fg-muted">{fmtDelta(m.deltaFromDefault)}</dd>
-        </div>
-      </dl>
+      <ThresholdMetrics model={m} />
       <div className="space-y-1 text-xs text-fg-muted">
         <p>
           Coverage: <span className="font-medium text-fg">{m.hostsCovered}</span> host
@@ -90,6 +99,13 @@ function ModelCalibrationCard({
           ))}
         </ul>
       )}
+      {isAdmin && (
+        <MlCalibrationControls
+          modelFamily={m.modelFamily}
+          modelVersion={m.modelVersion}
+          hasActiveThreshold={m.activeThreshold !== null}
+        />
+      )}
     </Panel>
   );
 }
@@ -98,9 +114,11 @@ function ModelCalibrationCard({
 export function MlCalibrationPanel({
   data,
   loadError = false,
+  isAdmin = false,
 }: {
   data: MlCalibrationObservability | null;
   loadError?: boolean;
+  isAdmin?: boolean;
 }) {
   return (
     <Section
@@ -127,6 +145,7 @@ export function MlCalibrationPanel({
               key={`${m.modelFamily}:${m.modelVersion}`}
               model={m}
               retentionDays={data.retentionDays}
+              isAdmin={isAdmin}
             />
           ))}
         </div>

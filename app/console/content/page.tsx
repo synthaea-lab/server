@@ -37,7 +37,7 @@ export default async function ContentPage() {
         description="The rules, IOC feeds and models the agents run, released ring by ring. A ring whose hosts degrade after a release can be halted, or rolled back to the release before."
       />
       <RingPanel rings={rings} truncated={truncated} isAdmin={caller.isAdmin} />
-      <MlCalibrationPanel data={mlResult.data} loadError={mlResult.loadError} />
+      <MlCalibrationPanel data={mlResult.data} loadError={mlResult.loadError} isAdmin={caller.isAdmin} />
     </div>
   );
 }
