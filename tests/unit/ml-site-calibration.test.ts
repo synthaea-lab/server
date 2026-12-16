@@ -138,5 +138,13 @@ describe("ml-site-calibration", () => {
     expect(
       calibrateSiteThreshold(excessiveDrift, { defaultThreshold: -0.02034, maxDriftFromDefault: 0.05 }).status
     ).toBe("skipped");
+
+    // Non-finite or negative maxDriftFromDefault must fail closed, never disable safety bounds.
+    expect(
+      calibrateSiteThreshold(excessiveDrift, { defaultThreshold: -0.02034, maxDriftFromDefault: Number.NaN }).status
+    ).toBe("skipped");
+    expect(
+      calibrateSiteThreshold(excessiveDrift, { defaultThreshold: -0.02034, maxDriftFromDefault: -0.01 }).status
+    ).toBe("skipped");
   });
 });

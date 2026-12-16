@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, lt } from "drizzle-orm";
+import { and, asc, eq, gte, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Executor } from "@/lib/db";
 import { mlScoreSamples, mlSiteThresholds } from "@/lib/db/schema";
@@ -211,20 +211,29 @@ async function loadPreviousCalibratedAt(
   return previous ? previous.calibratedAt : null;
 }
 
+/**
+ * Loads recent samples fairly across hosts: ranks rows per `host_id` by recency, caps each
+ * host at `maxPerHost`, and orders by rank ascending before applying the global `maxSamples`
+ * limit so a single flooding host cannot evict clean hosts from the SQL result.
+ */
 async function loadRecentSamples(
   db: Executor,
   tenantId: string,
   modelFamily: string,
   modelVersion: string,
   since: Date,
-  maxSamples: number
+  maxSamples: number,
+  maxPerHost: number
 ): Promise<ProcessScoreSample[]> {
-  return db
+  const ranked = db
     .select({
       hostId: mlScoreSamples.hostId,
       pid: mlScoreSamples.pid,
       generation: mlScoreSamples.generation,
       score: mlScoreSamples.score,
+      rn: sql<number>`row_number() over (partition by ${mlScoreSamples.hostId} order by ${mlScoreSamples.observedAt} desc)`.as(
+        "rn"
+      ),
     })
     .from(mlScoreSamples)
     .where(
@@ -235,7 +244,18 @@ async function loadRecentSamples(
         gte(mlScoreSamples.observedAt, since)
       )
     )
-    .orderBy(desc(mlScoreSamples.observedAt))
+    .as("ranked");
+
+  return db
+    .select({
+      hostId: ranked.hostId,
+      pid: ranked.pid,
+      generation: ranked.generation,
+      score: ranked.score,
+    })
+    .from(ranked)
+    .where(lte(ranked.rn, maxPerHost))
+    .orderBy(asc(ranked.rn))
     .limit(maxSamples);
 }
 
@@ -292,11 +312,10 @@ export async function publishSiteThreshold(
   }
 
   const since = new Date(now.getTime() - params.retentionDays * 86_400_000);
-  const samples = await loadRecentSamples(db, tenantId, modelFamily, modelVersion, since, params.maxSamples);
-  const defaultThreshold =
-    overrides.defaultThreshold !== undefined
-      ? overrides.defaultThreshold
-      : lookupDefaultModelThreshold(modelFamily, modelVersion);
+  const samples = await loadRecentSamples(
+    db, tenantId, modelFamily, modelVersion, since, params.maxSamples, params.maxProcessesPerHost
+  );
+  const defaultThreshold = overrides.defaultThreshold ?? lookupDefaultModelThreshold(modelFamily, modelVersion);
   const outcome = calibrateSiteThreshold(samples, { ...params, defaultThreshold }, calibratedAtSec);
   if (outcome.status === "skipped") {
     return { status: "skipped", modelFamily, modelVersion, reason: outcome.reason };

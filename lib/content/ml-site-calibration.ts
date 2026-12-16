@@ -205,7 +205,10 @@ function computeHostThreshold(scores: readonly number[], cfg: SiteCalibrationPar
   return linearPercentile(scores, (eff / cfg.benignRatePerDay) * 100.0);
 }
 
-function effectiveSafetyBounds(cfg: SiteCalibrationParams): [number, number] {
+function effectiveSafetyBounds(cfg: SiteCalibrationParams): [number, number] | null {
+  if (!Number.isFinite(cfg.maxDriftFromDefault) || cfg.maxDriftFromDefault < 0) {
+    return null;
+  }
   let lo = cfg.minThreshold;
   let hi = cfg.maxThreshold;
   if (cfg.defaultThreshold !== null && cfg.defaultThreshold !== undefined && Number.isFinite(cfg.defaultThreshold)) {
@@ -259,7 +262,11 @@ export function calibrateSiteThreshold(
         )
       : linearPercentile(pooled, (effectiveFpBudget / cfg.benignRatePerDay) * 100.0);
 
-  const [lo, hi] = effectiveSafetyBounds(cfg);
+  const bounds = effectiveSafetyBounds(cfg);
+  if (!bounds) {
+    return { status: "skipped", reason: `invalid maxDriftFromDefault (${cfg.maxDriftFromDefault})` };
+  }
+  const [lo, hi] = bounds;
   if (!Number.isFinite(threshold) || threshold < lo || threshold > hi) {
     return {
       status: "skipped",

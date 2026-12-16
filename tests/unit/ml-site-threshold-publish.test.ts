@@ -50,6 +50,21 @@ function makeMockDb(state: MockDbState): Executor {
           }),
         };
       }
+      if (idx === 1) {
+        return {
+          from: () => ({
+            where: () => ({
+              as: () => ({
+                hostId: "hostId",
+                pid: "pid",
+                generation: "generation",
+                score: "score",
+                rn: "rn",
+              }),
+            }),
+          }),
+        };
+      }
       return {
         from: () => ({
           where: () => ({
@@ -244,6 +259,39 @@ describe("publishSiteThreshold", () => {
     expect(outcome.status).toBe("skipped");
     if (outcome.status === "skipped") {
       expect(outcome.reason).toMatch(/not later than/);
+    }
+    expect(state.upserted).toHaveLength(0);
+  });
+
+  it("enforces default-threshold drift bounds when called with mlCalibrationParamsFromEnv({})", async () => {
+    const { signer } = makeTestSigner();
+    const samples: MockDbState["samples"] = [];
+    for (let h = 0; h < 3; h += 1) {
+      for (let i = 0; i < 200; i += 1) {
+        samples.push({
+          hostId: `host-${h}`,
+          pid: i + 1,
+          generation: 1,
+          // Strongly poisoned benign scores far below correlation-gbm-linux:0.1.0 default (-0.015643)
+          score: -0.45,
+        });
+      }
+    }
+    const state: MockDbState = { previous: [], samples, upserted: [] };
+
+    const outcome = await publishSiteThreshold(
+      makeMockDb(state),
+      "tenant-1",
+      "correlation-gbm-linux",
+      "0.1.0",
+      signer,
+      new Date("2026-12-15T12:00:00Z"),
+      mlCalibrationParamsFromEnv({})
+    );
+
+    expect(outcome.status).toBe("skipped");
+    if (outcome.status === "skipped") {
+      expect(outcome.reason).toMatch(/outside safety bounds/);
     }
     expect(state.upserted).toHaveLength(0);
   });
