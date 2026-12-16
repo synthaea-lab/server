@@ -56,6 +56,15 @@ export const MlThresholdQuery = z.object({
     .default(DEFAULT_ML_MODEL_VERSION),
 });
 
+/** Strict body schema for admin recalibrate/reset actions (no defaults, unknown keys rejected). */
+export const MlAdminModelActionPayload = z
+  .object({
+    model_family: z.string().min(1).max(128).regex(MODEL_IDENTIFIER, "Invalid model_family"),
+    model_version: z.string().min(1).max(64).regex(MODEL_IDENTIFIER, "Invalid model_version"),
+  })
+  .strict();
+export type MlAdminModelActionPayload = z.infer<typeof MlAdminModelActionPayload>;
+
 export type MlCalibrationPublishParams = SiteCalibrationParams & {
   /** Rolling window of benign samples retained and considered for calibration. */
   retentionDays: number;

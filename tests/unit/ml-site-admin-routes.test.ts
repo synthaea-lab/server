@@ -76,15 +76,18 @@ describe("POST /api/ml/observability/recalibrate", () => {
     expect(mocks.publishSiteThreshold).not.toHaveBeenCalled();
   });
 
-  it("rejects invalid model identifiers with 400", async () => {
+  it("rejects empty, camelCase, or invalid model identifiers with 400", async () => {
     mocks.requireTenantAdmin.mockResolvedValue({ tenantId: "t1", userId: "u1" });
-    const res = await recalibratePost(
-      jsonReq("http://localhost/api/ml/observability/recalibrate", {
-        model_family: "../evil",
-        model_version: "0.1.0",
-      })
-    );
-    expect(res.status).toBe(400);
+    for (const payload of [
+      {},
+      { modelFamily: "correlation-gbm-linux", modelVersion: "0.2.0" },
+      { model_family: "../evil", model_version: "0.1.0" },
+    ]) {
+      const res = await recalibratePost(
+        jsonReq("http://localhost/api/ml/observability/recalibrate", payload)
+      );
+      expect(res.status).toBe(400);
+    }
     expect(mocks.publishSiteThreshold).not.toHaveBeenCalled();
   });
 
@@ -143,6 +146,31 @@ describe("POST /api/ml/observability/recalibrate", () => {
       })
     );
   });
+
+  it("returns 200 and audits when recalibration is skipped", async () => {
+    mocks.requireTenantAdmin.mockResolvedValue({ tenantId: "t1", userId: "u1" });
+    mocks.loadSnapshotSigner.mockReturnValue({ sign: vi.fn(), publicKey: vi.fn() });
+    mocks.publishSiteThreshold.mockResolvedValue({
+      status: "skipped",
+      modelFamily: "correlation-gbm-linux",
+      modelVersion: "0.2.0",
+      reason: "insufficient host coverage",
+    });
+
+    const res = await recalibratePost(
+      jsonReq("http://localhost/api/ml/observability/recalibrate", {
+        model_family: "correlation-gbm-linux",
+        model_version: "0.2.0",
+      })
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.outcome.status).toBe("skipped");
+    expect(mocks.recordAudit).toHaveBeenCalledWith(
+      { isTx: true },
+      expect.objectContaining({ action: "ml.calibration.recalibrate" })
+    );
+  });
 });
 
 describe("POST /api/ml/observability/reset", () => {
@@ -168,15 +196,18 @@ describe("POST /api/ml/observability/reset", () => {
     expect(mocks.deleteSiteThreshold).not.toHaveBeenCalled();
   });
 
-  it("rejects invalid body with 400", async () => {
+  it("rejects empty, camelCase, or invalid body with 400", async () => {
     mocks.requireTenantAdmin.mockResolvedValue({ tenantId: "t1", userId: "u1" });
-    const res = await resetPost(
-      jsonReq("http://localhost/api/ml/observability/reset", {
-        model_family: "correlation-gbm-linux",
-        model_version: "",
-      })
-    );
-    expect(res.status).toBe(400);
+    for (const payload of [
+      {},
+      { modelFamily: "correlation-gbm-linux", modelVersion: "0.2.0" },
+      { model_family: "correlation-gbm-linux", model_version: "" },
+    ]) {
+      const res = await resetPost(
+        jsonReq("http://localhost/api/ml/observability/reset", payload)
+      );
+      expect(res.status).toBe(400);
+    }
     expect(mocks.deleteSiteThreshold).not.toHaveBeenCalled();
   });
 
@@ -210,6 +241,32 @@ describe("POST /api/ml/observability/reset", () => {
         tenantId: "t1",
         userId: "u1",
         action: "ml.calibration.reset",
+      })
+    );
+  });
+
+  it("returns deleted: false and still audits when no row exists", async () => {
+    mocks.requireTenantAdmin.mockResolvedValue({ tenantId: "t1", userId: "u1" });
+    mocks.deleteSiteThreshold.mockResolvedValue({ deleted: false });
+
+    const res = await resetPost(
+      jsonReq("http://localhost/api/ml/observability/reset", {
+        model_family: "correlation-gbm-linux",
+        model_version: "0.2.0",
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      status: "reset",
+      deleted: false,
+      modelFamily: "correlation-gbm-linux",
+      modelVersion: "0.2.0",
+    });
+    expect(mocks.recordAudit).toHaveBeenCalledWith(
+      { isTx: true },
+      expect.objectContaining({
+        action: "ml.calibration.reset",
+        details: expect.objectContaining({ deleted: false }),
       })
     );
   });

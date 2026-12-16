@@ -5,14 +5,16 @@ import { recordAudit } from "@/lib/audit";
 import { invalidRequest, route } from "@/lib/http/handler";
 import { readJsonBody } from "@/lib/http/json-body";
 import {
-  MlThresholdQuery,
+  MlAdminModelActionPayload,
   deleteSiteThreshold,
 } from "@/lib/content/ml-site-threshold-publish";
 
 /**
  * POST /api/ml/observability/reset
  * Admin endpoint: delete the active per-site ML threshold override for one
- * `(model_family, model_version)` pair so agents fall back to the shipped default.
+ * `(model_family, model_version)` pair. Temporary until the next scheduled
+ * calibration run; agents with hot-reset sync clear their cached override on
+ * their next poll (HTTP 404).
  */
 export const POST = route("POST /api/ml/observability/reset", async (req: NextRequest) => {
   const authed = await requireTenantAdmin(req);
@@ -20,7 +22,7 @@ export const POST = route("POST /api/ml/observability/reset", async (req: NextRe
 
   const read = await readJsonBody(req);
   if ("response" in read) return read.response;
-  const parsed = MlThresholdQuery.safeParse(read.body);
+  const parsed = MlAdminModelActionPayload.safeParse(read.body);
   if (!parsed.success) return invalidRequest(parsed.error);
 
   const { model_family: modelFamily, model_version: modelVersion } = parsed.data;

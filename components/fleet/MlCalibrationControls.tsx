@@ -58,8 +58,9 @@ function ResetConfirmation({
   return (
     <div className="space-y-2 rounded-md border border-danger/30 bg-danger/5 p-2.5 text-xs">
       <p className="text-fg">
-        Remove site override for <span className="font-mono">{modelFamily}</span> v{modelVersion}?
-        Agents will revert to the shipped default threshold on next sync or startup.
+        Remove the stored site override for <span className="font-mono">{modelFamily}</span> v{modelVersion}?
+        This is temporary until the next scheduled calibration run; agents with hot-reset sync
+        will revert to the shipped default on their next poll.
       </p>
       <div className="flex gap-2">
         <Button size="sm" variant="danger" disabled={busy} onClick={onConfirm}>
@@ -105,7 +106,7 @@ export function MlCalibrationControls({ modelFamily, modelVersion, hasActiveThre
     setConfirmReset(false);
     setMessage(
       res.data.deleted
-        ? "Site override removed. Agents will fall back to the shipped default on next sync or startup."
+        ? "Site override cleared until the next scheduled calibration run. Agents with hot-reset sync will revert on their next poll."
         : "No active site override to remove."
     );
     router.refresh();

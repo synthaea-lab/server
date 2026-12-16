@@ -6,7 +6,7 @@ import { invalidRequest, route } from "@/lib/http/handler";
 import { readJsonBody } from "@/lib/http/json-body";
 import { loadSnapshotSigner } from "@/lib/content/snapshot-manifest";
 import {
-  MlThresholdQuery,
+  MlAdminModelActionPayload,
   mlCalibrationParamsFromEnv,
   publishSiteThreshold,
 } from "@/lib/content/ml-site-threshold-publish";
@@ -22,7 +22,7 @@ export const POST = route("POST /api/ml/observability/recalibrate", async (req: 
 
   const read = await readJsonBody(req);
   if ("response" in read) return read.response;
-  const parsed = MlThresholdQuery.safeParse(read.body);
+  const parsed = MlAdminModelActionPayload.safeParse(read.body);
   if (!parsed.success) return invalidRequest(parsed.error);
 
   const signer = loadSnapshotSigner();
