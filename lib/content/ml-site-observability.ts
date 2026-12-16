@@ -3,15 +3,11 @@ import type { Executor } from "@/lib/db";
 import { mlScoreSamples, mlSiteThresholds } from "@/lib/db/schema";
 import { DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS } from "@/lib/content/ml-site-threshold-publish";
 
-/**
- * Shipped default thresholds for registered correlation models.
- * Used as the baseline reference when computing per-tenant threshold drift.
- */
-export const DEFAULT_MODEL_THRESHOLDS: Readonly<Record<string, number>> = {
-  "correlation-gbm-linux:0.1.0": -0.036506,
-  "correlation-gbm-linux:0.2.0": -0.02034,
-  "correlation-iforest-linux:0.1.0": -0.016991,
-};
+import {
+  DEFAULT_MODEL_THRESHOLDS,
+  lookupDefaultModelThreshold,
+} from "@/lib/content/ml-site-calibration";
+export { DEFAULT_MODEL_THRESHOLDS, lookupDefaultModelThreshold };
 
 /** Agent-side SiteCalibrationManifest TTL (days) before agents reject and fall back to default. */
 export const ML_THRESHOLD_TTL_DAYS = 14;
@@ -66,15 +62,7 @@ export type MlObservabilityOptions = {
   driftAlertDelta?: number;
 };
 
-export function lookupDefaultModelThreshold(
-  modelFamily: string,
-  modelVersion: string
-): number | null {
-  const key = `${modelFamily}:${modelVersion}`;
-  return Object.prototype.hasOwnProperty.call(DEFAULT_MODEL_THRESHOLDS, key)
-    ? DEFAULT_MODEL_THRESHOLDS[key]
-    : null;
-}
+
 
 export type RawThresholdSnapshot = {
   modelFamily: string;

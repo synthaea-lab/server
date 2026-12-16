@@ -7,6 +7,7 @@ import type { SnapshotSigner } from "@/lib/content/snapshot-manifest";
 import {
   calibrateSiteThreshold,
   DEFAULT_SITE_CALIBRATION_PARAMS,
+  lookupDefaultModelThreshold,
   SITE_CALIBRATION_SCHEMA_VERSION,
   signSiteCalibrationManifest,
   type ProcessScoreSample,
@@ -292,7 +293,11 @@ export async function publishSiteThreshold(
 
   const since = new Date(now.getTime() - params.retentionDays * 86_400_000);
   const samples = await loadRecentSamples(db, tenantId, modelFamily, modelVersion, since, params.maxSamples);
-  const outcome = calibrateSiteThreshold(samples, params, calibratedAtSec);
+  const defaultThreshold =
+    overrides.defaultThreshold !== undefined
+      ? overrides.defaultThreshold
+      : lookupDefaultModelThreshold(modelFamily, modelVersion);
+  const outcome = calibrateSiteThreshold(samples, { ...params, defaultThreshold }, calibratedAtSec);
   if (outcome.status === "skipped") {
     return { status: "skipped", modelFamily, modelVersion, reason: outcome.reason };
   }
