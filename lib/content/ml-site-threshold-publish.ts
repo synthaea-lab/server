@@ -311,6 +311,10 @@ async function upsertSiteThreshold(
     });
 }
 
+function skippedOutcome(modelFamily: string, modelVersion: string, reason: string): PublishThresholdOutcome {
+  return { status: "skipped", modelFamily, modelVersion, reason };
+}
+
 /**
  * Calibrates, signs, and stores one tenant's per-site ML threshold for a given model.
  * Never throws for expected refusals (insufficient hosts/processes, out-of-bounds threshold,
@@ -327,28 +331,28 @@ export async function publishSiteThreshold(
   overrides: Partial<MlCalibrationPublishParams> = {}
 ): Promise<PublishThresholdOutcome> {
   const params: MlCalibrationPublishParams = { ...DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS, ...overrides };
-  const calibratedAtSec = Math.floor(now.getTime() / 1000);
+  const defaultThreshold = overrides.defaultThreshold ?? lookupDefaultModelThreshold(modelFamily, modelVersion);
+  if (defaultThreshold === null) {
+    return skippedOutcome(modelFamily, modelVersion, `no shipped default threshold registered for ${modelFamily}:${modelVersion}`);
+  }
 
+  const calibratedAtSec = Math.floor(now.getTime() / 1000);
   const previousAt = await loadPreviousCalibratedAt(db, tenantId, modelFamily, modelVersion);
   if (previousAt && calibratedAtSec <= Math.floor(previousAt.getTime() / 1000)) {
     const previousSec = Math.floor(previousAt.getTime() / 1000);
-    return {
-      status: "skipped",
+    return skippedOutcome(
       modelFamily,
       modelVersion,
-      reason: `calibrated_at ${calibratedAtSec} is not later than the threshold in force (${previousSec})`,
-    };
+      `calibrated_at ${calibratedAtSec} is not later than the threshold in force (${previousSec})`
+    );
   }
 
   const since = new Date(now.getTime() - params.retentionDays * 86_400_000);
   const samples = await loadRecentSamples(
     db, tenantId, modelFamily, modelVersion, since, params.maxSamples, params.maxProcessesPerHost
   );
-  const defaultThreshold = overrides.defaultThreshold ?? lookupDefaultModelThreshold(modelFamily, modelVersion);
   const outcome = calibrateSiteThreshold(samples, { ...params, defaultThreshold }, calibratedAtSec);
-  if (outcome.status === "skipped") {
-    return { status: "skipped", modelFamily, modelVersion, reason: outcome.reason };
-  }
+  if (outcome.status === "skipped") return skippedOutcome(modelFamily, modelVersion, outcome.reason);
 
   const manifest = await signSiteCalibrationManifest(
     {

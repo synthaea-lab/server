@@ -272,7 +272,7 @@ describe("publishSiteThreshold", () => {
           hostId: `host-${h}`,
           pid: i + 1,
           generation: 1,
-          // Strongly poisoned benign scores far below correlation-gbm-linux:0.1.0 default (-0.015643)
+          // Strongly poisoned benign scores far below correlation-gbm-linux:0.1.0 default (-0.036506)
           score: -0.45,
         });
       }
@@ -292,6 +292,27 @@ describe("publishSiteThreshold", () => {
     expect(outcome.status).toBe("skipped");
     if (outcome.status === "skipped") {
       expect(outcome.reason).toMatch(/outside safety bounds/);
+    }
+    expect(state.upserted).toHaveLength(0);
+  });
+
+  it("fails closed when no default threshold is registered for the model", async () => {
+    const { signer } = makeTestSigner();
+    const state: MockDbState = { previous: [], samples: [], upserted: [] };
+
+    const outcome = await publishSiteThreshold(
+      makeMockDb(state),
+      "tenant-1",
+      "unregistered-model",
+      "9.9.9",
+      signer,
+      new Date("2026-12-15T12:00:00Z"),
+      mlCalibrationParamsFromEnv({})
+    );
+
+    expect(outcome.status).toBe("skipped");
+    if (outcome.status === "skipped") {
+      expect(outcome.reason).toMatch(/no shipped default threshold registered/);
     }
     expect(state.upserted).toHaveLength(0);
   });

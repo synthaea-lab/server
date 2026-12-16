@@ -128,6 +128,18 @@ describe("ml-site-calibration", () => {
       expect(medianRes.threshold).toBeGreaterThan(-0.03);
     }
 
+    // With 2 hosts and 1 compromised host, pick the per-host threshold closest to defaultThreshold.
+    const twoHostsOnePoisoned: ProcessScoreSample[] = [
+      ...Array.from({ length: 300 }, (_, i) => ({ hostId: "clean-1", pid: i + 1, generation: 1, score: -0.02 + (i / 300) * 0.12 })),
+      ...Array.from({ length: 300 }, (_, i) => ({ hostId: "compromised", pid: i + 1, generation: 1, score: i < 10 ? -0.45 : -0.02 + (i / 300) * 0.12 })),
+    ];
+    const twoHostRes = calibrateSiteThreshold(twoHostsOnePoisoned, { defaultThreshold: -0.02034 });
+    expect(twoHostRes.status).toBe("calibrated");
+    if (twoHostRes.status === "calibrated") {
+      expect(twoHostRes.hostsCovered).toBe(2);
+      expect(twoHostRes.threshold).toBeGreaterThan(-0.03);
+    }
+
     // Even with 2 hosts, drift exceeding ±0.05 from defaultThreshold fails closed.
     const excessiveDrift: ProcessScoreSample[] = Array.from({ length: 600 }, (_, i) => ({
       hostId: i % 2 === 0 ? "h1" : "h2",

@@ -206,16 +206,48 @@ function computeHostThreshold(scores: readonly number[], cfg: SiteCalibrationPar
 }
 
 function effectiveSafetyBounds(cfg: SiteCalibrationParams): [number, number] | null {
-  if (!Number.isFinite(cfg.maxDriftFromDefault) || cfg.maxDriftFromDefault < 0) {
+  if (
+    !Number.isFinite(cfg.maxDriftFromDefault) ||
+    cfg.maxDriftFromDefault < 0 ||
+    !Number.isFinite(cfg.minThreshold) ||
+    !Number.isFinite(cfg.maxThreshold) ||
+    cfg.minThreshold > cfg.maxThreshold
+  ) {
     return null;
   }
   let lo = cfg.minThreshold;
   let hi = cfg.maxThreshold;
-  if (cfg.defaultThreshold !== null && cfg.defaultThreshold !== undefined && Number.isFinite(cfg.defaultThreshold)) {
+  if (cfg.defaultThreshold !== null && cfg.defaultThreshold !== undefined) {
+    if (!Number.isFinite(cfg.defaultThreshold)) return null;
     lo = Math.max(lo, cfg.defaultThreshold - cfg.maxDriftFromDefault);
     hi = Math.min(hi, cfg.defaultThreshold + cfg.maxDriftFromDefault);
   }
-  return [lo, hi];
+  return lo <= hi ? [lo, hi] : null;
+}
+
+function selectSiteThreshold(
+  qualifying: readonly number[][],
+  pooled: readonly number[],
+  effectiveFpBudget: number,
+  cfg: SiteCalibrationParams
+): number {
+  if (qualifying.length >= 3) {
+    return linearPercentile(
+      qualifying.map((hostScores) => computeHostThreshold(hostScores, cfg)),
+      50.0
+    );
+  }
+  if (
+    qualifying.length === 2 &&
+    cfg.defaultThreshold !== null &&
+    cfg.defaultThreshold !== undefined &&
+    Number.isFinite(cfg.defaultThreshold)
+  ) {
+    const t0 = computeHostThreshold(qualifying[0], cfg);
+    const t1 = computeHostThreshold(qualifying[1], cfg);
+    return Math.abs(t0 - cfg.defaultThreshold) <= Math.abs(t1 - cfg.defaultThreshold) ? t0 : t1;
+  }
+  return linearPercentile(pooled, (effectiveFpBudget / cfg.benignRatePerDay) * 100.0);
 }
 
 /**
@@ -254,17 +286,11 @@ export function calibrateSiteThreshold(
     ? conservativeFpBudget(cfg.fpBudget, cfg.benignRatePerDay, pooled.length)
     : cfg.fpBudget;
 
-  const threshold =
-    qualifying.length >= 3
-      ? linearPercentile(
-          qualifying.map((hostScores) => computeHostThreshold(hostScores, cfg)),
-          50.0
-        )
-      : linearPercentile(pooled, (effectiveFpBudget / cfg.benignRatePerDay) * 100.0);
+  const threshold = selectSiteThreshold(qualifying, pooled, effectiveFpBudget, cfg);
 
   const bounds = effectiveSafetyBounds(cfg);
   if (!bounds) {
-    return { status: "skipped", reason: `invalid maxDriftFromDefault (${cfg.maxDriftFromDefault})` };
+    return { status: "skipped", reason: "invalid calibration safety bounds configuration" };
   }
   const [lo, hi] = bounds;
   if (!Number.isFinite(threshold) || threshold < lo || threshold > hi) {
