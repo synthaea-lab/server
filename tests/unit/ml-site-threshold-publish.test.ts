@@ -296,12 +296,13 @@ describe("publishSiteThreshold", () => {
     expect(state.upserted).toHaveLength(0);
   });
 
-  it("fails closed when no default threshold is registered for the model", async () => {
+  it("fails closed without querying DB when no default threshold is registered for the model", async () => {
     const { signer } = makeTestSigner();
     const state: MockDbState = { previous: [], samples: [], upserted: [] };
+    const db = makeMockDb(state);
 
     const outcome = await publishSiteThreshold(
-      makeMockDb(state),
+      db,
       "tenant-1",
       "unregistered-model",
       "9.9.9",
@@ -314,6 +315,7 @@ describe("publishSiteThreshold", () => {
     if (outcome.status === "skipped") {
       expect(outcome.reason).toMatch(/no shipped default threshold registered/);
     }
+    expect(db.select).not.toHaveBeenCalled();
     expect(state.upserted).toHaveLength(0);
   });
 });

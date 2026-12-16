@@ -128,7 +128,8 @@ describe("ml-site-calibration", () => {
       expect(medianRes.threshold).toBeGreaterThan(-0.03);
     }
 
-    // With 2 hosts and 1 compromised host, pick the per-host threshold closest to defaultThreshold.
+    // With 2 hosts and 1 compromised host, median([t0, t1, defaultThreshold]) keeps the result
+    // bounded between the clean host and defaultThreshold — even on opposite sides or out of bounds.
     const twoHostsOnePoisoned: ProcessScoreSample[] = [
       ...Array.from({ length: 300 }, (_, i) => ({ hostId: "clean-1", pid: i + 1, generation: 1, score: -0.02 + (i / 300) * 0.12 })),
       ...Array.from({ length: 300 }, (_, i) => ({ hostId: "compromised", pid: i + 1, generation: 1, score: i < 10 ? -0.45 : -0.02 + (i / 300) * 0.12 })),
@@ -139,6 +140,38 @@ describe("ml-site-calibration", () => {
       expect(twoHostRes.hostsCovered).toBe(2);
       expect(twoHostRes.threshold).toBeGreaterThan(-0.03);
     }
+
+    // Opposite-side attack: clean host at +0.04 above default, attacker at -0.0399 below default
+    // -> median([+0.01966, -0.06024, -0.02034]) == defaultThreshold (-0.02034), never negative shift.
+    const oppositeSide: ProcessScoreSample[] = [
+      ...Array.from({ length: 300 }, (_, i) => ({ hostId: "clean", pid: i + 1, generation: 1, score: 0.01966 })),
+      ...Array.from({ length: 300 }, (_, i) => ({ hostId: "attacker", pid: i + 1, generation: 1, score: -0.06024 })),
+    ];
+    const oppRes = calibrateSiteThreshold(oppositeSide, { defaultThreshold: -0.02034 });
+    expect(oppRes.status).toBe("calibrated");
+    if (oppRes.status === "calibrated") {
+      expect(oppRes.threshold).toBeCloseTo(-0.02034, 5);
+    }
+
+    // Out-of-bounds clean host (-0.08 below default) + opposite-side attacker (+0.0499 above default)
+    // -> clamps to defaultThreshold rather than letting the attacker push it +0.0499 above default.
+    const outOfBoundsClean: ProcessScoreSample[] = [
+      ...Array.from({ length: 300 }, (_, i) => ({ hostId: "clean", pid: i + 1, generation: 1, score: -0.10034 })),
+      ...Array.from({ length: 300 }, (_, i) => ({ hostId: "attacker", pid: i + 1, generation: 1, score: 0.02956 })),
+    ];
+    const oobRes = calibrateSiteThreshold(outOfBoundsClean, { defaultThreshold: -0.02034 });
+    expect(oobRes.status).toBe("calibrated");
+    if (oobRes.status === "calibrated") {
+      expect(oobRes.threshold).toBeCloseTo(-0.02034, 5);
+    }
+
+    // Invalid bounds fail closed (NaN defaultThreshold, inverted min/max).
+    expect(
+      calibrateSiteThreshold(twoHostsOnePoisoned, { defaultThreshold: Number.NaN }).status
+    ).toBe("skipped");
+    expect(
+      calibrateSiteThreshold(twoHostsOnePoisoned, { minThreshold: 0.1, maxThreshold: -0.1 }).status
+    ).toBe("skipped");
 
     // Even with 2 hosts, drift exceeding ±0.05 from defaultThreshold fails closed.
     const excessiveDrift: ProcessScoreSample[] = Array.from({ length: 600 }, (_, i) => ({

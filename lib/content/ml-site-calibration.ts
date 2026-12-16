@@ -245,7 +245,7 @@ function selectSiteThreshold(
   ) {
     const t0 = computeHostThreshold(qualifying[0], cfg);
     const t1 = computeHostThreshold(qualifying[1], cfg);
-    return Math.abs(t0 - cfg.defaultThreshold) <= Math.abs(t1 - cfg.defaultThreshold) ? t0 : t1;
+    return linearPercentile([t0, t1, cfg.defaultThreshold], 50.0);
   }
   return linearPercentile(pooled, (effectiveFpBudget / cfg.benignRatePerDay) * 100.0);
 }
@@ -255,7 +255,9 @@ function selectSiteThreshold(
  * - minimum distinct processes per qualifying host (`minProcessesPerHost`) and `minHostsCovered`;
  * - per-host process cap (`maxProcessesPerHost`) to resist single-host sample flooding;
  * - median of per-host conformal thresholds when `>= 3` hosts qualify (Byzantine resistance
- *   against a compromised host); pooled conformal percentile when 2 hosts qualify;
+ *   against a compromised host); median of `[host0, host1, defaultThreshold]` when 2 hosts
+ *   qualify and `defaultThreshold` is known (so 1 host cannot pull across the default);
+ *   pooled conformal percentile otherwise;
  * - hard safety bounds tightened by `±maxDriftFromDefault` when `defaultThreshold` is known.
  */
 export function calibrateSiteThreshold(
