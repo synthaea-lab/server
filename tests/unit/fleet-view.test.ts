@@ -32,6 +32,13 @@ const QUIET: Health = {
     cmdlinesLost: 0,
     creationCmdlinesShed: 0,
   },
+  correlatorShedding: {
+    webShellPendingOverflow: 0,
+    webShellRequestsEvicted: 0,
+    webShellLateWindowExpired: 0,
+    udpSendRepeatsSuppressed: 0,
+    udpSendFlowsEvicted: 0,
+  },
   ringLoss: { dropped: 0, execDropped: 0 },
   misordering: { late: 0, forced: 0 },
   sensors: [],

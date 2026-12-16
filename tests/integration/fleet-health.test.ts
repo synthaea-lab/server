@@ -59,6 +59,13 @@ const getFleet = async (tenantId: string) =>
         cmdlinesLost: number;
         creationCmdlinesShed: number;
       };
+      correlatorShedding: {
+        webShellPendingOverflow: number;
+        webShellRequestsEvicted: number;
+        webShellLateWindowExpired: number;
+        udpSendRepeatsSuppressed: number;
+        udpSendFlowsEvicted: number;
+      };
       ringLoss: { dropped: number; execDropped: number };
       misordering: { late: number; forced: number };
       sensors: unknown[];
@@ -312,6 +319,32 @@ describe("fleet health against a real database (issue #83)", () => {
     });
   });
 
+  it("stores what the correlator shed and shows it in the fleet view (agent#354)", async () => {
+    const tenant = await createTestTenant();
+    await createTestAgent(tenant.id, "agent-h13");
+    await beat("agent-h13", {
+      beacon: beacon({
+        web_shell_pending_overflow: 41,
+        web_shell_requests_evicted: 42,
+        web_shell_late_window_expired: 43,
+        udp_send_repeats_suppressed: 44,
+        udp_send_flows_evicted: 45,
+      }),
+    });
+
+    const [row] = await getFleet(tenant.id);
+    expect(row.health).toMatchObject({
+      correlatorShedding: {
+        webShellPendingOverflow: 41,
+        webShellRequestsEvicted: 42,
+        webShellLateWindowExpired: 43,
+        udpSendRepeatsSuppressed: 44,
+        udpSendFlowsEvicted: 45,
+      },
+    });
+    expect(row.status).not.toBe("degraded");
+  });
+
   it("stores the beacon of an agent that predates those counters, with zeros", async () => {
     const tenant = await createTestTenant();
     await createTestAgent(tenant.id, "agent-h8");
@@ -332,6 +365,13 @@ describe("fleet health against a real database (issue #83)", () => {
         cmdlinesFromCreation: 0,
         cmdlinesLost: 0,
         creationCmdlinesShed: 0,
+      },
+      correlatorShedding: {
+        webShellPendingOverflow: 0,
+        webShellRequestsEvicted: 0,
+        webShellLateWindowExpired: 0,
+        udpSendRepeatsSuppressed: 0,
+        udpSendFlowsEvicted: 0,
       },
       ringLoss: { dropped: 0, execDropped: 0 },
       misordering: { late: 0, forced: 0 },

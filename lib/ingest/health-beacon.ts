@@ -86,6 +86,15 @@ export const HealthBeacon = z.object({
   etw_cmdlines_from_creation: counter.default(0),
   etw_cmdlines_lost: counter.default(0),
   etw_creation_cmdlines_shed: counter.default(0),
+  // What the correlator's bounded state shed, on every platform (agent#354): shells alerted
+  // generically because the pending queue was full, access-log requests the request ring dropped,
+  // pending shells whose late window closed with no access-log line, and the UDP flow gate's
+  // suppressed repeats and forgotten flows. Absent from an older agent: zero.
+  web_shell_pending_overflow: counter.default(0),
+  web_shell_requests_evicted: counter.default(0),
+  web_shell_late_window_expired: counter.default(0),
+  udp_send_repeats_suppressed: counter.default(0),
+  udp_send_flows_evicted: counter.default(0),
 });
 export type HealthBeacon = z.infer<typeof HealthBeacon>;
 

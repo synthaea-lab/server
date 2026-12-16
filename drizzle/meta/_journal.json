@@ -29,6 +29,13 @@
       "when": 1797347024781,
       "tag": "0003_ml_site_calibration",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797411255920,
+      "tag": "0004_beacon_correlator_shedding",
+      "breakpoints": true
     }
   ]
 }

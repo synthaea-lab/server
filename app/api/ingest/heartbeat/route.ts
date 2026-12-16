@@ -97,5 +97,10 @@ function storedCounters(beacon: HealthBeacon) {
     etwCmdlinesFromCreation: BigInt(beacon.etw_cmdlines_from_creation),
     etwCmdlinesLost: BigInt(beacon.etw_cmdlines_lost),
     etwCreationCmdlinesShed: BigInt(beacon.etw_creation_cmdlines_shed),
+    webShellPendingOverflow: BigInt(beacon.web_shell_pending_overflow),
+    webShellRequestsEvicted: BigInt(beacon.web_shell_requests_evicted),
+    webShellLateWindowExpired: BigInt(beacon.web_shell_late_window_expired),
+    udpSendRepeatsSuppressed: BigInt(beacon.udp_send_repeats_suppressed),
+    udpSendFlowsEvicted: BigInt(beacon.udp_send_flows_evicted),
   };
 }
