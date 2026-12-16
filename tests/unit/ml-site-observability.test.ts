@@ -37,6 +37,7 @@ describe("ml-site-observability", () => {
   it("looks up known default thresholds and returns null for unknown models", () => {
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.1.0")).toBeCloseTo(-0.036506);
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.2.0")).toBeCloseTo(-0.02034);
+    expect(lookupDefaultModelThreshold("correlation-iforest-linux", "0.1.0")).toBeCloseTo(-0.016991);
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "9.9.9")).toBeNull();
     expect(lookupDefaultModelThreshold("constructor", "toString")).toBeNull();
   });
@@ -166,6 +167,7 @@ describe("ml-site-observability", () => {
     });
     const payload = {
       evaluatedAt: NOW.toISOString(),
+      retentionDays: 14,
       ttlDays: 14,
       driftAlertDelta: 0.025,
       summary: { total: 1, healthy: 1, drifted: 0, expiring: 0, expired: 0, pending: 0 },
@@ -176,7 +178,12 @@ describe("ml-site-observability", () => {
     const req = new NextRequest("http://localhost:3000/api/ml/observability");
     const res = await getMlObservability(req);
     expect(res.status).toBe(200);
-    expect(mocks.loadMlCalibrationObservability).toHaveBeenCalledWith(expect.anything(), "tenant-alpha");
+    expect(mocks.loadMlCalibrationObservability).toHaveBeenCalledWith(
+      expect.anything(),
+      "tenant-alpha",
+      expect.any(Date),
+      { retentionDays: 14 }
+    );
     expect(await res.json()).toEqual(payload);
   });
 });

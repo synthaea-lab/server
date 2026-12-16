@@ -33,7 +33,13 @@ function fmtDelta(value: number | null): string {
   return `${value >= 0 ? "+" : ""}${value.toFixed(4)}`;
 }
 
-function ModelCalibrationCard({ model: m }: { model: MlModelCalibrationStatus }) {
+function ModelCalibrationCard({
+  model: m,
+  retentionDays,
+}: {
+  model: MlModelCalibrationStatus;
+  retentionDays: number;
+}) {
   return (
     <Panel className="flex flex-col gap-3 p-4">
       <div className="flex items-start justify-between gap-2">
@@ -67,7 +73,7 @@ function ModelCalibrationCard({ model: m }: { model: MlModelCalibrationStatus })
           {m.processCount === 1 ? "" : "es"}
         </p>
         <p className="text-fg-subtle">
-          14-day buffer: {m.recentSampleCount.toLocaleString("en-US")} sample
+          {retentionDays}-day buffer: {m.recentSampleCount.toLocaleString("en-US")} sample
           {m.recentSampleCount === 1 ? "" : "s"} across {m.recentHostCount} host
           {m.recentHostCount === 1 ? "" : "s"}
         </p>
@@ -89,14 +95,26 @@ function ModelCalibrationCard({ model: m }: { model: MlModelCalibrationStatus })
 }
 
 /** Per-tenant ML site calibration & drift panel rendered on the Content page. */
-export function MlCalibrationPanel({ data }: { data: MlCalibrationObservability }) {
+export function MlCalibrationPanel({
+  data,
+  loadError = false,
+}: {
+  data: MlCalibrationObservability | null;
+  loadError?: boolean;
+}) {
   return (
     <Section
       title="ML site calibration & drift"
-      description="Active per-site ML anomaly thresholds compared against shipped model defaults, host and process coverage, and 14-day manifest expiration."
+      description="Active per-site ML anomaly thresholds compared against shipped model defaults, host and process coverage, and manifest expiration."
       label="ML site calibration and drift"
     >
-      {data.models.length === 0 ? (
+      {loadError || !data ? (
+        <Panel className="p-4">
+          <p className="text-sm text-fg-muted">
+            ML calibration telemetry is temporarily unavailable. Ring controls above remain unaffected.
+          </p>
+        </Panel>
+      ) : data.models.length === 0 ? (
         <Panel className="p-4">
           <p className="text-sm text-fg-muted">
             No ML score samples or site calibrations have been recorded for this tenant yet.
@@ -105,14 +123,21 @@ export function MlCalibrationPanel({ data }: { data: MlCalibrationObservability 
       ) : (
         <div className="grid gap-3 md:grid-cols-2">
           {data.models.map((m) => (
-            <ModelCalibrationCard key={`${m.modelFamily}:${m.modelVersion}`} model={m} />
+            <ModelCalibrationCard
+              key={`${m.modelFamily}:${m.modelVersion}`}
+              model={m}
+              retentionDays={data.retentionDays}
+            />
           ))}
         </div>
       )}
-      <Footnote>
-        Drift alert threshold: |Δ| ≥ {data.driftAlertDelta.toFixed(3)}. Signed site manifests expire
-        after {data.ttlDays} days; expired manifests cause agents to fall back to the model default.
-      </Footnote>
+      {data && (
+        <Footnote>
+          Drift alert threshold: |Δ| ≥ {data.driftAlertDelta.toFixed(3)}. Signed site manifests
+          expire after {data.ttlDays} days; expired manifests are rejected on agent startup and
+          re-sync until recalibrated.
+        </Footnote>
+      )}
     </Section>
   );
 }

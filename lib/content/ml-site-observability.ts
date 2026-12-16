@@ -10,7 +10,7 @@ import { DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS } from "@/lib/content/ml-site-thr
 export const DEFAULT_MODEL_THRESHOLDS: Readonly<Record<string, number>> = {
   "correlation-gbm-linux:0.1.0": -0.036506,
   "correlation-gbm-linux:0.2.0": -0.02034,
-  "correlation-iforest-linux:0.1.0": 0.0,
+  "correlation-iforest-linux:0.1.0": -0.016991,
 };
 
 /** Agent-side SiteCalibrationManifest TTL (days) before agents reject and fall back to default. */
@@ -52,6 +52,7 @@ export type MlCalibrationSummary = {
 
 export type MlCalibrationObservability = {
   evaluatedAt: string;
+  retentionDays: number;
   ttlDays: number;
   driftAlertDelta: number;
   summary: MlCalibrationSummary;
@@ -143,7 +144,7 @@ function classifyPublishedHealth(
 
   if (isExpired) {
     alerts.push(
-      `Calibration expired ${Math.round(Math.abs(remainingHours))}h ago — agents fall back to default threshold until next cron.`
+      `Calibration expired ${Math.round(Math.abs(remainingHours))}h ago — newly started or re-syncing agents reject expired manifests until the next calibration.`
     );
   } else if (isExpiring) {
     alerts.push(`Calibration expires in ${Math.max(1, Math.round(remainingHours))}h.`);
@@ -324,6 +325,7 @@ export async function loadMlCalibrationObservability(
 
   return {
     evaluatedAt: now.toISOString(),
+    retentionDays,
     ttlDays,
     driftAlertDelta,
     summary: summarizeCalibration(models),

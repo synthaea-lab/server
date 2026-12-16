@@ -3,6 +3,7 @@ import { db } from "@/lib/db";
 import { requireTenantMember } from "@/lib/access/admin-auth";
 import { route } from "@/lib/http/handler";
 import { loadMlCalibrationObservability } from "@/lib/content/ml-site-observability";
+import { mlCalibrationParamsFromEnv } from "@/lib/content/ml-site-threshold-publish";
 
 /**
  * GET /api/ml/observability
@@ -14,6 +15,9 @@ export const GET = route("GET /api/ml/observability", async (req: NextRequest) =
   const authed = requireTenantMember(req);
   if ("response" in authed) return authed.response;
 
-  const data = await loadMlCalibrationObservability(db, authed.tenantId);
+  const { retentionDays } = mlCalibrationParamsFromEnv(process.env);
+  const data = await loadMlCalibrationObservability(db, authed.tenantId, new Date(), {
+    retentionDays,
+  });
   return NextResponse.json(data);
 });
