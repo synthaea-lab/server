@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, lt } from "drizzle-orm";
+import { and, asc, eq, gte, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Executor } from "@/lib/db";
 import { mlScoreSamples, mlSiteThresholds } from "@/lib/db/schema";
@@ -7,6 +7,7 @@ import type { SnapshotSigner } from "@/lib/content/snapshot-manifest";
 import {
   calibrateSiteThreshold,
   DEFAULT_SITE_CALIBRATION_PARAMS,
+  lookupDefaultModelThreshold,
   SITE_CALIBRATION_SCHEMA_VERSION,
   signSiteCalibrationManifest,
   type ProcessScoreSample,
@@ -54,6 +55,15 @@ export const MlThresholdQuery = z.object({
     .regex(MODEL_IDENTIFIER, "Invalid model_version")
     .default(DEFAULT_ML_MODEL_VERSION),
 });
+
+/** Strict body schema for admin recalibrate/reset actions (no defaults, unknown keys rejected). */
+export const MlAdminModelActionPayload = z
+  .object({
+    model_family: z.string().min(1).max(128).regex(MODEL_IDENTIFIER, "Invalid model_family"),
+    model_version: z.string().min(1).max(64).regex(MODEL_IDENTIFIER, "Invalid model_version"),
+  })
+  .strict();
+export type MlAdminModelActionPayload = z.infer<typeof MlAdminModelActionPayload>;
 
 export type MlCalibrationPublishParams = SiteCalibrationParams & {
   /** Rolling window of benign samples retained and considered for calibration. */
@@ -171,6 +181,26 @@ export async function listActiveMlModels(
     .where(and(eq(mlScoreSamples.tenantId, tenantId), gte(mlScoreSamples.observedAt, since)));
 }
 
+/** Deletes the stored site threshold override for `(tenantId, modelFamily, modelVersion)`. */
+export async function deleteSiteThreshold(
+  db: Executor,
+  tenantId: string,
+  modelFamily: string,
+  modelVersion: string
+): Promise<{ deleted: boolean }> {
+  const removed = await db
+    .delete(mlSiteThresholds)
+    .where(
+      and(
+        eq(mlSiteThresholds.tenantId, tenantId),
+        eq(mlSiteThresholds.modelFamily, modelFamily),
+        eq(mlSiteThresholds.modelVersion, modelVersion)
+      )
+    )
+    .returning({ tenantId: mlSiteThresholds.tenantId });
+  return { deleted: removed.length > 0 };
+}
+
 /** Fetches the stored raw manifest JSON for `(tenantId, modelFamily, modelVersion)`, if any. */
 export async function loadStoredSiteThreshold(
   db: Executor,
@@ -210,20 +240,29 @@ async function loadPreviousCalibratedAt(
   return previous ? previous.calibratedAt : null;
 }
 
+/**
+ * Loads recent samples fairly across hosts: ranks rows per `host_id` by recency, caps each
+ * host at `maxPerHost`, and orders by rank ascending before applying the global `maxSamples`
+ * limit so a single flooding host cannot evict clean hosts from the SQL result.
+ */
 async function loadRecentSamples(
   db: Executor,
   tenantId: string,
   modelFamily: string,
   modelVersion: string,
   since: Date,
-  maxSamples: number
+  maxSamples: number,
+  maxPerHost: number
 ): Promise<ProcessScoreSample[]> {
-  return db
+  const ranked = db
     .select({
       hostId: mlScoreSamples.hostId,
       pid: mlScoreSamples.pid,
       generation: mlScoreSamples.generation,
       score: mlScoreSamples.score,
+      rn: sql<number>`row_number() over (partition by ${mlScoreSamples.hostId} order by ${mlScoreSamples.observedAt} desc)`.as(
+        "rn"
+      ),
     })
     .from(mlScoreSamples)
     .where(
@@ -234,7 +273,18 @@ async function loadRecentSamples(
         gte(mlScoreSamples.observedAt, since)
       )
     )
-    .orderBy(desc(mlScoreSamples.observedAt))
+    .as("ranked");
+
+  return db
+    .select({
+      hostId: ranked.hostId,
+      pid: ranked.pid,
+      generation: ranked.generation,
+      score: ranked.score,
+    })
+    .from(ranked)
+    .where(lte(ranked.rn, maxPerHost))
+    .orderBy(asc(ranked.rn))
     .limit(maxSamples);
 }
 
@@ -261,6 +311,10 @@ async function upsertSiteThreshold(
     });
 }
 
+function skippedOutcome(modelFamily: string, modelVersion: string, reason: string): PublishThresholdOutcome {
+  return { status: "skipped", modelFamily, modelVersion, reason };
+}
+
 /**
  * Calibrates, signs, and stores one tenant's per-site ML threshold for a given model.
  * Never throws for expected refusals (insufficient hosts/processes, out-of-bounds threshold,
@@ -277,25 +331,28 @@ export async function publishSiteThreshold(
   overrides: Partial<MlCalibrationPublishParams> = {}
 ): Promise<PublishThresholdOutcome> {
   const params: MlCalibrationPublishParams = { ...DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS, ...overrides };
-  const calibratedAtSec = Math.floor(now.getTime() / 1000);
+  const defaultThreshold = overrides.defaultThreshold ?? lookupDefaultModelThreshold(modelFamily, modelVersion);
+  if (defaultThreshold === null) {
+    return skippedOutcome(modelFamily, modelVersion, `no shipped default threshold registered for ${modelFamily}:${modelVersion}`);
+  }
 
+  const calibratedAtSec = Math.floor(now.getTime() / 1000);
   const previousAt = await loadPreviousCalibratedAt(db, tenantId, modelFamily, modelVersion);
   if (previousAt && calibratedAtSec <= Math.floor(previousAt.getTime() / 1000)) {
     const previousSec = Math.floor(previousAt.getTime() / 1000);
-    return {
-      status: "skipped",
+    return skippedOutcome(
       modelFamily,
       modelVersion,
-      reason: `calibrated_at ${calibratedAtSec} is not later than the threshold in force (${previousSec})`,
-    };
+      `calibrated_at ${calibratedAtSec} is not later than the threshold in force (${previousSec})`
+    );
   }
 
   const since = new Date(now.getTime() - params.retentionDays * 86_400_000);
-  const samples = await loadRecentSamples(db, tenantId, modelFamily, modelVersion, since, params.maxSamples);
-  const outcome = calibrateSiteThreshold(samples, params, calibratedAtSec);
-  if (outcome.status === "skipped") {
-    return { status: "skipped", modelFamily, modelVersion, reason: outcome.reason };
-  }
+  const samples = await loadRecentSamples(
+    db, tenantId, modelFamily, modelVersion, since, params.maxSamples, params.maxProcessesPerHost
+  );
+  const outcome = calibrateSiteThreshold(samples, { ...params, defaultThreshold }, calibratedAtSec);
+  if (outcome.status === "skipped") return skippedOutcome(modelFamily, modelVersion, outcome.reason);
 
   const manifest = await signSiteCalibrationManifest(
     {

@@ -10,8 +10,9 @@ import {
 /**
  * GET /api/ml/threshold?model_family=correlation-gbm-linux&model_version=0.1.0
  * Agent endpoint: returns the latest Ed25519-signed per-site ML threshold manifest
- * for the agent's own tenant and requested model. Returns 404 when none has been
- * published yet so the agent keeps its baked-in or previously verified threshold.
+ * for the agent's own tenant and requested model. Returns 404 when none is active
+ * (uncalibrated or reset by an admin) so agents with hot-reset sync revert to the
+ * shipped model default on their next poll.
  *
  * Authentication: nginx proxy secret + mTLS + enrolled agent (`authenticateAgent`).
  */

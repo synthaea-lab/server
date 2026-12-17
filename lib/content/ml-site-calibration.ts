@@ -13,6 +13,26 @@ import type { SnapshotSigner } from "@/lib/content/snapshot-manifest";
  */
 export const SITE_CALIBRATION_SCHEMA_VERSION = 1;
 
+/**
+ * Shipped default thresholds for registered correlation models.
+ * Used as the baseline reference when bounding calibration drift and reporting observability.
+ */
+export const DEFAULT_MODEL_THRESHOLDS: Readonly<Record<string, number>> = {
+  "correlation-gbm-linux:0.1.0": -0.036506,
+  "correlation-gbm-linux:0.2.0": -0.02034,
+  "correlation-iforest-linux:0.1.0": -0.016991,
+};
+
+export function lookupDefaultModelThreshold(
+  modelFamily: string,
+  modelVersion: string
+): number | null {
+  const key = `${modelFamily}:${modelVersion}`;
+  return Object.prototype.hasOwnProperty.call(DEFAULT_MODEL_THRESHOLDS, key)
+    ? DEFAULT_MODEL_THRESHOLDS[key]
+    : null;
+}
+
 /** SPKI prefix for a raw 32-byte Ed25519 public key. */
 const SPKI_ED25519_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
@@ -53,9 +73,17 @@ export type SiteCalibrationParams = {
   minProcesses: number;
   /** Minimum distinct reporting hosts required to publish (fail-closed guard). */
   minHostsCovered: number;
+  /** Minimum distinct benign process incarnations required per qualifying host. */
+  minProcessesPerHost: number;
+  /** Cap on distinct process incarnations contributed by any single host (anti-flood). */
+  maxProcessesPerHost: number;
   /** Hard safety bounds for the computed threshold so poisoned batches cannot break detection. */
   minThreshold: number;
   maxThreshold: number;
+  /** Optional shipped default threshold for the model; when set, bounds max drift. */
+  defaultThreshold?: number | null;
+  /** Maximum allowed absolute drift from `defaultThreshold` before failing closed (default 0.05). */
+  maxDriftFromDefault: number;
 };
 
 export const DEFAULT_SITE_CALIBRATION_PARAMS: SiteCalibrationParams = {
@@ -64,8 +92,12 @@ export const DEFAULT_SITE_CALIBRATION_PARAMS: SiteCalibrationParams = {
   conservative: true,
   minProcesses: 500,
   minHostsCovered: 2,
+  minProcessesPerHost: 50,
+  maxProcessesPerHost: 20_000,
   minThreshold: -0.5,
   maxThreshold: 0.25,
+  defaultThreshold: null,
+  maxDriftFromDefault: 0.05,
 };
 
 export type SiteCalibrationOutcome =
@@ -134,8 +166,99 @@ export function linearPercentile(values: readonly number[], percentile: number):
 }
 
 /**
- * Computes a site's conformal ML threshold from benign process-score samples, enforcing
- * minimum host/process coverage and threshold sanity bounds.
+ * Reduces per-snapshot scores to per-process minimum scores grouped by `hostId`,
+ * capping each host at `maxProcessesPerHost` distinct process incarnations so a single
+ * flooding host cannot dominate the tenant calibration pool.
+ */
+export function aggregateProcessMinScoresByHost(
+  samples: readonly ProcessScoreSample[],
+  maxProcessesPerHost: number = DEFAULT_SITE_CALIBRATION_PARAMS.maxProcessesPerHost
+): Map<string, number[]> {
+  const byHost = new Map<string, Map<string, number>>();
+  for (const sample of samples) {
+    if (!Number.isFinite(sample.score)) continue;
+    let hostProcs = byHost.get(sample.hostId);
+    if (!hostProcs) {
+      hostProcs = new Map<string, number>();
+      byHost.set(sample.hostId, hostProcs);
+    }
+    const procKey = `${sample.pid}:${sample.generation ?? "none"}`;
+    const prev = hostProcs.get(procKey);
+    if (prev === undefined) {
+      if (hostProcs.size >= maxProcessesPerHost) continue;
+      hostProcs.set(procKey, sample.score);
+    } else if (sample.score < prev) {
+      hostProcs.set(procKey, sample.score);
+    }
+  }
+  const out = new Map<string, number[]>();
+  byHost.forEach((procs, hostId) => {
+    out.set(hostId, Array.from(procs.values()));
+  });
+  return out;
+}
+
+function computeHostThreshold(scores: readonly number[], cfg: SiteCalibrationParams): number {
+  const eff = cfg.conservative
+    ? conservativeFpBudget(cfg.fpBudget, cfg.benignRatePerDay, scores.length)
+    : cfg.fpBudget;
+  return linearPercentile(scores, (eff / cfg.benignRatePerDay) * 100.0);
+}
+
+function effectiveSafetyBounds(cfg: SiteCalibrationParams): [number, number] | null {
+  if (
+    !Number.isFinite(cfg.maxDriftFromDefault) ||
+    cfg.maxDriftFromDefault < 0 ||
+    !Number.isFinite(cfg.minThreshold) ||
+    !Number.isFinite(cfg.maxThreshold) ||
+    cfg.minThreshold > cfg.maxThreshold
+  ) {
+    return null;
+  }
+  let lo = cfg.minThreshold;
+  let hi = cfg.maxThreshold;
+  if (cfg.defaultThreshold !== null && cfg.defaultThreshold !== undefined) {
+    if (!Number.isFinite(cfg.defaultThreshold)) return null;
+    lo = Math.max(lo, cfg.defaultThreshold - cfg.maxDriftFromDefault);
+    hi = Math.min(hi, cfg.defaultThreshold + cfg.maxDriftFromDefault);
+  }
+  return lo <= hi ? [lo, hi] : null;
+}
+
+function selectSiteThreshold(
+  qualifying: readonly number[][],
+  pooled: readonly number[],
+  effectiveFpBudget: number,
+  cfg: SiteCalibrationParams
+): number {
+  if (qualifying.length >= 3) {
+    return linearPercentile(
+      qualifying.map((hostScores) => computeHostThreshold(hostScores, cfg)),
+      50.0
+    );
+  }
+  if (
+    qualifying.length === 2 &&
+    cfg.defaultThreshold !== null &&
+    cfg.defaultThreshold !== undefined &&
+    Number.isFinite(cfg.defaultThreshold)
+  ) {
+    const t0 = computeHostThreshold(qualifying[0], cfg);
+    const t1 = computeHostThreshold(qualifying[1], cfg);
+    return linearPercentile([t0, t1, cfg.defaultThreshold], 50.0);
+  }
+  return linearPercentile(pooled, (effectiveFpBudget / cfg.benignRatePerDay) * 100.0);
+}
+
+/**
+ * Computes a site's conformal ML threshold from benign process-score samples, enforcing:
+ * - minimum distinct processes per qualifying host (`minProcessesPerHost`) and `minHostsCovered`;
+ * - per-host process cap (`maxProcessesPerHost`) to resist single-host sample flooding;
+ * - median of per-host conformal thresholds when `>= 3` hosts qualify (Byzantine resistance
+ *   against a compromised host); median of `[host0, host1, defaultThreshold]` when 2 hosts
+ *   qualify and `defaultThreshold` is known (so 1 host cannot pull across the default);
+ *   pooled conformal percentile otherwise;
+ * - hard safety bounds tightened by `±maxDriftFromDefault` when `defaultThreshold` is known.
  */
 export function calibrateSiteThreshold(
   samples: readonly ProcessScoreSample[],
@@ -143,34 +266,39 @@ export function calibrateSiteThreshold(
   nowSec: number = Math.floor(Date.now() / 1000)
 ): SiteCalibrationOutcome {
   const cfg: SiteCalibrationParams = { ...DEFAULT_SITE_CALIBRATION_PARAMS, ...params };
+  const byHost = aggregateProcessMinScoresByHost(samples, cfg.maxProcessesPerHost);
+  const qualifying = Array.from(byHost.values()).filter((s) => s.length >= cfg.minProcessesPerHost);
 
-  const finiteSamples = samples.filter((s) => Number.isFinite(s.score));
-  const hosts = new Set(finiteSamples.map((s) => s.hostId));
-  if (hosts.size < cfg.minHostsCovered) {
+  if (qualifying.length < cfg.minHostsCovered) {
     return {
       status: "skipped",
-      reason: `insufficient host coverage (${hosts.size} < ${cfg.minHostsCovered})`,
+      reason: `insufficient host coverage (${qualifying.length} < ${cfg.minHostsCovered} hosts with >= ${cfg.minProcessesPerHost} processes)`,
     };
   }
 
-  const procMinScores = aggregateProcessMinScores(finiteSamples);
-  if (procMinScores.length < cfg.minProcesses) {
+  const pooled = qualifying.flat();
+  if (pooled.length < cfg.minProcesses) {
     return {
       status: "skipped",
-      reason: `insufficient benign processes (${procMinScores.length} < ${cfg.minProcesses})`,
+      reason: `insufficient benign processes (${pooled.length} < ${cfg.minProcesses})`,
     };
   }
 
   const effectiveFpBudget = cfg.conservative
-    ? conservativeFpBudget(cfg.fpBudget, cfg.benignRatePerDay, procMinScores.length)
+    ? conservativeFpBudget(cfg.fpBudget, cfg.benignRatePerDay, pooled.length)
     : cfg.fpBudget;
-  const percentile = (effectiveFpBudget / cfg.benignRatePerDay) * 100.0;
-  const threshold = linearPercentile(procMinScores, percentile);
 
-  if (!Number.isFinite(threshold) || threshold < cfg.minThreshold || threshold > cfg.maxThreshold) {
+  const threshold = selectSiteThreshold(qualifying, pooled, effectiveFpBudget, cfg);
+
+  const bounds = effectiveSafetyBounds(cfg);
+  if (!bounds) {
+    return { status: "skipped", reason: "invalid calibration safety bounds configuration" };
+  }
+  const [lo, hi] = bounds;
+  if (!Number.isFinite(threshold) || threshold < lo || threshold > hi) {
     return {
       status: "skipped",
-      reason: `computed threshold ${threshold} outside safety bounds [${cfg.minThreshold}, ${cfg.maxThreshold}]`,
+      reason: `computed threshold ${threshold} outside safety bounds [${lo}, ${hi}]`,
     };
   }
 
@@ -178,8 +306,8 @@ export function calibrateSiteThreshold(
     status: "calibrated",
     threshold,
     effectiveFpBudget,
-    processCount: procMinScores.length,
-    hostsCovered: hosts.size,
+    processCount: pooled.length,
+    hostsCovered: qualifying.length,
     calibratedAt: nowSec,
   };
 }
