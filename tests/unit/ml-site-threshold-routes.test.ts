@@ -10,7 +10,9 @@ const mocks = vi.hoisted(() => ({
   pruneExpiredMlScoreSamples: vi.fn(),
   listActiveMlModels: vi.fn(),
   publishSiteThreshold: vi.fn(),
+  takeMlSiteThresholdLock: vi.fn(),
   tenantsSelect: vi.fn(),
+  dbTransaction: vi.fn(),
 }));
 
 vi.mock("@/lib/access/agent-auth", () => ({
@@ -27,6 +29,7 @@ vi.mock("@/lib/db", () => ({
     select: () => ({
       from: () => mocks.tenantsSelect(),
     }),
+    transaction: mocks.dbTransaction,
   },
 }));
 vi.mock("@/lib/content/ml-site-threshold-publish", async (actual) => ({
@@ -36,6 +39,7 @@ vi.mock("@/lib/content/ml-site-threshold-publish", async (actual) => ({
   pruneExpiredMlScoreSamples: mocks.pruneExpiredMlScoreSamples,
   listActiveMlModels: mocks.listActiveMlModels,
   publishSiteThreshold: mocks.publishSiteThreshold,
+  takeMlSiteThresholdLock: mocks.takeMlSiteThresholdLock,
 }));
 
 import { POST as postScores } from "@/app/api/ml/scores/route";
@@ -63,6 +67,10 @@ beforeEach(() => {
     agent: { id: "agent-42", tenantId: "tenant-9", ring: "stable" },
   });
   mocks.verifyCronRequest.mockResolvedValue(null);
+  mocks.takeMlSiteThresholdLock.mockResolvedValue(undefined);
+  mocks.dbTransaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
+    fn({ isTx: true })
+  );
 });
 
 afterEach(() => {
@@ -192,6 +200,15 @@ describe("GET /api/cron/calibrate-ml-thresholds", () => {
       new NextRequest("http://localhost/api/cron/calibrate-ml-thresholds")
     );
     expect(res.status).toBe(200);
+    expect(mocks.takeMlSiteThresholdLock).toHaveBeenCalledWith(
+      { isTx: true },
+      "tenant-1",
+      "correlation-gbm-linux",
+      "0.1.0"
+    );
+    expect(mocks.takeMlSiteThresholdLock.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.publishSiteThreshold.mock.invocationCallOrder[0]
+    );
     expect(await res.json()).toEqual({
       tenants: 2,
       pruned: 17,

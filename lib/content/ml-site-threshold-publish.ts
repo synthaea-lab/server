@@ -1,6 +1,7 @@
 import { and, asc, eq, gte, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
-import type { Executor } from "@/lib/db";
+import type { Executor, Tx } from "@/lib/db";
+import { limitTransactionTime, takeTransactionLock } from "@/lib/db/locks";
 import { mlScoreSamples, mlSiteThresholds } from "@/lib/db/schema";
 import { positiveNumberFromEnv, type Environment } from "@/lib/env";
 import type { SnapshotSigner } from "@/lib/content/snapshot-manifest";
@@ -18,6 +19,29 @@ import {
 /** Default model family/version queried when an agent omits query parameters. */
 export const DEFAULT_ML_MODEL_FAMILY = "correlation-gbm-linux";
 export const DEFAULT_ML_MODEL_VERSION = "0.1.0";
+
+/**
+ * Advisory lock class serializing per-(tenant, model_family, model_version) ML site
+ * threshold mutations across the scheduled calibration cron and admin recalibrate/reset.
+ */
+export const ML_SITE_THRESHOLD_LOCK_KEY = 66_500_002;
+
+/** Transaction time limit (ms) for locked ML site threshold mutations. */
+const ML_SITE_THRESHOLD_TX_TIMEOUT_MS = 30_000;
+
+export async function takeMlSiteThresholdLock(
+  tx: Tx,
+  tenantId: string,
+  modelFamily: string,
+  modelVersion: string
+): Promise<void> {
+  await limitTransactionTime(tx, ML_SITE_THRESHOLD_TX_TIMEOUT_MS);
+  await takeTransactionLock(
+    tx,
+    ML_SITE_THRESHOLD_LOCK_KEY,
+    `${tenantId}:${modelFamily}:${modelVersion}`
+  );
+}
 
 /** Hard cap on samples per agent POST so one request cannot exhaust memory. */
 export const MAX_ML_SCORE_BATCH = 500;

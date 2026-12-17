@@ -36,10 +36,11 @@ Kubernetes `CronJob`. A crontab covering every job:
 40 3 * * *   curl -fsS -H "Authorization: Bearer $CRON_SECRET" $CP/api/cron/prune-prevalence
 50 3 * * *   curl -fsS -H "Authorization: Bearer $CRON_SECRET" $CP/api/cron/prune-artifacts
 0 4 * * *    curl -fsS -H "Authorization: Bearer $CRON_SECRET" $CP/api/cron/build-snapshots
+15 4 * * *   curl -fsS -H "Authorization: Bearer $CRON_SECRET" $CP/api/cron/calibrate-ml-thresholds
 ```
 
 `write-lake`, `detect-lake-backlog` and `prune-lake` answer `503` while the telemetry archive is off, and
-`build-snapshots` while no snapshot signer is configured; leave them out of the schedule in that
+`build-snapshots` and `calibrate-ml-thresholds` while no snapshot signer is configured; leave them out of the schedule in that
 case.
 
 ## The jobs
@@ -58,6 +59,7 @@ case.
 | [`prune-prevalence`](../app/api/cron/prune-prevalence/route.ts) | Applies the prevalence retention and row cap, and deletes ingest statistics older than 14 days. | Daily |
 | [`prune-artifacts`](../app/api/cron/prune-artifacts/route.ts) | Deletes content artifacts no release lists, older than 24 hours; deletes nothing if a manifest cannot be read. | Daily |
 | [`build-snapshots`](../app/api/cron/build-snapshots/route.ts) | Builds, checks, signs and stores each tenant's common-set snapshot. | Daily, when a signer is configured |
+| [`calibrate-ml-thresholds`](../app/api/cron/calibrate-ml-thresholds/route.ts) | Prunes expired benign ML score samples, then recalibrates, signs and stores each tenant's per-site ML threshold manifest for every active model ([`ml-site-threshold-publish.ts`](../lib/content/ml-site-threshold-publish.ts)). | Daily, when a signer is configured |
 
 ## Overlapping and concurrent runs
 
@@ -78,9 +80,12 @@ or several application instances behind one scheduler. The jobs are written for 
   that took the row over.
 - **Flush assignment.** The archive writer assigns batches to a flush id, committed before any
   file is written, so a retried flush writes the same files under the same names.
-- **Per-tenant isolation.** `build-snapshots`, `check-ring-health` and the notification and hunt
+- **Per-tenant isolation.** `build-snapshots`, `calibrate-ml-thresholds`, `check-ring-health` and the notification and hunt
   jobs handle one tenant's failure without stopping the others; notification delivery also serves
-  tenants round-robin, at most 10 rows per tenant per tick.
+  tenants round-robin, at most 10 rows per tenant per tick. `calibrate-ml-thresholds` additionally
+  waits on a transaction-scoped advisory lock (`takeMlSiteThresholdLock`, key `66500002`, bounded by
+  a 30-second transaction timeout) per `(tenant, model_family, model_version)` so scheduled runs
+  serialize cleanly against on-demand admin recalibration and reset actions.
 
 ## Failure signals
 
@@ -95,3 +100,4 @@ The status code is the signal a scheduler should alert on:
 | `prune-lake` | `503` archive off; `500` before deleting anything when the S3 bucket is versioned or its versioning cannot be read; `500` with counts when a partition was not fully deleted |
 | `prune-artifacts` | `500` when a manifest could not be read (nothing deleted) |
 | `build-snapshots` | `503` no signer configured |
+| `calibrate-ml-thresholds` | `503` no signer configured (per-tenant/model errors return `200` with `status: "failed"` in the body) |
