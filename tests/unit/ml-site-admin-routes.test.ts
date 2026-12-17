@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   loadSnapshotSigner: vi.fn(),
   publishSiteThreshold: vi.fn(),
   deleteSiteThreshold: vi.fn(),
+  takeMlSiteThresholdLock: vi.fn(),
   recordAudit: vi.fn(),
   dbTransaction: vi.fn(),
 }));
@@ -34,6 +35,7 @@ vi.mock("@/lib/content/ml-site-threshold-publish", async (importOriginal) => {
     ...actual,
     publishSiteThreshold: mocks.publishSiteThreshold,
     deleteSiteThreshold: mocks.deleteSiteThreshold,
+    takeMlSiteThresholdLock: mocks.takeMlSiteThresholdLock,
   };
 });
 
@@ -52,6 +54,7 @@ describe("POST /api/ml/observability/recalibrate", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.recordAudit.mockResolvedValue(undefined);
+    mocks.takeMlSiteThresholdLock.mockResolvedValue(undefined);
     mocks.dbTransaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
       fn({ isTx: true })
     );
@@ -128,6 +131,15 @@ describe("POST /api/ml/observability/recalibrate", () => {
     const body = await res.json();
     expect(body.outcome.status).toBe("published");
     expect(body.outcome.threshold).toBe(-0.021);
+    expect(mocks.takeMlSiteThresholdLock).toHaveBeenCalledWith(
+      { isTx: true },
+      "t1",
+      "correlation-gbm-linux",
+      "0.2.0"
+    );
+    expect(mocks.takeMlSiteThresholdLock.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.publishSiteThreshold.mock.invocationCallOrder[0]
+    );
     expect(mocks.publishSiteThreshold).toHaveBeenCalledWith(
       expect.anything(),
       "t1",
@@ -177,6 +189,7 @@ describe("POST /api/ml/observability/reset", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.recordAudit.mockResolvedValue(undefined);
+    mocks.takeMlSiteThresholdLock.mockResolvedValue(undefined);
     mocks.dbTransaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
       fn({ isTx: true })
     );
@@ -229,6 +242,15 @@ describe("POST /api/ml/observability/reset", () => {
       modelFamily: "correlation-gbm-linux",
       modelVersion: "0.2.0",
     });
+    expect(mocks.takeMlSiteThresholdLock).toHaveBeenCalledWith(
+      { isTx: true },
+      "t1",
+      "correlation-gbm-linux",
+      "0.2.0"
+    );
+    expect(mocks.takeMlSiteThresholdLock.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.deleteSiteThreshold.mock.invocationCallOrder[0]
+    );
     expect(mocks.deleteSiteThreshold).toHaveBeenCalledWith(
       { isTx: true },
       "t1",

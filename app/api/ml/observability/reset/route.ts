@@ -7,6 +7,7 @@ import { readJsonBody } from "@/lib/http/json-body";
 import {
   MlAdminModelActionPayload,
   deleteSiteThreshold,
+  takeMlSiteThresholdLock,
 } from "@/lib/content/ml-site-threshold-publish";
 
 /**
@@ -28,6 +29,7 @@ export const POST = route("POST /api/ml/observability/reset", async (req: NextRe
   const { model_family: modelFamily, model_version: modelVersion } = parsed.data;
 
   const { deleted } = await db.transaction(async (tx) => {
+    await takeMlSiteThresholdLock(tx, authed.tenantId, modelFamily, modelVersion);
     const result = await deleteSiteThreshold(tx, authed.tenantId, modelFamily, modelVersion);
     await recordAudit(tx, {
       tenantId: authed.tenantId,

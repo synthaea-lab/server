@@ -8,6 +8,7 @@ import {
   mlCalibrationParamsFromEnv,
   pruneExpiredMlScoreSamples,
   publishSiteThreshold,
+  takeMlSiteThresholdLock,
   type MlCalibrationPublishParams,
 } from "@/lib/content/ml-site-threshold-publish";
 
@@ -32,7 +33,10 @@ async function calibrateTenant(
     const out: TenantCalibrationResult[] = [];
     for (const { modelFamily, modelVersion } of models) {
       try {
-        const outcome = await publishSiteThreshold(db, tenantId, modelFamily, modelVersion, signer, now, params);
+        const outcome = await db.transaction(async (tx) => {
+          await takeMlSiteThresholdLock(tx, tenantId, modelFamily, modelVersion);
+          return publishSiteThreshold(tx, tenantId, modelFamily, modelVersion, signer, now, params);
+        });
         out.push(
           outcome.status === "published"
             ? { tenantId, modelFamily, modelVersion, status: "published", threshold: outcome.threshold }

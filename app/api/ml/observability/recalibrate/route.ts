@@ -9,6 +9,7 @@ import {
   MlAdminModelActionPayload,
   mlCalibrationParamsFromEnv,
   publishSiteThreshold,
+  takeMlSiteThresholdLock,
 } from "@/lib/content/ml-site-threshold-publish";
 
 /**
@@ -35,6 +36,7 @@ export const POST = route("POST /api/ml/observability/recalibrate", async (req: 
 
   const { model_family: modelFamily, model_version: modelVersion } = parsed.data;
   const outcome = await db.transaction(async (tx) => {
+    await takeMlSiteThresholdLock(tx, authed.tenantId, modelFamily, modelVersion);
     const result = await publishSiteThreshold(
       tx,
       authed.tenantId,
