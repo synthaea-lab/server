@@ -144,6 +144,15 @@ describe("POST /api/ml/observability/recalibrate", () => {
       "0.2.0"
     );
     expect(mocks.takeMlSiteThresholdLock.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.clearSiteCalibrationHold.mock.invocationCallOrder[0]
+    );
+    expect(mocks.clearSiteCalibrationHold).toHaveBeenCalledWith(
+      { isTx: true },
+      "t1",
+      "correlation-gbm-linux",
+      "0.2.0"
+    );
+    expect(mocks.clearSiteCalibrationHold.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.publishSiteThreshold.mock.invocationCallOrder[0]
     );
     expect(mocks.publishSiteThreshold).toHaveBeenCalledWith(

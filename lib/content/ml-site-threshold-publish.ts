@@ -438,7 +438,11 @@ export async function publishSiteThreshold(
   now: Date,
   overrides: Partial<MlCalibrationPublishParams> = {}
 ): Promise<PublishThresholdOutcome> {
-  const params: MlCalibrationPublishParams = { ...DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS, ...overrides };
+  const params: MlCalibrationPublishParams = {
+    ...DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS,
+    ...overrides,
+    respectHold: overrides.respectHold ?? DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS.respectHold,
+  };
   const defaultThreshold = overrides.defaultThreshold ?? lookupDefaultModelThreshold(modelFamily, modelVersion);
   if (defaultThreshold === null) {
     return skippedOutcome(modelFamily, modelVersion, `no shipped default threshold registered for ${modelFamily}:${modelVersion}`);
