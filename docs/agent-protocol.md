@@ -69,7 +69,7 @@ The routes:
   still requires the proxy secret, so it cannot be reached except through the proxy. The server
   ignores the CSR's subject and assigns the CN itself (`agent-<32 hex>`), consumes one token use, and
   inserts the `agents` row with the certificate's identity recorded on it. Returns `201` with the
-  agent id, enrollment id, ring, the issued `certificatePem`, the `caCertificatePem` it chains to,
+  agent id, enrollment id, the `tenantId` the token carried (so the host can pin it), ring, the issued `certificatePem`, the `caCertificatePem` it chains to,
   and the expiry; `401` for a rejected token, `400` for a bad CSR, `503` when no CA is provisioned
   (the CA is loaded before a use is spent, so an unprovisioned CA never burns a token).
 - **`POST /api/v1/enroll/renew`** ([`app/api/v1/enroll/renew/route.ts`](../app/api/v1/enroll/renew/route.ts))

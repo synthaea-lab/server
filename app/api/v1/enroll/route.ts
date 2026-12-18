@@ -34,7 +34,7 @@ const EnrollSchema = z.object({
  * whose CN is a server-generated enrollment id. The token carries the tenant and ring the new agent
  * joins. One token use is spent per enrolment, atomically.
  *
- * Response: 201 with the agent's id, enrollment id, ring, the issued certificate, and the CA
+ * Response: 201 with the agent's id, enrollment id, tenant id, ring, the issued certificate, and the CA
  * certificate it chains to. 401 for a rejected token, 400 for a bad CSR, 503 when no CA is
  * provisioned (issuance is off until an operator configures it).
  */
@@ -84,6 +84,7 @@ export async function POST(req: NextRequest) {
         status: "enrolled",
         agentId: agent.id,
         enrollmentId,
+        tenantId: consumed.tenantId,
         ring: agent.ring,
         certificatePem: signed.certificate.certificatePem,
         caCertificatePem: enrollmentCaCertificatePem(process.env),
