@@ -15,6 +15,7 @@ const HEALTH_TONE: Record<MlCalibrationHealth, Tone> = {
   expiring: "caution",
   expired: "danger",
   pending: "info",
+  held: "neutral",
 };
 
 const HEALTH_LABEL: Record<MlCalibrationHealth, string> = {
@@ -23,6 +24,7 @@ const HEALTH_LABEL: Record<MlCalibrationHealth, string> = {
   expiring: "Expiring soon",
   expired: "Expired",
   pending: "Pending",
+  held: "Held",
 };
 
 function fmtThreshold(value: number | null): string {

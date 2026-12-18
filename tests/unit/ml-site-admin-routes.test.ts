@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   loadSnapshotSigner: vi.fn(),
   publishSiteThreshold: vi.fn(),
   deleteSiteThreshold: vi.fn(),
+  setSiteCalibrationHold: vi.fn(),
+  clearSiteCalibrationHold: vi.fn(),
   takeMlSiteThresholdLock: vi.fn(),
   recordAudit: vi.fn(),
   dbTransaction: vi.fn(),
@@ -35,6 +37,8 @@ vi.mock("@/lib/content/ml-site-threshold-publish", async (importOriginal) => {
     ...actual,
     publishSiteThreshold: mocks.publishSiteThreshold,
     deleteSiteThreshold: mocks.deleteSiteThreshold,
+    setSiteCalibrationHold: mocks.setSiteCalibrationHold,
+    clearSiteCalibrationHold: mocks.clearSiteCalibrationHold,
     takeMlSiteThresholdLock: mocks.takeMlSiteThresholdLock,
   };
 });
@@ -55,6 +59,8 @@ describe("POST /api/ml/observability/recalibrate", () => {
     vi.clearAllMocks();
     mocks.recordAudit.mockResolvedValue(undefined);
     mocks.takeMlSiteThresholdLock.mockResolvedValue(undefined);
+    mocks.setSiteCalibrationHold.mockResolvedValue(undefined);
+    mocks.clearSiteCalibrationHold.mockResolvedValue({ cleared: true });
     mocks.dbTransaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
       fn({ isTx: true })
     );
@@ -138,6 +144,15 @@ describe("POST /api/ml/observability/recalibrate", () => {
       "0.2.0"
     );
     expect(mocks.takeMlSiteThresholdLock.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.clearSiteCalibrationHold.mock.invocationCallOrder[0]
+    );
+    expect(mocks.clearSiteCalibrationHold).toHaveBeenCalledWith(
+      { isTx: true },
+      "t1",
+      "correlation-gbm-linux",
+      "0.2.0"
+    );
+    expect(mocks.clearSiteCalibrationHold.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.publishSiteThreshold.mock.invocationCallOrder[0]
     );
     expect(mocks.publishSiteThreshold).toHaveBeenCalledWith(
@@ -190,6 +205,8 @@ describe("POST /api/ml/observability/reset", () => {
     vi.clearAllMocks();
     mocks.recordAudit.mockResolvedValue(undefined);
     mocks.takeMlSiteThresholdLock.mockResolvedValue(undefined);
+    mocks.setSiteCalibrationHold.mockResolvedValue(undefined);
+    mocks.clearSiteCalibrationHold.mockResolvedValue({ cleared: true });
     mocks.dbTransaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
       fn({ isTx: true })
     );
@@ -239,9 +256,17 @@ describe("POST /api/ml/observability/reset", () => {
     expect(body).toEqual({
       status: "reset",
       deleted: true,
+      held: true,
       modelFamily: "correlation-gbm-linux",
       modelVersion: "0.2.0",
     });
+    expect(mocks.setSiteCalibrationHold).toHaveBeenCalledWith(
+      { isTx: true },
+      "t1",
+      "correlation-gbm-linux",
+      "0.2.0",
+      "u1"
+    );
     expect(mocks.takeMlSiteThresholdLock).toHaveBeenCalledWith(
       { isTx: true },
       "t1",
@@ -281,6 +306,7 @@ describe("POST /api/ml/observability/reset", () => {
     expect(await res.json()).toEqual({
       status: "reset",
       deleted: false,
+      held: true,
       modelFamily: "correlation-gbm-linux",
       modelVersion: "0.2.0",
     });

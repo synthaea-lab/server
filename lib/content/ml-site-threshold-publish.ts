@@ -2,7 +2,7 @@ import { and, asc, eq, gte, lt, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Executor, Tx } from "@/lib/db";
 import { limitTransactionTime, takeTransactionLock } from "@/lib/db/locks";
-import { mlScoreSamples, mlSiteThresholds } from "@/lib/db/schema";
+import { mlScoreSamples, mlSiteCalibrationHolds, mlSiteThresholds } from "@/lib/db/schema";
 import { positiveNumberFromEnv, type Environment } from "@/lib/env";
 import type { SnapshotSigner } from "@/lib/content/snapshot-manifest";
 import {
@@ -94,12 +94,15 @@ export type MlCalibrationPublishParams = SiteCalibrationParams & {
   retentionDays: number;
   /** Maximum recent samples loaded per (tenant, model) during a cron pass. */
   maxSamples: number;
+  /** When true (default for scheduled cron), skip models held by an administrator reset. */
+  respectHold: boolean;
 };
 
 export const DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS: MlCalibrationPublishParams = {
   ...DEFAULT_SITE_CALIBRATION_PARAMS,
   retentionDays: 14,
   maxSamples: 200_000,
+  respectHold: true,
 };
 
 /**
@@ -225,6 +228,68 @@ export async function deleteSiteThreshold(
   return { deleted: removed.length > 0 };
 }
 
+/** Places a durable admin calibration hold so the scheduled cron skips this model until resumed. */
+export async function setSiteCalibrationHold(
+  db: Executor,
+  tenantId: string,
+  modelFamily: string,
+  modelVersion: string,
+  heldBy: string | null = null,
+  now: Date = new Date()
+): Promise<void> {
+  await db
+    .insert(mlSiteCalibrationHolds)
+    .values({ tenantId, modelFamily, modelVersion, heldAt: now, heldBy })
+    .onConflictDoUpdate({
+      target: [
+        mlSiteCalibrationHolds.tenantId,
+        mlSiteCalibrationHolds.modelFamily,
+        mlSiteCalibrationHolds.modelVersion,
+      ],
+      set: { heldAt: now, heldBy },
+    });
+}
+
+/** Lifts an admin calibration hold so calibration can proceed and the scheduled cron resumes. */
+export async function clearSiteCalibrationHold(
+  db: Executor,
+  tenantId: string,
+  modelFamily: string,
+  modelVersion: string
+): Promise<{ cleared: boolean }> {
+  const removed = await db
+    .delete(mlSiteCalibrationHolds)
+    .where(
+      and(
+        eq(mlSiteCalibrationHolds.tenantId, tenantId),
+        eq(mlSiteCalibrationHolds.modelFamily, modelFamily),
+        eq(mlSiteCalibrationHolds.modelVersion, modelVersion)
+      )
+    )
+    .returning({ tenantId: mlSiteCalibrationHolds.tenantId });
+  return { cleared: removed.length > 0 };
+}
+
+/** Returns true when an administrator reset hold is active for `(tenantId, modelFamily, modelVersion)`. */
+export async function isSiteCalibrationHeld(
+  db: Executor,
+  tenantId: string,
+  modelFamily: string,
+  modelVersion: string
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: mlSiteCalibrationHolds.id })
+    .from(mlSiteCalibrationHolds)
+    .where(
+      and(
+        eq(mlSiteCalibrationHolds.tenantId, tenantId),
+        eq(mlSiteCalibrationHolds.modelFamily, modelFamily),
+        eq(mlSiteCalibrationHolds.modelVersion, modelVersion)
+      )
+    );
+  return Boolean(row);
+}
+
 /** Fetches the stored raw manifest JSON for `(tenantId, modelFamily, modelVersion)`, if any. */
 export async function loadStoredSiteThreshold(
   db: Executor,
@@ -339,11 +404,30 @@ function skippedOutcome(modelFamily: string, modelVersion: string, reason: strin
   return { status: "skipped", modelFamily, modelVersion, reason };
 }
 
+async function checkPublishGuards(
+  db: Executor,
+  tenantId: string,
+  modelFamily: string,
+  modelVersion: string,
+  calibratedAtSec: number,
+  respectHold: boolean
+): Promise<string | null> {
+  if (respectHold && (await isSiteCalibrationHeld(db, tenantId, modelFamily, modelVersion))) {
+    return "calibration is held by an administrator reset (use Recalibrate now to resume)";
+  }
+  const previousAt = await loadPreviousCalibratedAt(db, tenantId, modelFamily, modelVersion);
+  if (previousAt && calibratedAtSec <= Math.floor(previousAt.getTime() / 1000)) {
+    const previousSec = Math.floor(previousAt.getTime() / 1000);
+    return `calibrated_at ${calibratedAtSec} is not later than the threshold in force (${previousSec})`;
+  }
+  return null;
+}
+
 /**
  * Calibrates, signs, and stores one tenant's per-site ML threshold for a given model.
  * Never throws for expected refusals (insufficient hosts/processes, out-of-bounds threshold,
- * or non-monotonic timestamp): returns `{ status: "skipped", reason }` and leaves any
- * previously published threshold in force.
+ * admin reset hold, or non-monotonic timestamp): returns `{ status: "skipped", reason }` and
+ * leaves any previously published threshold in force.
  */
 export async function publishSiteThreshold(
   db: Executor,
@@ -354,22 +438,21 @@ export async function publishSiteThreshold(
   now: Date,
   overrides: Partial<MlCalibrationPublishParams> = {}
 ): Promise<PublishThresholdOutcome> {
-  const params: MlCalibrationPublishParams = { ...DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS, ...overrides };
+  const params: MlCalibrationPublishParams = {
+    ...DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS,
+    ...overrides,
+    respectHold: overrides.respectHold ?? DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS.respectHold,
+  };
   const defaultThreshold = overrides.defaultThreshold ?? lookupDefaultModelThreshold(modelFamily, modelVersion);
   if (defaultThreshold === null) {
     return skippedOutcome(modelFamily, modelVersion, `no shipped default threshold registered for ${modelFamily}:${modelVersion}`);
   }
 
   const calibratedAtSec = Math.floor(now.getTime() / 1000);
-  const previousAt = await loadPreviousCalibratedAt(db, tenantId, modelFamily, modelVersion);
-  if (previousAt && calibratedAtSec <= Math.floor(previousAt.getTime() / 1000)) {
-    const previousSec = Math.floor(previousAt.getTime() / 1000);
-    return skippedOutcome(
-      modelFamily,
-      modelVersion,
-      `calibrated_at ${calibratedAtSec} is not later than the threshold in force (${previousSec})`
-    );
-  }
+  const guardFailure = await checkPublishGuards(
+    db, tenantId, modelFamily, modelVersion, calibratedAtSec, params.respectHold
+  );
+  if (guardFailure) return skippedOutcome(modelFamily, modelVersion, guardFailure);
 
   const since = new Date(now.getTime() - params.retentionDays * 86_400_000);
   const samples = await loadRecentSamples(
@@ -382,6 +465,7 @@ export async function publishSiteThreshold(
     {
       schema_version: SITE_CALIBRATION_SCHEMA_VERSION,
       kind: "ml-site-threshold",
+      tenant_id: tenantId,
       model_family: modelFamily,
       model_version: modelVersion,
       threshold: outcome.threshold,

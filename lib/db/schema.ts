@@ -1059,6 +1059,38 @@ export const mlSiteThresholds = pgTable(
   ],
 );
 
+export const mlSiteCalibrationHolds = pgTable(
+  "ml_site_calibration_holds",
+  {
+    id: text()
+      .primaryKey()
+      .notNull()
+      .$defaultFn(() => randomUUID()),
+    tenantId: text("tenant_id").notNull(),
+    modelFamily: text("model_family").notNull(),
+    modelVersion: text("model_version").notNull(),
+    heldAt: timestamp("held_at", { precision: 3, mode: "date" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+    heldBy: text("held_by"),
+  },
+  (table) => [
+    uniqueIndex("ml_site_calibration_holds_tenant_model_key").using(
+      "btree",
+      table.tenantId.asc().nullsLast(),
+      table.modelFamily.asc().nullsLast(),
+      table.modelVersion.asc().nullsLast(),
+    ),
+    foreignKey({
+      columns: [table.tenantId],
+      foreignColumns: [tenants.id],
+      name: "ml_site_calibration_holds_tenant_id_fkey",
+    })
+      .onUpdate("cascade")
+      .onDelete("cascade"),
+  ],
+);
+
 export const lakeBatches = pgTable(
   "lake_batches",
   {

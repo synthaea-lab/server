@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   aggregateProcessMinScores,
   calibrateSiteThreshold,
+  canonicalSiteCalibrationManifest,
   conservativeFpBudget,
   linearPercentile,
   signSiteCalibrationManifest,
@@ -85,8 +86,9 @@ describe("ml-site-calibration", () => {
     const signer = signerFromSeed(TEST_SNAPSHOT_SEED);
     const signed = await signSiteCalibrationManifest(
       {
-        schema_version: 1,
+        schema_version: 2,
         kind: "ml-site-threshold",
+        tenant_id: "tenant-alpha",
         model_family: "correlation-gbm-linux",
         model_version: "0.1.0",
         threshold: res.threshold,
@@ -100,9 +102,44 @@ describe("ml-site-calibration", () => {
     );
 
     expect(verifySiteCalibrationManifest(signed, signer.publicKey())).toBe(true);
-    // Tampering with threshold invalidates the Ed25519 signature.
+    // Exact canonical JSON golden matching Rust `SiteCalibrationManifest::canonical_bytes()`.
+    const goldenCanonical = [
+      "{",
+      '  "benign_baseline_rate": 1000,',
+      '  "calibrated_at": 1797336000,',
+      '  "fp_budget_per_endpoint_day": 5,',
+      '  "hosts_covered": 3,',
+      '  "kind": "ml-site-threshold",',
+      '  "model_family": "correlation-gbm-linux",',
+      '  "model_version": "0.3.0",',
+      '  "process_count": 1200,',
+      '  "schema_version": 2,',
+      '  "signature": "",',
+      '  "tenant_id": "tenant-alpha",',
+      '  "threshold": -0.0412',
+      "}",
+    ].join("\n");
+    expect(
+      canonicalSiteCalibrationManifest({
+        schema_version: 2,
+        kind: "ml-site-threshold",
+        tenant_id: "tenant-alpha",
+        model_family: "correlation-gbm-linux",
+        model_version: "0.3.0",
+        threshold: -0.0412,
+        fp_budget_per_endpoint_day: 5.0,
+        benign_baseline_rate: 1000.0,
+        process_count: 1200,
+        hosts_covered: 3,
+        calibrated_at: 1_797_336_000,
+      })
+    ).toBe(goldenCanonical);
+    // Tampering with threshold or tenant_id invalidates the Ed25519 signature.
     expect(
       verifySiteCalibrationManifest({ ...signed, threshold: signed.threshold + 0.01 }, signer.publicKey())
+    ).toBe(false);
+    expect(
+      verifySiteCalibrationManifest({ ...signed, tenant_id: "tenant-beta" }, signer.publicKey())
     ).toBe(false);
   });
 
