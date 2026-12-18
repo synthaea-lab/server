@@ -37,10 +37,26 @@ describe("ml-site-observability", () => {
   it("looks up known default thresholds and returns null for unknown models", () => {
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.1.0")).toBeCloseTo(-0.036506);
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.2.0")).toBeCloseTo(-0.02034);
-    expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.3.0")).toBeCloseTo(-0.04905);
+    expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.3.0")).toBeCloseTo(-0.04905, 5);
     expect(lookupDefaultModelThreshold("correlation-iforest-linux", "0.1.0")).toBeCloseTo(-0.016991);
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "9.9.9")).toBeNull();
     expect(lookupDefaultModelThreshold("constructor", "toString")).toBeNull();
+  });
+
+  it("classifies held models when an admin reset hold is active without a published threshold", () => {
+    const res = evaluateMlCalibrationStatus(
+      "correlation-gbm-linux",
+      "0.3.0",
+      null,
+      { modelFamily: "correlation-gbm-linux", modelVersion: "0.3.0", sampleCount: 600, hostCount: 3 },
+      NOW,
+      {},
+      { modelFamily: "correlation-gbm-linux", modelVersion: "0.3.0", heldAt: new Date("2026-12-16T10:00:00.000Z") }
+    );
+    expect(res.status).toBe("held");
+    expect(res.activeThreshold).toBeNull();
+    expect(res.heldAt).toBe("2026-12-16T10:00:00.000Z");
+    expect(res.alerts[0]).toMatch(/held after an administrator reset/);
   });
 
   it("classifies pending models with recent samples but no published threshold", () => {

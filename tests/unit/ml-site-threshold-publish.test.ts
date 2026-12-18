@@ -33,6 +33,7 @@ function makeTestSigner(): { signer: SnapshotSigner; publicKeyRaw: Uint8Array } 
 }
 
 type MockDbState = {
+  held?: boolean;
   previous: { calibratedAt: Date }[];
   samples: { hostId: string; pid: number; generation: number | null; score: number }[];
   upserted: Record<string, unknown>[];
@@ -46,11 +47,18 @@ function makeMockDb(state: MockDbState): Executor {
       if (idx === 0) {
         return {
           from: () => ({
-            where: async () => state.previous,
+            where: async () => (state.held ? [{ id: "hold-1" }] : []),
           }),
         };
       }
       if (idx === 1) {
+        return {
+          from: () => ({
+            where: async () => state.previous,
+          }),
+        };
+      }
+      if (idx === 2) {
         return {
           from: () => ({
             where: () => ({
@@ -178,6 +186,24 @@ describe("mlCalibrationParamsFromEnv", () => {
 });
 
 describe("publishSiteThreshold", () => {
+  it("skips when an administrator reset hold is active and respectHold is true", async () => {
+    const { signer } = makeTestSigner();
+    const state: MockDbState = { held: true, previous: [], samples: [], upserted: [] };
+    const outcome = await publishSiteThreshold(
+      makeMockDb(state),
+      "tenant-1",
+      "correlation-gbm-linux",
+      "0.3.0",
+      signer,
+      new Date("2026-12-18T12:00:00Z")
+    );
+    expect(outcome.status).toBe("skipped");
+    if (outcome.status === "skipped") {
+      expect(outcome.reason).toMatch(/held by an administrator reset/);
+    }
+    expect(state.upserted).toHaveLength(0);
+  });
+
   it("calibrates, Ed25519-signs, and upserts a verifiable manifest", async () => {
     const { signer, publicKeyRaw } = makeTestSigner();
     const samples = Array.from({ length: 600 }, (_, i) => ({

@@ -36,6 +36,13 @@
       "when": 1797411255920,
       "tag": "0004_beacon_correlator_shedding",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797585600000,
+      "tag": "0005_ml_calibration_hold",
+      "breakpoints": true
     }
   ]
 }

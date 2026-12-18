@@ -7,15 +7,17 @@ import { readJsonBody } from "@/lib/http/json-body";
 import {
   MlAdminModelActionPayload,
   deleteSiteThreshold,
+  setSiteCalibrationHold,
   takeMlSiteThresholdLock,
 } from "@/lib/content/ml-site-threshold-publish";
 
 /**
  * POST /api/ml/observability/reset
  * Admin endpoint: delete the active per-site ML threshold override for one
- * `(model_family, model_version)` pair. Temporary until the next scheduled
- * calibration run; agents with hot-reset sync clear their cached override on
- * their next poll (HTTP 404).
+ * `(model_family, model_version)` pair and place a durable calibration hold so
+ * the scheduled cron keeps the shipped default active until an administrator
+ * explicitly runs Recalibrate now. Agents with hot-reset sync clear their cached
+ * override on their next poll (HTTP 404).
  */
 export const POST = route("POST /api/ml/observability/reset", async (req: NextRequest) => {
   const authed = await requireTenantAdmin(req);
@@ -31,12 +33,13 @@ export const POST = route("POST /api/ml/observability/reset", async (req: NextRe
   const { deleted } = await db.transaction(async (tx) => {
     await takeMlSiteThresholdLock(tx, authed.tenantId, modelFamily, modelVersion);
     const result = await deleteSiteThreshold(tx, authed.tenantId, modelFamily, modelVersion);
+    await setSiteCalibrationHold(tx, authed.tenantId, modelFamily, modelVersion, authed.userId);
     await recordAudit(tx, {
       tenantId: authed.tenantId,
       userId: authed.userId,
       action: "ml.calibration.reset",
       resource: `ml_site_thresholds/${modelFamily}:${modelVersion}`,
-      details: { modelFamily, modelVersion, deleted: result.deleted },
+      details: { modelFamily, modelVersion, deleted: result.deleted, held: true },
     });
     return result;
   });
@@ -44,6 +47,7 @@ export const POST = route("POST /api/ml/observability/reset", async (req: NextRe
   return NextResponse.json({
     status: "reset",
     deleted,
+    held: true,
     modelFamily,
     modelVersion,
   });

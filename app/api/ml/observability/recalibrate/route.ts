@@ -7,6 +7,7 @@ import { readJsonBody } from "@/lib/http/json-body";
 import { loadSnapshotSigner } from "@/lib/content/snapshot-manifest";
 import {
   MlAdminModelActionPayload,
+  clearSiteCalibrationHold,
   mlCalibrationParamsFromEnv,
   publishSiteThreshold,
   takeMlSiteThresholdLock,
@@ -14,8 +15,8 @@ import {
 
 /**
  * POST /api/ml/observability/recalibrate
- * Admin endpoint: trigger an on-demand per-site ML threshold calibration for one
- * `(model_family, model_version)` pair in the caller's tenant.
+ * Admin endpoint: lift any admin reset hold and trigger an on-demand per-site ML
+ * threshold calibration for one `(model_family, model_version)` pair in the caller's tenant.
  */
 export const POST = route("POST /api/ml/observability/recalibrate", async (req: NextRequest) => {
   const authed = await requireTenantAdmin(req);
@@ -37,6 +38,7 @@ export const POST = route("POST /api/ml/observability/recalibrate", async (req: 
   const { model_family: modelFamily, model_version: modelVersion } = parsed.data;
   const outcome = await db.transaction(async (tx) => {
     await takeMlSiteThresholdLock(tx, authed.tenantId, modelFamily, modelVersion);
+    await clearSiteCalibrationHold(tx, authed.tenantId, modelFamily, modelVersion);
     const result = await publishSiteThreshold(
       tx,
       authed.tenantId,
@@ -44,7 +46,7 @@ export const POST = route("POST /api/ml/observability/recalibrate", async (req: 
       modelVersion,
       signer,
       new Date(),
-      mlCalibrationParamsFromEnv(process.env)
+      { ...mlCalibrationParamsFromEnv(process.env), respectHold: false }
     );
     await recordAudit(tx, {
       tenantId: authed.tenantId,

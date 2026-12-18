@@ -11,7 +11,8 @@ import type { SnapshotSigner } from "@/lib/content/snapshot-manifest";
  * so the control plane can recalibrate a tenant's `threshold` from benign site scores
  * without changing or re-distributing the `model.onnx` graph.
  */
-export const SITE_CALIBRATION_SCHEMA_VERSION = 1;
+export const SITE_CALIBRATION_LEGACY_SCHEMA_VERSION = 1;
+export const SITE_CALIBRATION_SCHEMA_VERSION = 2;
 
 /**
  * Shipped default thresholds for registered correlation models.
@@ -37,23 +38,43 @@ export function lookupDefaultModelThreshold(
 /** SPKI prefix for a raw 32-byte Ed25519 public key. */
 const SPKI_ED25519_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
-export const SiteCalibrationManifest = z
+const SiteCalibrationManifestBase = {
+  kind: z.literal("ml-site-threshold"),
+  model_family: z.string().min(1),
+  model_version: z.string().min(1),
+  /** Decision-style threshold: scores strictly below this value are anomalous. */
+  threshold: z.number().finite(),
+  fp_budget_per_endpoint_day: z.number().positive(),
+  benign_baseline_rate: z.number().positive(),
+  process_count: z.number().int().min(1),
+  hosts_covered: z.number().int().min(1),
+  /** Unix seconds when calibration was computed. */
+  calibrated_at: z.number().int().min(0),
+  signature: z.string(),
+};
+
+export const SiteCalibrationManifestV1 = z
   .object({
-    schema_version: z.literal(SITE_CALIBRATION_SCHEMA_VERSION),
-    kind: z.literal("ml-site-threshold"),
-    model_family: z.string().min(1),
-    model_version: z.string().min(1),
-    /** Decision-style threshold: scores strictly below this value are anomalous. */
-    threshold: z.number().finite(),
-    fp_budget_per_endpoint_day: z.number().positive(),
-    benign_baseline_rate: z.number().positive(),
-    process_count: z.number().int().min(1),
-    hosts_covered: z.number().int().min(1),
-    /** Unix seconds when calibration was computed. */
-    calibrated_at: z.number().int().min(0),
-    signature: z.string(),
+    schema_version: z.literal(SITE_CALIBRATION_LEGACY_SCHEMA_VERSION),
+    ...SiteCalibrationManifestBase,
   })
   .strict();
+
+export const SiteCalibrationManifestV2 = z
+  .object({
+    schema_version: z.literal(SITE_CALIBRATION_SCHEMA_VERSION),
+    ...SiteCalibrationManifestBase,
+    /** Tenant this threshold was calibrated for (binds signature against cross-tenant replay). */
+    tenant_id: z.string().min(1),
+  })
+  .strict();
+
+export const SiteCalibrationManifest = z.discriminatedUnion("schema_version", [
+  SiteCalibrationManifestV1,
+  SiteCalibrationManifestV2,
+]);
+export type SiteCalibrationManifestV1 = z.infer<typeof SiteCalibrationManifestV1>;
+export type SiteCalibrationManifestV2 = z.infer<typeof SiteCalibrationManifestV2>;
 export type SiteCalibrationManifest = z.infer<typeof SiteCalibrationManifest>;
 
 export type ProcessScoreSample = {
@@ -314,19 +335,22 @@ export function calibrateSiteThreshold(
 }
 
 export function canonicalSiteCalibrationManifest(
-  manifest: SiteCalibrationManifest | Omit<SiteCalibrationManifest, "signature">
+  manifest:
+    | SiteCalibrationManifest
+    | Omit<SiteCalibrationManifestV1, "signature">
+    | Omit<SiteCalibrationManifestV2, "signature">
 ): string {
   return JSON.stringify(sortKeysDeep({ ...manifest, signature: "" }), null, 2);
 }
 
-/** Signs a per-site threshold manifest using the tenant's Ed25519 snapshot signer. */
+/** Signs a per-site threshold manifest (schema v2, tenant-bound) using the Ed25519 snapshot signer. */
 export async function signSiteCalibrationManifest(
-  manifest: Omit<SiteCalibrationManifest, "signature">,
+  manifest: Omit<SiteCalibrationManifestV2, "signature">,
   signer: SnapshotSigner
-): Promise<SiteCalibrationManifest> {
+): Promise<SiteCalibrationManifestV2> {
   const unsigned = { ...manifest, signature: "" };
   const sig = await signer.sign(Buffer.from(canonicalSiteCalibrationManifest(unsigned), "utf8"));
-  return SiteCalibrationManifest.parse({
+  return SiteCalibrationManifestV2.parse({
     ...unsigned,
     signature: Buffer.from(sig).toString("base64"),
   });

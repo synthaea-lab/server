@@ -85,8 +85,9 @@ describe("ml-site-calibration", () => {
     const signer = signerFromSeed(TEST_SNAPSHOT_SEED);
     const signed = await signSiteCalibrationManifest(
       {
-        schema_version: 1,
+        schema_version: 2,
         kind: "ml-site-threshold",
+        tenant_id: "tenant-alpha",
         model_family: "correlation-gbm-linux",
         model_version: "0.1.0",
         threshold: res.threshold,
@@ -100,9 +101,12 @@ describe("ml-site-calibration", () => {
     );
 
     expect(verifySiteCalibrationManifest(signed, signer.publicKey())).toBe(true);
-    // Tampering with threshold invalidates the Ed25519 signature.
+    // Tampering with threshold or tenant_id invalidates the Ed25519 signature.
     expect(
       verifySiteCalibrationManifest({ ...signed, threshold: signed.threshold + 0.01 }, signer.publicKey())
+    ).toBe(false);
+    expect(
+      verifySiteCalibrationManifest({ ...signed, tenant_id: "tenant-beta" }, signer.publicKey())
     ).toBe(false);
   });
 

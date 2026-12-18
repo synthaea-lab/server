@@ -1,6 +1,6 @@
 import { and, asc, eq, gte, sql } from "drizzle-orm";
 import type { Executor } from "@/lib/db";
-import { mlScoreSamples, mlSiteThresholds } from "@/lib/db/schema";
+import { mlScoreSamples, mlSiteCalibrationHolds, mlSiteThresholds } from "@/lib/db/schema";
 import { DEFAULT_ML_CALIBRATION_PUBLISH_PARAMS } from "@/lib/content/ml-site-threshold-publish";
 
 import {
@@ -18,7 +18,7 @@ export const ML_THRESHOLD_EXPIRING_LEAD_HOURS = 48;
 /** Default absolute threshold shift from the shipped default that flags `drifted`. */
 export const DEFAULT_ML_DRIFT_DELTA = 0.025;
 
-export type MlCalibrationHealth = "healthy" | "drifted" | "expiring" | "expired" | "pending";
+export type MlCalibrationHealth = "healthy" | "drifted" | "expiring" | "expired" | "pending" | "held";
 
 export type MlModelCalibrationStatus = {
   modelFamily: string;
@@ -34,6 +34,7 @@ export type MlModelCalibrationStatus = {
   calibratedAt: string | null;
   expiresAt: string | null;
   ageHours: number | null;
+  heldAt: string | null;
   alerts: string[];
 };
 
@@ -44,6 +45,7 @@ export type MlCalibrationSummary = {
   expiring: number;
   expired: number;
   pending: number;
+  held: number;
 };
 
 export type MlCalibrationObservability = {
@@ -80,6 +82,42 @@ export type RawSampleCoverage = {
   hostCount: number;
 };
 
+export type RawCalibrationHold = {
+  modelFamily: string;
+  modelVersion: string;
+  heldAt: Date;
+};
+
+function buildHeldStatus(
+  modelFamily: string,
+  modelVersion: string,
+  defaultThreshold: number | null,
+  coverage: RawSampleCoverage | null,
+  hold: RawCalibrationHold
+): MlModelCalibrationStatus {
+  const recentSampleCount = coverage?.sampleCount ?? 0;
+  const recentHostCount = coverage?.hostCount ?? 0;
+  return {
+    modelFamily,
+    modelVersion,
+    status: "held",
+    activeThreshold: null,
+    defaultThreshold,
+    deltaFromDefault: null,
+    processCount: 0,
+    hostsCovered: 0,
+    recentSampleCount,
+    recentHostCount,
+    calibratedAt: null,
+    expiresAt: null,
+    ageHours: null,
+    heldAt: hold.heldAt.toISOString(),
+    alerts: [
+      "Scheduled recalibration is held after an administrator reset; agents use the shipped default until Recalibrate now is run.",
+    ],
+  };
+}
+
 function buildPendingStatus(
   modelFamily: string,
   modelVersion: string,
@@ -103,6 +141,7 @@ function buildPendingStatus(
     calibratedAt: null,
     expiresAt: null,
     ageHours: null,
+    heldAt: null,
     alerts: [`Awaiting initial calibration (${recentSampleCount} recent samples across ${recentHostCount} ${hostWord}).`],
   };
 }
@@ -160,10 +199,14 @@ export function evaluateMlCalibrationStatus(
   published: RawThresholdSnapshot | null,
   coverage: RawSampleCoverage | null,
   now: Date,
-  opts: MlObservabilityOptions = {}
+  opts: MlObservabilityOptions = {},
+  hold: RawCalibrationHold | null = null
 ): MlModelCalibrationStatus {
   const defaultThreshold = lookupDefaultModelThreshold(modelFamily, modelVersion);
   if (!published) {
+    if (hold) {
+      return buildHeldStatus(modelFamily, modelVersion, defaultThreshold, coverage, hold);
+    }
     return buildPendingStatus(modelFamily, modelVersion, defaultThreshold, coverage);
   }
 
@@ -198,46 +241,52 @@ export function evaluateMlCalibrationStatus(
     calibratedAt: published.calibratedAt.toISOString(),
     expiresAt: new Date(expiresMs).toISOString(),
     ageHours: Math.round(ageHours * 10) / 10,
+    heldAt: hold ? hold.heldAt.toISOString() : null,
     alerts,
   };
 }
 
+type MergedEntry = {
+  modelFamily: string;
+  modelVersion: string;
+  published: RawThresholdSnapshot | null;
+  coverage: RawSampleCoverage | null;
+  hold: RawCalibrationHold | null;
+};
+
+function getOrInitEntry(
+  byKey: Map<string, MergedEntry>,
+  modelFamily: string,
+  modelVersion: string
+): MergedEntry {
+  const key = `${modelFamily}\0${modelVersion}`;
+  let entry = byKey.get(key);
+  if (!entry) {
+    entry = { modelFamily, modelVersion, published: null, coverage: null, hold: null };
+    byKey.set(key, entry);
+  }
+  return entry;
+}
+
 function mergeThresholdsAndCoverage(
   thresholdRows: RawThresholdSnapshot[],
-  sampleRows: RawSampleCoverage[]
+  sampleRows: RawSampleCoverage[],
+  holdRows: RawCalibrationHold[] = []
 ) {
-  const byKey = new Map<
-    string,
-    {
-      modelFamily: string;
-      modelVersion: string;
-      published: RawThresholdSnapshot | null;
-      coverage: RawSampleCoverage | null;
-    }
-  >();
-
+  const byKey = new Map<string, MergedEntry>();
   for (const row of thresholdRows) {
-    byKey.set(`${row.modelFamily}\0${row.modelVersion}`, {
-      modelFamily: row.modelFamily,
-      modelVersion: row.modelVersion,
-      published: row,
-      coverage: null,
-    });
+    getOrInitEntry(byKey, row.modelFamily, row.modelVersion).published = row;
   }
   for (const row of sampleRows) {
-    const key = `${row.modelFamily}\0${row.modelVersion}`;
-    const cov: RawSampleCoverage = {
+    getOrInitEntry(byKey, row.modelFamily, row.modelVersion).coverage = {
       modelFamily: row.modelFamily,
       modelVersion: row.modelVersion,
       sampleCount: Number(row.sampleCount),
       hostCount: Number(row.hostCount),
     };
-    const existing = byKey.get(key);
-    if (existing) {
-      existing.coverage = cov;
-    } else {
-      byKey.set(key, { modelFamily: row.modelFamily, modelVersion: row.modelVersion, published: null, coverage: cov });
-    }
+  }
+  for (const row of holdRows) {
+    getOrInitEntry(byKey, row.modelFamily, row.modelVersion).hold = row;
   }
   return Array.from(byKey.values()).sort((a, b) =>
     a.modelFamily !== b.modelFamily
@@ -254,9 +303,22 @@ function summarizeCalibration(models: MlModelCalibrationStatus[]): MlCalibration
     expiring: 0,
     expired: 0,
     pending: 0,
+    held: 0,
   };
   for (const m of models) summary[m.status] += 1;
   return summary;
+}
+
+function queryCalibrationHolds(db: Executor, tenantId: string): Promise<RawCalibrationHold[]> {
+  return db
+    .select({
+      modelFamily: mlSiteCalibrationHolds.modelFamily,
+      modelVersion: mlSiteCalibrationHolds.modelVersion,
+      heldAt: mlSiteCalibrationHolds.heldAt,
+    })
+    .from(mlSiteCalibrationHolds)
+    .where(eq(mlSiteCalibrationHolds.tenantId, tenantId))
+    .orderBy(asc(mlSiteCalibrationHolds.modelFamily), asc(mlSiteCalibrationHolds.modelVersion));
 }
 
 /**
@@ -274,7 +336,7 @@ export async function loadMlCalibrationObservability(
   const driftAlertDelta = opts.driftAlertDelta ?? DEFAULT_ML_DRIFT_DELTA;
   const cutoff = new Date(now.getTime() - retentionDays * 86_400_000);
 
-  const [thresholdRows, sampleRows] = await Promise.all([
+  const [thresholdRows, sampleRows, holdRows] = await Promise.all([
     db
       .select({
         modelFamily: mlSiteThresholds.modelFamily,
@@ -298,16 +360,18 @@ export async function loadMlCalibrationObservability(
       .where(and(eq(mlScoreSamples.tenantId, tenantId), gte(mlScoreSamples.observedAt, cutoff)))
       .groupBy(mlScoreSamples.modelFamily, mlScoreSamples.modelVersion)
       .orderBy(asc(mlScoreSamples.modelFamily), asc(mlScoreSamples.modelVersion)),
+    queryCalibrationHolds(db, tenantId),
   ]);
 
-  const models = mergeThresholdsAndCoverage(thresholdRows, sampleRows).map((entry) =>
+  const models = mergeThresholdsAndCoverage(thresholdRows, sampleRows, holdRows).map((entry) =>
     evaluateMlCalibrationStatus(
       entry.modelFamily,
       entry.modelVersion,
       entry.published,
       entry.coverage,
       now,
-      opts
+      opts,
+      entry.hold
     )
   );
 
