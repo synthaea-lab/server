@@ -20,6 +20,7 @@ export const SITE_CALIBRATION_SCHEMA_VERSION = 1;
 export const DEFAULT_MODEL_THRESHOLDS: Readonly<Record<string, number>> = {
   "correlation-gbm-linux:0.1.0": -0.036506,
   "correlation-gbm-linux:0.2.0": -0.02034,
+  "correlation-gbm-linux:0.3.0": -0.04905,
   "correlation-iforest-linux:0.1.0": -0.016991,
 };
 

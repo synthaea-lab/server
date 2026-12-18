@@ -37,6 +37,7 @@ describe("ml-site-observability", () => {
   it("looks up known default thresholds and returns null for unknown models", () => {
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.1.0")).toBeCloseTo(-0.036506);
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.2.0")).toBeCloseTo(-0.02034);
+    expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.3.0")).toBeCloseTo(-0.04905);
     expect(lookupDefaultModelThreshold("correlation-iforest-linux", "0.1.0")).toBeCloseTo(-0.016991);
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "9.9.9")).toBeNull();
     expect(lookupDefaultModelThreshold("constructor", "toString")).toBeNull();
