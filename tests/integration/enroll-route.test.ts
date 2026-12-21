@@ -65,7 +65,7 @@ describe("POST /api/v1/enroll (real database)", () => {
 
     expect(res.status).toBe(201);
     const body = await res.json();
-    expect(body).toMatchObject({ status: "enrolled", ring: "canary" });
+    expect(body).toMatchObject({ status: "enrolled", ring: "canary", tenantId: admin.tenantId });
     expect(body.enrollmentId).toMatch(/^agent-[0-9a-f]{32}$/);
     expect(body.certificatePem).toContain("BEGIN CERTIFICATE");
     expect(body.caCertificatePem).toBe(ca.env.ENROLLMENT_CA_CERT_PEM);
