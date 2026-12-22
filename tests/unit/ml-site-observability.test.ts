@@ -38,6 +38,7 @@ describe("ml-site-observability", () => {
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.1.0")).toBeCloseTo(-0.036506);
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.2.0")).toBeCloseTo(-0.02034);
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.3.0")).toBeCloseTo(-0.04905, 5);
+    expect(lookupDefaultModelThreshold("correlation-gbm-linux", "0.4.0")).toBeCloseTo(-0.041932, 6);
     expect(lookupDefaultModelThreshold("correlation-iforest-linux", "0.1.0")).toBeCloseTo(-0.016991);
     expect(lookupDefaultModelThreshold("correlation-gbm-linux", "9.9.9")).toBeNull();
     expect(lookupDefaultModelThreshold("constructor", "toString")).toBeNull();
